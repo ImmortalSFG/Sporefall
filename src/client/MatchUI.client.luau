@@ -605,6 +605,7 @@ local REASONS = {
 	alliance = "THE LAST COLONIES ARE ALL IN SYMBIOSIS",
 	wiped = "EVERY PLAYER COLONY WAS WIPED OUT",
 	time = "BIGGEST COLONY WHEN TIME RAN OUT",
+	team = "THEIR TEAM COVERED %d%% OF THE WORLD",
 }
 
 local function showResult(res: any)

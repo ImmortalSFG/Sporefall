@@ -14,6 +14,7 @@ local Bots = require(Shared:WaitForChild("Bots"))
 local Labels = require(Shared:WaitForChild("Labels"))
 local Match = require(Shared:WaitForChild("Match"))
 local Flags = require(Shared:WaitForChild("Flags"))
+local Extras = require(script.Parent:WaitForChild("ExtrasServer")) -- recall, aid, emotes, teams, ships, hyphae
 local MarketplaceService = game:GetService("MarketplaceService")
 local DataStoreService = game:GetService("DataStoreService")
 
@@ -256,6 +257,7 @@ local function releaseId(plr: Player)
 	playerOfId[id] = nil
 	debugSpores[id] = nil
 	debugNutrients[id] = nil
+	Extras.playerLeft(id)
 	sim:removePlayer(id)
 	broadcastNames()
 end
@@ -312,9 +314,12 @@ end
 -- Current game speed (one of Config.SpeedOptions): ticks run TickSeconds / speed apart.
 local gameSpeed = if Sim.isValidSpeed(Config, Config.DefaultSpeed) then Config.DefaultSpeed else 1
 
-Action.OnServerEvent:Connect(function(plr: Player, kind: any, tileIndex: any, share: any)
+Action.OnServerEvent:Connect(function(plr: Player, kind: any, tileIndex: any, share: any, extra: any)
 	local id = idOf[plr]
 	if not id then
+		return
+	end
+	if Extras.onAction(plr, id, kind, tileIndex, share, extra) then
 		return
 	end
 	if kind == "debug" then
@@ -435,6 +440,7 @@ local function onJoin(plr: Player)
 	assignId(plr)
 	Growths:FireClient(plr, sim:growthsSnapshot())
 	FlagsEvent:FireClient(plr, flagsMap())
+	Extras.playerJoined(plr)
 	if phase == "waiting" then
 		phase = "germination"
 		phaseLeft = Config.GerminationSeconds or 30
@@ -537,6 +543,21 @@ local function notify(id: number, text: string, kind: string)
 	end
 end
 
+Extras.init({
+	net = net,
+	getSim = function()
+		return sim
+	end,
+	getPhase = function()
+		return phase
+	end,
+	playerOfId = playerOfId,
+	idOf = idOf,
+	hostPlayer = hostPlayer,
+	notify = notify,
+	allow = allowAction,
+})
+
 handlePact = function(id: number, other: number, op: number)
 	if phase ~= "playing" or not sim.players[other] then
 		return
@@ -612,11 +633,14 @@ local function step()
 		end
 	end
 
+	Extras.beforeTick()
+
 	if not started then
 		return -- frozen outside the playing phase
 	end
 	bots:tick()
 	sim:tick()
+	Extras.afterTick()
 end
 
 -- Changes from every tick of a frame go out as one delta (the change log
@@ -642,6 +666,7 @@ local function flush()
 		lastConstructionSend = now
 		ConstructionEvent:FireAllClients(sim:constructionSnapshot())
 	end
+	Extras.flush()
 	sendStats()
 end
 
@@ -834,6 +859,7 @@ local function newMatch()
 	bots = Bots.new(sim, Config)
 	bots:spawnAll(Config.BotCount or 0)
 	labels = Labels.new(sim)
+	Extras.newMatch()
 	debugSpores = {}
 	debugNutrients = {}
 	queue = {}
@@ -878,6 +904,7 @@ local function startPlaying()
 			anyHumanEver = true
 		end
 	end
+	Extras.startPlaying()
 	phase = "playing"
 	phaseLeft = 0
 	started = true
@@ -926,7 +953,7 @@ local function updateMatch(dt: number)
 		nextWinCheck -= dt
 		if nextWinCheck <= 0 then
 			nextWinCheck = 1
-			local res = Match.check(sim, Config, LAND_TILES, matchClock, anyHumanEver)
+			local res = Extras.teamResult(LAND_TILES) or Match.check(sim, Config, LAND_TILES, matchClock, anyHumanEver)
 			if res then
 				endMatch(res)
 				return
@@ -968,6 +995,7 @@ RunService.Heartbeat:Connect(function(dt: number)
 	sendRafts(math.clamp(accumulator / tickLen, 0, 1))
 	sendLabels()
 	sendBombs(math.clamp(accumulator / tickLen, 0, 1))
+	Extras.heartbeat(math.clamp(accumulator / tickLen, 0, 1))
 end)
 
 -- Players: connected last, so the match flow above exists when the first one arrives.

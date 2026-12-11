@@ -301,6 +301,41 @@ do
 	check("snapshot lists ships", #f4:snapshot(0.5) == 2)
 end
 
+-- 8. 40 wild colonies for 6 minutes with ships and hyphae: deterministic and fast.
+do
+	local Bots = require("../src/shared/Bots")
+	local function runLong(seed: number)
+		local cfg = cfgWith({ ShieldSeconds = 10, BotShipChance = 0.5 })
+		local e = Sim.new(WorldMap, cfg, seed)
+		local bots = Bots.new(e, cfg)
+		bots:spawnAll(40)
+		local fleet = Fleet.new(e, cfg)
+		local hy = Hyphae.new(e, cfg)
+		local maxShips, shots = 0, 0
+		local t0 = os.clock()
+		local ticks = 3600
+		for _ = 1, ticks do
+			bots:tick()
+			e:tick()
+			fleet:tick()
+			hy:tick()
+			e:takeChanges()
+			e:takeAlerts()
+			e:takeBlasts()
+			shots += #fleet:takeShots()
+			fleet:takeEvents()
+			maxShips = math.max(maxShips, #fleet.ships)
+		end
+		return e, (os.clock() - t0) / ticks * 1000, maxShips, shots
+	end
+	local a, ms, ships, shots = runLong(42)
+	local b = runLong(42)
+	check("bots + ships + hyphae deterministic", buffer.tostring(a.owner) == buffer.tostring(b.owner))
+	check("wild colonies grow Sporeships", ships > 0, tostring(ships))
+	check("avg tick with ships < 10 ms", ms < 10, string.format("%.2f ms", ms))
+	print(string.format("6 min of 40 bots: %.2f ms/tick, up to %d ships, %d shots", ms, ships, shots))
+end
+
 print(string.format("\n%d passed, %d failed", passed, failed))
 if failed > 0 then
 	error("extras tests failed")
