@@ -34,10 +34,15 @@ if "--preview" in args:
     i = args.index("--preview")
     PREVIEW = args[i + 1]
     del args[i : i + 2]
-W = int(args[0]) if len(args) > 0 else 500
-H = int(args[1]) if len(args) > 1 else 200
-LAT_TOP, LAT_BOTTOM = 84.0, -60.0  # skip most of Antarctica
+W = int(args[0]) if len(args) > 0 else 1000
+H = int(args[1]) if len(args) > 1 else 460
 LON_LEFT, LON_RIGHT = -180.0, 180.0
+# Square tiles: the map runs from 84 N down as far as H rows reach (1000 x 460
+# reaches 81.6 S, so Antarctica's coast and ice shelves are in).
+LAT_TOP = 84.0
+LAT_BOTTOM = LAT_TOP - H * (LON_RIGHT - LON_LEFT) / W
+RIVER_MAX_RANK = 4  # Natural Earth scalerank: 1..4 = the world's major rivers
+RIVER_COLOR = (46, 108, 178)  # rivers get their own, deeper blue so they read as barriers
 SUB = 3  # sub-samples per tile edge; a tile is land if most samples are land
 MAX_COLORS = 90
 WATER_COLORS = 14
@@ -45,6 +50,7 @@ WATER_COLORS = 14
 CACHE = os.environ.get("SPOREFALL_WORLDMAP_CACHE", "/tmp/sporefall-worldmap-cache")
 NE1_URL = "https://naturalearth.s3.amazonaws.com/50m_raster/NE1_50M_SR_W.zip"
 COUNTRIES_URL = "https://naturalearth.s3.amazonaws.com/10m_cultural/ne_10m_admin_0_countries.zip"
+RIVERS_URL = "https://naturalearth.s3.amazonaws.com/50m_physical/ne_50m_rivers_lake_centerlines.zip"
 TERRAIN_URL = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"
 TERRAIN_Z = 4
 
@@ -105,6 +111,123 @@ def land_mask():
     xs = LON_LEFT + (np.arange(W)[:, None] + offs[None, :]).reshape(-1) * lon_step
     lon, lat = np.meshgrid(np.clip(xs, -179.999, 179.999), ys)
     return globe.is_land(lat, lon).reshape(H, SUB, W, SUB).mean(axis=(1, 3)) >= 0.5
+
+
+def river_mask():
+    """Major rivers as 4-connected one-tile water lines (Natural Earth centerlines)."""
+    import shapefile
+
+    shp = fetch_zip(RIVERS_URL, [".shp", ".shx", ".dbf"])[".shp"]
+    r = shapefile.Reader(shp)
+    mask = np.zeros((H, W), bool)
+    names = set()
+
+    def tile(lon, lat):
+        x = int(math.floor((lon - LON_LEFT) / lon_step)) % W
+        y = int(math.floor((LAT_TOP - lat) / lat_step))
+        return x, y
+
+    for sr in r.iterShapeRecords():
+        rec = sr.record.as_dict()
+        if rec["scalerank"] > RIVER_MAX_RANK or rec["featurecla"] == "Canal":
+            continue
+        names.add(rec["name"])
+        pts = sr.shape.points
+        parts = list(sr.shape.parts) + [len(pts)]
+        for a, b in zip(parts[:-1], parts[1:]):
+            prev = None
+            for (lon0, lat0), (lon1, lat1) in zip(pts[a : b - 1], pts[a + 1 : b]):
+                n = max(1, int(max(abs(lon1 - lon0), abs(lat1 - lat0)) / (lon_step / 4)))
+                for k in range(n + 1):
+                    t = k / n
+                    x, y = tile(lon0 + (lon1 - lon0) * t, lat0 + (lat1 - lat0) * t)
+                    if not 0 <= y < H:
+                        prev = None
+                        continue
+                    if prev and prev != (x, y):
+                        px, py = prev
+                        if px != x and py != y:
+                            mask[py, x] = True  # diagonal step: keep it 4-connected
+                    mask[y, x] = True
+                    prev = (x, y)
+    log("rivers:", len(names), "tiles:", int(mask.sum()))
+    return mask
+
+
+def water_components(water):
+    """4-connected water components (x wraps). Returns (labels, sizes)."""
+    from collections import deque
+
+    lab = np.zeros((H, W), np.int32)
+    sizes = [0]
+    for y0 in range(H):
+        for x0 in range(W):
+            if water[y0, x0] and lab[y0, x0] == 0:
+                cid = len(sizes)
+                lab[y0, x0] = cid
+                q = deque([(y0, x0)])
+                n = 0
+                while q:
+                    y, x = q.popleft()
+                    n += 1
+                    for ny, nx in ((y - 1, x), (y + 1, x), (y, (x - 1) % W), (y, (x + 1) % W)):
+                        if 0 <= ny < H and water[ny, nx] and lab[ny, nx] == 0:
+                            lab[ny, nx] = cid
+                            q.append((ny, nx))
+                sizes.append(n)
+    return lab, sizes
+
+
+def connect_rivers(land, rivers, max_gap=16):
+    """Rivers whose line stops a few tiles short of the sea (or of the lake or
+    river they flow into) get a short 4-connected channel to that water, so a
+    raft can sail from the river mouth out to sea."""
+    from collections import deque
+
+    for _ in range(20):
+        water = ~land
+        lab, sizes = water_components(water)
+        biggest = int(np.argmax(sizes))
+        river_comps = set(np.unique(lab[rivers]).tolist()) - {0, biggest}
+        carved = 0
+        for cid in sorted(river_comps, key=lambda c: sizes[c]):
+            if sizes[cid] > 20000:
+                continue
+            ys, xs = np.nonzero(lab == cid)
+            prev = {}
+            q = deque()
+            for y, x in zip(ys.tolist(), xs.tolist()):
+                prev[(y, x)] = None
+                q.append((y, x, 0))
+            hit = None
+            while q and hit is None:
+                y, x, d = q.popleft()
+                if d >= max_gap:
+                    continue
+                for ny, nx in ((y - 1, x), (y + 1, x), (y, (x - 1) % W), (y, (x + 1) % W)):
+                    if not 0 <= ny < H or (ny, nx) in prev:
+                        continue
+                    prev[(ny, nx)] = (y, x)
+                    if water[ny, nx] and lab[ny, nx] != cid:
+                        if sizes[lab[ny, nx]] > sizes[cid]:
+                            hit = (ny, nx)
+                            break
+                        continue
+                    if land[ny, nx]:
+                        q.append((ny, nx, d + 1))
+            if hit is None:
+                continue
+            log("  river channel to water at lat %.1f lon %.1f" % (tile_lat[hit[0]], tile_lon[hit[1]]))
+            node = prev[hit]
+            while node is not None and land[node]:
+                land[node] = False
+                rivers[node] = True
+                carved += 1
+                node = prev[node]
+        if carved == 0:
+            break
+        log("river mouths: carved", carved, "tiles")
+    return land, rivers
 
 
 def runs_of(land):
@@ -217,6 +340,8 @@ def country_name(rec):
     if d.get("ADM0_A3") == "KAS":
         return "India"  # Siachen Glacier
     name = (d.get("NAME_EN") or d.get("NAME") or "").strip()
+    if name == "Antarctica":
+        return ""  # no colony for Antarctica: it stays neutral land
     return NAME_OVERRIDES.get(name, name)
 
 
@@ -244,8 +369,9 @@ def country_grid(land):
     feat = feat.reshape(H, sub, W, sub).transpose(0, 2, 1, 3).reshape(H, W, sub * sub)
 
     # unique, 1-based country list in order of first appearance (row-major)
-    uniq = sorted(set(names))
+    uniq = sorted(set(names) - {""})
     name_idx = {n: i + 1 for i, n in enumerate(uniq)}
+    name_idx[""] = 0  # land that belongs to no colony (Antarctica)
     fid_to_c = np.array([name_idx[n] for n in names] + [0], dtype=np.int64)  # -1 -> 0
     cs = fid_to_c[feat]  # H, W, sub*sub country indices
     grid = np.zeros((H, W), dtype=np.int64)
@@ -443,6 +569,9 @@ def idx_char(i):
 
 def main():
     land = land_mask()
+    rivers = river_mask() & land
+    land &= ~rivers
+    land, rivers = connect_rivers(land, rivers)
     runs = runs_of(land)
     log("land tiles:", int(land.sum()), "runs:", len(runs))
 
@@ -467,18 +596,19 @@ def main():
     # ---- colours
     lc = land_colors(col, emean, land, terrain)
     land_pts = lc[land]
-    k_land = MAX_COLORS - WATER_COLORS
+    k_land = MAX_COLORS - WATER_COLORS - 1  # one palette slot for rivers
     cent, lab = kmeans(land_pts, k_land)
     # water: depth bins on a log scale; coast-adjacent water a touch lighter
     t = np.log1p(np.maximum(depth, 0) / 40.0) / np.log1p(6000 / 40.0)
     t = np.where(neighbours_any(land, 1), np.minimum(t, 0.12), t)
     wbin = np.clip(np.round(t * (WATER_COLORS - 1)), 0, WATER_COLORS - 1).astype(int)
     wcols = water_ramp(np.arange(WATER_COLORS) / (WATER_COLORS - 1))
-    palette = np.vstack([wcols, cent])
+    palette = np.vstack([wcols, [RIVER_COLOR], cent])
     palette = np.clip(np.round(palette), 0, 255).astype(int)
     pidx = np.zeros((H, W), int)
     pidx[water] = wbin[water] + 1
-    pidx[land] = lab + WATER_COLORS + 1
+    pidx[rivers] = WATER_COLORS + 1
+    pidx[land] = lab + WATER_COLORS + 2
 
     # ---- write module
     color_rows = ["".join(idx_char(int(i)) for i in row) for row in pidx]

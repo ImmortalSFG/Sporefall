@@ -1477,10 +1477,6 @@ local function growthCost(kind: string): number?
 	return nil
 end
 
-local function hasDock(): boolean
-	return myId ~= nil and (myLevels.dock or 0) > 0
-end
-
 local nutrients = 0
 
 -- Icon shapes, shared by the build buttons and the map icons:
@@ -2426,13 +2422,12 @@ local function onClick()
 			if noteAttackClick then
 				noteAttackClick(i)
 			end
-		elseif hasDock() and myRaftsAtSea() >= MAX_RAFTS then
+		elseif myRaftsAtSea() >= MAX_RAFTS then
 			showToast(string.format("ALL %d RAFTS ARE AT SEA", MAX_RAFTS), DANGER)
-		elseif hasDock() then
+		else
+			-- No dock needed: the raft leaves from your nearest coast on the same water.
 			Action:FireServer("raft", i, share)
 			showToast("RAFT LAUNCHED", ACCENT)
-		else
-			showToast("NEED A SPORE DOCK TO CROSS WATER", DANGER)
 		end
 	end
 end

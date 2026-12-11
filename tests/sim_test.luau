@@ -88,7 +88,7 @@ check("map size", sim.width == WorldMap.Width and sim.height == WorldMap.Height 
 	string.format("%d x %d", sim.width, sim.height))
 check("land share 25-35%", land > N * 0.25 and land < N * 0.35, string.format("%d of %d", land, N))
 print(string.format("map %d x %d, %d land tiles", sim.width, sim.height, land))
-check("Paris is land", sim:ownerAt(tileAt(sim, 48.9, 2.35)) == Sim.NEUTRAL)
+check("Paris is land", sim:ownerAt(tileAt(sim, 48.0, 2.35)) == Sim.NEUTRAL)
 check("mid-Atlantic is water", sim:ownerAt(tileAt(sim, 30, -40)) == Sim.WATER)
 
 -- 2. Spawning claims a patch and cannot be done twice or on water.
@@ -380,8 +380,8 @@ do
 	print("terrain counts: " .. table.concat(parts, " "))
 	if WorldMap.TerrainRows then
 		check("real terrain has mountains", (counts.m or 0) > 100, tostring(counts.m))
-		check("Himalaya is mountains or hills", e:terrainAt(tileAt(e, 30.0, 84.0)) == "m" or e:terrainAt(tileAt(e, 30.0, 84.0)) == "h",
-			e:terrainAt(tileAt(e, 30.0, 84.0)))
+		check("Himalaya is mountains or hills", e:terrainAt(tileAt(e, 31.0, 84.0)) == "m" or e:terrainAt(tileAt(e, 31.0, 84.0)) == "h",
+			e:terrainAt(tileAt(e, 31.0, 84.0)))
 		local desert, total = 0, 0
 		for lat = 18, 27 do
 			for lon = -5, 24, 2 do
@@ -396,11 +396,11 @@ do
 		check("no TerrainRows: land defaults to plains", (counts.p or 0) == land, tostring(counts.p))
 	end
 	if WorldMap.CountryRuns then
-		check("Paris is in France", e:countryAt(tileAt(e, 48.9, 2.35)) == "France", tostring(e:countryAt(tileAt(e, 48.9, 2.35))))
+		check("Paris is in France", e:countryAt(tileAt(e, 48.0, 2.35)) == "France", tostring(e:countryAt(tileAt(e, 48.0, 2.35))))
 		check("Berlin is in Germany", e:countryAt(tileAt(e, 52.5, 13.4)) == "Germany", tostring(e:countryAt(tileAt(e, 52.5, 13.4))))
 		check("mid-Atlantic has no country", e:countryAt(tileAt(e, 30, -40)) == nil)
 	else
-		check("no CountryRuns: no countries", e:countryAt(tileAt(e, 48.9, 2.35)) == nil)
+		check("no CountryRuns: no countries", e:countryAt(tileAt(e, 48.0, 2.35)) == nil)
 	end
 end
 
@@ -852,20 +852,17 @@ do
 	assert(e:spawn(1, brest), "sailor spawn failed")
 	local p1 = e.players[1]
 	p1.spores = 5000
-	check("raft refused without a dock", not e:raft(1, ny, 0.5))
-	p1.nutrients = 1e5
-	assert(e:build(1, brest, "dock"), "dock build failed")
 	check("raft refused onto water", not e:raft(1, tileAt(e, 30, -40), 0.5))
 	check("raft refused onto own land", not e:raft(1, brest, 0.5))
 	check("raft refused onto an inland tile", not e:raft(1, tileAt(e, 55, 60), 0.5))
 	local before = p1.spores
 	local t0 = os.clock()
-	check("raft launches", e:raft(1, ny, 0.5))
+	check("raft launches without a dock", e:raft(1, ny, 0.5))
 	local ms = (os.clock() - t0) * 1000
 	local r = e.rafts[1]
 	check("raft spores deducted", p1.spores == before - math.floor(before * 0.5) and r.spores == math.floor(before * 0.5))
 	check("raft counted in flight", e:sporesInFlight(1) >= r.spores)
-	check("raft path from the dock across the ocean", r.path[1] == brest and r.path[#r.path] == ny and #r.path > 60,
+	check("raft path from own coast across the ocean", e:ownerAt(r.path[1]) == 1 and e:isCoastal(r.path[1]) and r.path[#r.path] == ny and #r.path > 60,
 		tostring(#r.path))
 	local waterOk = true
 	for k = 2, #r.path - 1 do
@@ -874,7 +871,7 @@ do
 	check("raft path is all water", waterOk)
 	local snap = e:raftsSnapshot()
 	check("raft snapshot", #snap == 1 and snap[1].kind == "raft" and snap[1].owner == 1
-		and math.abs(snap[1].x - (brest % e.width + 0.5)) < 1e-6 and snap[1].spores == r.spores)
+		and math.abs(snap[1].x - (r.path[1] % e.width + 0.5)) < 1e-6 and snap[1].spores == r.spores)
 	local maxOk = true
 	for _ = 2, Config.MaxRaftsPerPlayer do
 		maxOk = maxOk and e:raft(1, ny, 0.1)
@@ -915,6 +912,40 @@ do
 		end
 	end
 	check("raft takes an enemy beach", e2:ownerAt(ny) == 1)
+end
+
+-- 23b. Rivers and Antarctica: rivers are water (they split land, docks go on
+-- their banks, rafts cross them) and Antarctica is unclaimed land.
+do
+	local e = Sim.new(WorldMap, Config, 17)
+	local y = tileAt(e, 35.0, -90.1) // e.width
+	local west, east = -1, -1
+	for x = math.floor((-92 + 180) / 360 * e.width), math.floor((-88 + 180) / 360 * e.width) do
+		local i = y * e.width + x
+		if e:ownerAt(i) == Sim.NEUTRAL and e:ownerAt(i + 1) == Sim.WATER then
+			for k = 2, 3 do
+				if e:ownerAt(i + k) == Sim.NEUTRAL then
+					west, east = i, i + k
+					break
+				end
+			end
+			if west >= 0 then
+				break
+			end
+		end
+	end
+	check("Mississippi is a narrow river of water near Memphis", west >= 0)
+	check("river banks are coastal", e:isCoastal(west) and e:isCoastal(east))
+	e:addPlayer(1, "West")
+	assert(e:spawn(1, west), "west bank spawn failed")
+	e.players[1].nutrients = 1e5
+	e.players[1].spores = 5000
+	check("a Spore Dock fits on a river bank", e:canBuild(1, west, "dock"))
+	check("spawn stays on its own bank", e:ownerAt(east) ~= 1)
+	check("raft crosses the river", e:raft(1, east, 0.3) and #e.rafts[1].path <= 8, if e.rafts[1] then tostring(#e.rafts[1].path) else "no raft")
+	local ant = tileAt(e, -75.0, 0.0)
+	check("Antarctica is land", e:ownerAt(ant) == Sim.NEUTRAL)
+	check("Antarctica belongs to no country", e:countryAt(ant) == nil, tostring(e:countryAt(ant)))
 end
 
 -- 24. Trade: Drift Pods between two colonies' docks pay both owners.
