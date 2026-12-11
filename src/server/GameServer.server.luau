@@ -11,6 +11,7 @@ local Config = require(Shared:WaitForChild("Config"))
 local WorldMap = require(Shared:WaitForChild("WorldMap"))
 local Sim = require(Shared:WaitForChild("Sim"))
 local Bots = require(Shared:WaitForChild("Bots"))
+local Labels = require(Shared:WaitForChild("Labels"))
 
 -- The game is a 2D map; nobody needs a character walking around.
 Players.CharacterAutoLoads = false
@@ -23,6 +24,10 @@ local bots = Bots.new(sim, Config)
 local botCount = bots:spawnAll(Config.BotCount or 0)
 print(string.format("[Sporefall] spawned %d wild colonies", botCount))
 sim:seaComponentAt(0) -- build the sea map now, not in the first raft's tick
+local labels = Labels.new(sim)
+
+-- The match stays frozen (bots placed but idle) until a human plants a colony.
+local started = false
 
 ----------------------------------------------------------------------------
 -- Remotes
@@ -58,6 +63,10 @@ Rafts.Parent = net
 
 -- Colony names, { [tostring(id)] = name } for every current colony, sent to
 -- everyone whenever a colony joins or leaves (string keys survive remotes).
+local LabelsEvent = Instance.new("RemoteEvent")
+LabelsEvent.Name = "Labels"
+LabelsEvent.Parent = net
+
 local Names = Instance.new("RemoteEvent")
 Names.Name = "Names"
 Names.Parent = net
@@ -261,7 +270,8 @@ local function sendStats()
 				colonies,
 				gameSpeed,
 				sim:netRegrowth(p) * perSecond, -- 11: sporesPerSecond
-				sim:income(p) * perSecond -- 12: nutrientsPerSecond (land income; trade comes on top)
+				sim:income(p) * perSecond, -- 12: nutrientsPerSecond (land income; trade comes on top)
+				started -- 13: false until a human has planted a colony
 			)
 		end
 	end
@@ -274,6 +284,10 @@ local function step()
 		if sim.players[a.id] then -- player may have left since queueing
 			if a.kind == "spawn" then
 				sim:spawn(a.id, a.tile)
+				local p = sim.players[a.id]
+				if p and p.spawned and not p.isBot then
+					started = true
+				end
 			elseif a.kind == "build" then
 				sim:build(a.id, a.tile, a.growth :: string)
 			elseif a.kind == "raft" then
@@ -284,6 +298,9 @@ local function step()
 		end
 	end
 
+	if not started then
+		return -- frozen until the first human colony is planted
+	end
 	bots:tick()
 	sim:tick()
 end
@@ -324,6 +341,18 @@ local function sendRafts(alpha: number)
 	end
 end
 
+-- Colony name labels about twice a second (always, so names show before the start).
+local lastLabelSend = -math.huge
+local function sendLabels()
+	local now = os.clock()
+	if now - lastLabelSend < 0.5 then
+		return
+	end
+	lastLabelSend = now
+	labels:update()
+	LabelsEvent:FireAllClients(labels:list())
+end
+
 local MAX_STEPS_PER_FRAME = 20 -- enough for 5x speed (50 ticks/s) through frame hitches; avoids a death spiral
 local accumulator = 0
 
@@ -343,4 +372,5 @@ RunService.Heartbeat:Connect(function(dt: number)
 		flush()
 	end
 	sendRafts(math.clamp(accumulator / tickLen, 0, 1))
+	sendLabels()
 end)

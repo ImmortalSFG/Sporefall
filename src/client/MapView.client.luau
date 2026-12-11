@@ -24,6 +24,7 @@ local playerGui = localPlayer:WaitForChild("PlayerGui")
 
 local WATER = 255
 local NEUTRAL = 0
+local WITHERED = 254 -- blighted land left by a Wither Pod; neutral for clicks
 
 ----------------------------------------------------------------------------
 -- GUI skeleton
@@ -350,6 +351,14 @@ for id = 1, 254 do
 	buffer.writeu8(colG, id, c[2])
 	buffer.writeu8(colB, id, c[3])
 end
+-- Withered land: a sickly grey-purple blight over the terrain.
+local WITHER_RGB: { number } = if type(CFG.WitheredColor) == "table" and #CFG.WitheredColor >= 3
+	then CFG.WitheredColor
+	else { 64, 48, 72 }
+local WITHER_BLEND = if type(CFG.WitheredBlend) == "number" then CFG.WitheredBlend else 0.7
+buffer.writeu8(colR, WITHERED, WITHER_RGB[1])
+buffer.writeu8(colG, WITHERED, WITHER_RGB[2])
+buffer.writeu8(colB, WITHERED, WITHER_RGB[3])
 
 local function ownerAt(i: number): number
 	return buffer.readu8(owner, i)
@@ -360,6 +369,16 @@ local function paint(i: number)
 	local p = i * 4
 	if o == WATER or o == NEUTRAL then
 		buffer.writeu32(pixels, p, buffer.readu32(basePx, p))
+		return
+	end
+	if o == WITHERED then
+		local br, bg, bb = buffer.readu8(basePx, p), buffer.readu8(basePx, p + 1), buffer.readu8(basePx, p + 2)
+		local a = WITHER_BLEND
+		buffer.writeu32(
+			pixels,
+			p,
+			pack(br + (WITHER_RGB[1] - br) * a, bg + (WITHER_RGB[2] - bg) * a, bb + (WITHER_RGB[3] - bb) * a)
+		)
 		return
 	end
 	local x = i % w
@@ -1412,6 +1431,34 @@ local function growthAdvice(fill: number): (Color3, string)
 	return GOOD, "Optimal growth"
 end
 
+-- Big banner while the match waits for the first colony to be planted.
+local startBanner = Instance.new("TextLabel")
+startBanner.Name = "StartBanner"
+startBanner.AnchorPoint = Vector2.new(0.5, 0.5)
+startBanner.Position = UDim2.fromScale(0.5, 0.3)
+startBanner.Size = UDim2.fromOffset(640, 64)
+startBanner.BackgroundColor3 = Color3.fromRGB(6, 14, 34)
+startBanner.BackgroundTransparency = 0.25
+startBanner.FontFace = FONT
+startBanner.TextSize = 26
+startBanner.TextColor3 = TEXT
+startBanner.TextStrokeTransparency = 0.5
+startBanner.Text = "PLACE YOUR COLONY TO START"
+startBanner.Active = false
+startBanner.ZIndex = 20
+startBanner.Visible = false
+startBanner.Parent = gui
+do
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, 10)
+	c.Parent = startBanner
+	local st = Instance.new("UIStroke")
+	st.Color = TEXT
+	st.Thickness = 2
+	st.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	st.Parent = startBanner
+end
+
 StatsEvent.OnClientEvent:Connect(
 	function(
 		sporesArg: any,
@@ -1425,7 +1472,8 @@ StatsEvent.OnClientEvent:Connect(
 		colonies: any,
 		serverSpeed: any,
 		sporeRateArg: any,
-		nutrientRateArg: any
+		nutrientRateArg: any,
+		startedArg: any
 	)
 		local newSpeed = if type(serverSpeed) == "number" then serverSpeed else 1
 		if newSpeed ~= speed then
@@ -1468,6 +1516,7 @@ StatsEvent.OnClientEvent:Connect(
 		if colonies ~= nil then -- the server sends the board about once a second; keep the last one between
 			updateBoard(colonies)
 		end
+		startBanner.Visible = startedArg == false and not spawned
 		if not myId then
 			return
 		elseif spawned and not alive then
@@ -2117,5 +2166,163 @@ UserInputService.InputChanged:Connect(function(input: InputObject, processed: bo
 	elseif input.UserInputType == Enum.UserInputType.MouseWheel and not processed then
 		local factor = if input.Position.Z > 0 then 1.25 else 1 / 1.25
 		zoomAt(mouseInFrame(), factor)
+	end
+end)
+
+----------------------------------------------------------------------------
+-- Colony name labels: each colony's name hovers over the middle of its
+-- biggest region (the server picks the spot, ~2x a second), with its spore
+-- count underneath. Positions glide between updates; text never blocks clicks.
+
+local LabelsRemote = net:FindFirstChild("Labels") :: RemoteEvent?
+local labelFont = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold)
+local labelLayer = Instance.new("Frame")
+labelLayer.Name = "ColonyLabels"
+labelLayer.BackgroundTransparency = 1
+labelLayer.Size = UDim2.fromScale(1, 1)
+labelLayer.Active = false
+labelLayer.ZIndex = 2
+labelLayer.Parent = mapFrame
+
+type LabelView = {
+	root: Frame,
+	name: TextLabel,
+	spores: TextLabel,
+	x: number, y: number, -- shown position (tile coords)
+	tx: number, ty: number, -- target position
+	r: number,
+	shown: number, target: number, -- spore count (glides)
+	seen: boolean,
+}
+local labelViews: { [number]: LabelView } = {}
+
+local function compact(n: number): string
+	n = math.max(0, math.floor(n))
+	if n >= 1e6 then
+		return string.format("%.1fM", n / 1e6)
+	elseif n >= 1e4 then
+		return string.format("%.1fK", n / 1e3)
+	end
+	return tostring(n)
+end
+
+local function makeLabelView(): LabelView
+	local root = Instance.new("Frame")
+	root.BackgroundTransparency = 1
+	root.AnchorPoint = Vector2.new(0.5, 0.5)
+	root.Size = UDim2.fromOffset(300, 60)
+	root.Active = false
+	root.ZIndex = 2
+	local function text(name: string, yScale: number, hScale: number): TextLabel
+		local t = Instance.new("TextLabel")
+		t.Name = name
+		t.BackgroundTransparency = 1
+		t.Active = false
+		t.FontFace = labelFont
+		t.TextColor3 = Color3.new(1, 1, 1)
+		t.TextStrokeColor3 = Color3.fromRGB(5, 10, 25)
+		t.TextStrokeTransparency = 0.2
+		t.TextScaled = false
+		t.Position = UDim2.fromScale(0, yScale)
+		t.Size = UDim2.fromScale(1, hScale)
+		t.ZIndex = 2
+		t.Parent = root
+		return t
+	end
+	local view: LabelView = {
+		root = root,
+		name = text("Name", 0, 0.6),
+		spores = text("Spores", 0.6, 0.4),
+		x = 0, y = 0, tx = 0, ty = 0, r = 1, shown = 0, target = 0, seen = false,
+	}
+	root.Parent = labelLayer
+	return view
+end
+
+local function onLabels(list: any)
+	if type(list) ~= "table" then
+		return
+	end
+	for _, v in labelViews do
+		v.seen = false
+	end
+	for _, l in list do
+		if type(l) == "table" and type(l.id) == "number" and type(l.x) == "number" and type(l.y) == "number" then
+			local v = labelViews[l.id]
+			if not v then
+				v = makeLabelView()
+				v.x, v.y = l.x, l.y
+				v.shown = if type(l.spores) == "number" then l.spores else 0
+				labelViews[l.id] = v
+			end
+			-- shortest way round the east-west wrap
+			local tx = l.x
+			local dx = tx - v.x
+			if dx > w / 2 then
+				v.x += w
+			elseif dx < -w / 2 then
+				v.x -= w
+			end
+			v.tx, v.ty = tx, l.y
+			v.r = if type(l.r) == "number" then l.r else 1
+			v.target = if type(l.spores) == "number" then l.spores else v.target
+			v.seen = true
+		end
+	end
+	for id, v in labelViews do
+		if not v.seen then
+			v.root:Destroy()
+			labelViews[id] = nil
+		end
+	end
+end
+if LabelsRemote then
+	LabelsRemote.OnClientEvent:Connect(onLabels)
+else
+	task.spawn(function()
+		local r = net:WaitForChild("Labels", 30) :: RemoteEvent?
+		if r then
+			r.OnClientEvent:Connect(onLabels)
+		else
+			warn("[Sporefall] Labels remote missing; colony names won't show on the map")
+		end
+	end)
+end
+
+local MY_LABEL_COLOR = Color3.fromRGB(150, 245, 255)
+RunService.RenderStepped:Connect(function(dt: number)
+	local size = imgSize()
+	local pxPerTile = size.X / w
+	local screen = mapFrame.AbsoluteSize
+	local a = 1 - math.exp(-dt * 6)
+	for id, v in labelViews do
+		v.x += (v.tx - v.x) * a
+		v.y += (v.ty - v.y) * a
+		if v.x < 0 then
+			v.x += w
+			v.tx += w
+		elseif v.x >= w then
+			v.x -= w
+			v.tx -= w
+		end
+		v.shown += (v.target - v.shown) * a
+		local mine = myId ~= nil and id == myId
+		local radiusPx = v.r * pxPerTile
+		local textPx = math.clamp(radiusPx * 0.9, 9, 40)
+		local visible = mine or radiusPx >= 6
+		local p = offset + Vector2.new(v.x / w, v.y / h) * size
+		if visible and (p.X < -200 or p.Y < -60 or p.X > screen.X + 200 or p.Y > screen.Y + 60) then
+			visible = false
+		end
+		v.root.Visible = visible
+		if visible then
+			v.root.Position = UDim2.fromOffset(math.floor(p.X + 0.5), math.floor(p.Y + 0.5))
+			v.root.Size = UDim2.fromOffset(math.max(120, textPx * 14), textPx * 1.9)
+			v.name.TextSize = textPx
+			v.spores.TextSize = math.max(8, textPx * 0.7)
+			v.name.Text = if mine then localPlayer.Name else (nameOf[id] or boardNameOf[id] or ("Colony #" .. id))
+			v.name.TextColor3 = if mine then MY_LABEL_COLOR else Color3.new(1, 1, 1)
+			v.spores.Text = compact(v.shown)
+		end
 	end
 end)
