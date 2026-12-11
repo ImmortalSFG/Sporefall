@@ -704,6 +704,12 @@ function Sim.attack(self: SimState, id: number, i: number, share: number): boole
 		return false -- NaN
 	end
 	share = math.clamp(share, 0, 1)
+
+	-- Fully surrounded by you: annex the whole pocket at once.
+	if self:tryAnnex(id, i) then
+		return true
+	end
+
 	local send = math.floor(p.spores * share)
 	if send < 1 then
 		return false
@@ -728,6 +734,76 @@ function Sim.attack(self: SimState, id: number, i: number, share: number): boole
 	p.spores -= send
 	table.insert(self.attacks, atk)
 	return true
+end
+
+-- If the connected pocket of `target` land containing tile i (neutral land,
+-- or one region of an enemy colony) touches nothing but player id's land, id
+-- takes all of it at once. An enemy loses spores in proportion to the land.
+-- Stops early as soon as the pocket touches anyone else, water or the map's
+-- north/south edge, so it is cheap in the usual case. Returns true if annexed.
+function Sim.tryAnnex(self: SimState, id: number, i: number): boolean
+	local target = self:ownerAt(i)
+	if target == WATER or target == WITHERED or target == id then
+		return false
+	end
+	local limit = self.config.AnnexMaxTiles or 40000
+	local seen: { [number]: boolean } = { [i] = true }
+	local queue = { i }
+	local head = 1
+	local touchesMe = false
+	while head <= #queue do
+		local t = queue[head]
+		head += 1
+		local a, b, c, d = self:neighbors(t)
+		for _, n in { a, b, c, d } do
+			if n < 0 then
+				return false -- map edge
+			end
+			if not seen[n] then
+				local o = buffer.readu8(self.owner, n)
+				if o == target then
+					seen[n] = true
+					table.insert(queue, n)
+					if #queue > limit then
+						return false
+					end
+				elseif o == id then
+					touchesMe = true
+				else
+					return false -- someone else, water or withered land
+				end
+			end
+		end
+	end
+	if not touchesMe then
+		return false
+	end
+	local defender = self.players[target]
+	if defender and defender.tiles > 0 then
+		local lost = math.min(1, #queue / defender.tiles)
+		defender.spores = math.max(0, defender.spores * (1 - lost))
+	end
+	for _, t in queue do
+		self:setOwner(t, id)
+	end
+	return true
+end
+
+-- Your attacks in progress, for the battle indicator: { target, spores,
+-- enemy } where enemy is the defender's spores at home (0 for neutral land).
+function Sim.attacksOf(self: SimState, id: number): { { target: number, spores: number, enemy: number } }
+	local out = {}
+	for _, a in self.attacks do
+		if a.attacker == id then
+			local d = self.players[a.target]
+			table.insert(out, {
+				target = a.target,
+				spores = math.floor(a.spores),
+				enemy = if d then math.floor(d.spores) else 0,
+			})
+		end
+	end
+	return out
 end
 
 ----------------------------------------------------------------------------

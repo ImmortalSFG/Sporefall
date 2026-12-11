@@ -300,7 +300,8 @@ local function sendStats()
 				gameSpeed,
 				sim:netRegrowth(p) * perSecond, -- 11: sporesPerSecond
 				sim:income(p) * perSecond, -- 12: nutrientsPerSecond (land income; trade comes on top)
-				started -- 13: false until a human has planted a colony
+				started, -- 13: false until a human has planted a colony
+				sim:attacksOf(id) -- 14: your attacks { target, spores, enemy } for the battle indicator
 			)
 		end
 	end

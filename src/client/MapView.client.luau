@@ -791,6 +791,17 @@ sporeFill.ZIndex = 1
 sporeFill.Parent = sporeBar
 addCorner(sporeFill, 3)
 
+-- Spores out fighting: a translucent blue stretch right after your home spores.
+local fightFill = Instance.new("Frame")
+fightFill.Name = "Fighting"
+fightFill.Position = UDim2.fromScale(0, 0)
+fightFill.Size = UDim2.fromScale(0, 1)
+fightFill.BackgroundColor3 = Color3.fromRGB(70, 140, 255)
+fightFill.BackgroundTransparency = 0.6
+fightFill.BorderSizePixel = 0
+fightFill.ZIndex = 1
+fightFill.Parent = sporeBar
+
 local band = Instance.new("Frame")
 band.Name = "OptimalBand"
 band.Position = UDim2.fromScale(OPT_LOW, 0)
@@ -1107,7 +1118,7 @@ local function selectPreset(k: number)
 end
 
 for k, v in Config.SendPresets do
-	local b = toggleButton("Send" .. k, sendRow, Vector2.new(70, 46), string.format("%d%%", math.floor(v * 100 + 0.5)), tostring(k))
+	local b = toggleButton("Send" .. k, sendRow, Vector2.new(70, 46), string.format("%d%%", math.floor(v * 100 + 0.5)), tostring(k + 5))
 	b.LayoutOrder = k
 	b.Activated:Connect(function()
 		selectPreset(k)
@@ -1250,17 +1261,17 @@ local function makeShape(kind: string, parent: Instance, color: Color3): (Frame,
 end
 
 ----------------------------------------------------------------------------
--- Build buttons, in the dock's GROW section. Q / W / E pick a growth and
+-- Build buttons, in the dock's GROW section. number keys 1-5 pick a growth and
 -- enter placement mode.
 
 local BUILD_KEYS: { Enum.KeyCode } = {
-	Enum.KeyCode.Q,
-	Enum.KeyCode.W,
-	Enum.KeyCode.E,
-	Enum.KeyCode.R,
-	Enum.KeyCode.T,
+	Enum.KeyCode.One,
+	Enum.KeyCode.Two,
+	Enum.KeyCode.Three,
+	Enum.KeyCode.Four,
+	Enum.KeyCode.Five,
 }
-local BUILD_KEY_NAMES = { "Q", "W", "E", "R", "T" }
+local BUILD_KEY_NAMES = { "1", "2", "3", "4", "5" }
 local VALID = rgb(if type(CFG.UiValidColor) == "table" then CFG.UiValidColor else { 80, 255, 130 })
 local INVALID = rgb(if type(CFG.UiInvalidColor) == "table" then CFG.UiInvalidColor else { 255, 60, 90 })
 local DISABLED = Color3.fromRGB(90, 100, 130)
@@ -1441,7 +1452,11 @@ local function growthAdvice(fill: number): (Color3, string)
 	return GOOD, "Optimal growth"
 end
 
-local startedClock: number? = nil -- when this client first saw the match running
+local startedClock: number? = nil
+-- Set by the battle indicator section below; gets Stats arg 14 (your attacks).
+local battleHook: ((any) -> ())? = nil
+-- Set by the battle indicator: remembers where you clicked to attack.
+local noteAttackClick: ((number) -> ())? = nil -- when this client first saw the match running
 
 -- Big banner while the match waits for the first colony to be planted.
 local startBanner = Instance.new("TextLabel")
@@ -1485,7 +1500,8 @@ StatsEvent.OnClientEvent:Connect(
 		serverSpeed: any,
 		sporeRateArg: any,
 		nutrientRateArg: any,
-		startedArg: any
+		startedArg: any,
+		attacksArg: any
 	)
 		local newSpeed = if type(serverSpeed) == "number" then serverSpeed else 1
 		if newSpeed ~= speed then
@@ -1507,6 +1523,12 @@ StatsEvent.OnClientEvent:Connect(
 		sporesBig.Text = fmtInt(spores)
 		capLabel.Text = if cap > 0 then string.format("%d%% OF %s", math.floor(fill * 100 + 0.5), fmtInt(cap)) else "CAP -"
 		sporeFill.Size = UDim2.fromScale(fill, 1)
+		local fightShare = if cap > 0 then math.clamp(num(inFlightArg) / cap, 0, 1 - fill) else 0
+		fightFill.Position = UDim2.fromScale(fill, 0)
+		fightFill.Size = UDim2.fromScale(fightShare, 1)
+		if battleHook then
+			battleHook(attacksArg)
+		end
 		marker.Position = UDim2.fromScale(fill, 0.5)
 		marker.BackgroundColor3 = if color == GOOD then TEXT else color
 		local live = spawned and alive
@@ -2057,10 +2079,10 @@ end)
 -- Input
 
 local NUMBER_KEYS: { [Enum.KeyCode]: number } = {
-	[Enum.KeyCode.One] = 1,
-	[Enum.KeyCode.Two] = 2,
-	[Enum.KeyCode.Three] = 3,
-	[Enum.KeyCode.Four] = 4,
+	[Enum.KeyCode.Six] = 1,
+	[Enum.KeyCode.Seven] = 2,
+	[Enum.KeyCode.Eight] = 3,
+	[Enum.KeyCode.Nine] = 4,
 }
 
 local BUILD_KEY_INDEX: { [Enum.KeyCode]: number } = {}
@@ -2126,6 +2148,9 @@ local function onClick()
 			or (if o == NEUTRAL then neutralRegionTouches(i, me) else colonyTouches(o, me))
 		if byLand then
 			Action:FireServer("attack", i, share)
+			if noteAttackClick then
+				noteAttackClick(i)
+			end
 		elseif hasDock() and myRaftsAtSea() >= MAX_RAFTS then
 			showToast(string.format("ALL %d RAFTS ARE AT SEA", MAX_RAFTS), DANGER)
 		elseif hasDock() then
@@ -2195,6 +2220,7 @@ end)
 -- biggest region (the server picks the spot, ~2x a second), with its spore
 -- count underneath. Positions glide between updates; text never blocks clicks.
 
+;(function()
 local LabelsRemote = net:FindFirstChild("Labels") :: RemoteEvent?
 local labelFont = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold)
 local labelLayer = Instance.new("Frame")
@@ -2352,6 +2378,7 @@ end)
 ----------------------------------------------------------------------------
 -- Phase 4: superweapons. WEAPONS panel (bottom-right, Z / X / C), aiming
 -- mode with a blast-radius circle, bombs flying in arcs, blast flashes.
+end)()
 
 -- Wrapped in a function: the script's top level is out of local slots.
 ;(function()
@@ -2503,7 +2530,7 @@ weaponClickHook = function(i: number): boolean
 		return false
 	end
 	if not hasPit() then
-		showToast("BUILD A BLIGHT PIT FIRST  [R]", DANGER)
+		showToast("BUILD A BLIGHT PIT FIRST  [4]", DANGER)
 	elseif graceLeft() > 0 then
 		showToast(string.format("WEAPONS UNLOCK IN %ds", math.ceil(graceLeft())), DANGER)
 	elseif nutrients < weaponCost(kind) then
@@ -2726,4 +2753,131 @@ end)()
 			b.Text = label .. (if on then ": ON" else ": OFF")
 		end)
 	end
+end)()
+
+----------------------------------------------------------------------------
+-- Battle indicator: where you clicked to attack, a badge shows your spores in
+-- the fight vs the enemy's spores. Green: you're stronger. Red: they are.
+-- Also: WASD / arrow keys move the camera.
+;(function()
+	type Badge = { frame: Frame, label: TextLabel, tile: number, seen: number }
+	local badges: { [number]: Badge } = {} -- by target owner code
+	local GOODC = Color3.fromRGB(40, 170, 90)
+	local BADC = Color3.fromRGB(200, 50, 70)
+
+	local function compactN(n: number): string
+		n = math.max(0, math.floor(n))
+		if n >= 1e6 then
+			return string.format("%.1fM", n / 1e6)
+		elseif n >= 1e4 then
+			return string.format("%.1fK", n / 1e3)
+		end
+		return tostring(n)
+	end
+
+	local function makeBadge(tile: number): Badge
+		local f = Instance.new("Frame")
+		f.AnchorPoint = Vector2.new(0.5, 1)
+		f.Size = UDim2.fromOffset(150, 26)
+		f.BackgroundColor3 = GOODC
+		f.BackgroundTransparency = 0.15
+		f.BorderSizePixel = 0
+		f.Active = false
+		f.ZIndex = 5
+		local c = Instance.new("UICorner")
+		c.CornerRadius = UDim.new(0, 6)
+		c.Parent = f
+		local st = Instance.new("UIStroke")
+		st.Color = Color3.new(1, 1, 1)
+		st.Transparency = 0.4
+		st.Thickness = 1
+		st.Parent = f
+		local l = Instance.new("TextLabel")
+		l.BackgroundTransparency = 1
+		l.Size = UDim2.fromScale(1, 1)
+		l.FontFace = FONT
+		l.TextSize = 14
+		l.TextColor3 = Color3.new(1, 1, 1)
+		l.TextStrokeTransparency = 0.5
+		l.Active = false
+		l.ZIndex = 5
+		l.Parent = f
+		f.Parent = mapFrame
+		return { frame = f, label = l, tile = tile, seen = os.clock() }
+	end
+
+	noteAttackClick = function(i: number)
+		local target = ownerAt(i)
+		local b = badges[target]
+		if b then
+			b.tile = i
+		else
+			badges[target] = makeBadge(i)
+		end
+		badges[target].seen = os.clock()
+	end
+
+	battleHook = function(list: any)
+		local live: { [number]: boolean } = {}
+		if type(list) == "table" then
+			for _, a in list do
+				if type(a) == "table" and type(a.target) == "number" then
+					live[a.target] = true
+					local b = badges[a.target]
+					if b then
+						local mine = if type(a.spores) == "number" then a.spores else 0
+						local enemy = if type(a.enemy) == "number" then a.enemy else 0
+						local winning = mine >= enemy
+						b.frame.BackgroundColor3 = if winning then GOODC else BADC
+						b.label.Text = if a.target == 0
+							then "FIGHTING  " .. compactN(mine)
+							else compactN(mine) .. "  VS  " .. compactN(enemy)
+						b.seen = os.clock()
+					end
+				end
+			end
+		end
+		-- Fights that ended: the spores came home; drop the badge.
+		for target, b in badges do
+			if not live[target] and os.clock() - b.seen > 1 then
+				b.frame:Destroy()
+				badges[target] = nil
+			end
+		end
+	end
+
+	local PAN_KEYS: { [Enum.KeyCode]: Vector2 } = {
+		[Enum.KeyCode.W] = Vector2.new(0, 1),
+		[Enum.KeyCode.Up] = Vector2.new(0, 1),
+		[Enum.KeyCode.S] = Vector2.new(0, -1),
+		[Enum.KeyCode.Down] = Vector2.new(0, -1),
+		[Enum.KeyCode.A] = Vector2.new(1, 0),
+		[Enum.KeyCode.Left] = Vector2.new(1, 0),
+		[Enum.KeyCode.D] = Vector2.new(-1, 0),
+		[Enum.KeyCode.Right] = Vector2.new(-1, 0),
+	}
+	local PAN_SPEED = 700 -- screen pixels per second
+
+	RunService.RenderStepped:Connect(function(dt: number)
+		-- camera keys (not while typing in chat)
+		if not UserInputService:GetFocusedTextBox() then
+			local dir = Vector2.zero
+			for key, v in PAN_KEYS do
+				if UserInputService:IsKeyDown(key) then
+					dir += v
+				end
+			end
+			if dir.Magnitude > 0 then
+				offset += dir.Unit * PAN_SPEED * dt
+				applyView()
+			end
+		end
+		-- badges follow the map
+		local size = imgSize()
+		for _, b in badges do
+			local t = b.tile
+			local p = offset + Vector2.new(((t % w) + 0.5) / w, ((t // w) + 0.5) / h) * size
+			b.frame.Position = UDim2.fromOffset(math.floor(p.X), math.floor(p.Y) - 6)
+		end
+	end)
 end)()

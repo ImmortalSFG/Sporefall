@@ -141,8 +141,12 @@ trade for determinism and tick time.
 
 | Input | Action |
 |---|---|
-| Left click land | Plant your colony (first click), then spread into the clicked neighbour |
-| 1 / 2 / 3 / 4 or the bottom buttons | Pick how many of your spores to send (10 / 25 / 50 / 100 %) |
+| Left click land | Plant your colony (first click), then spread into the clicked land. Clicking a pocket you fully surround annexes it at once |
+| 1 / 2 / 3 / 4 / 5 | Place Fruiting Body / Chitin Wall / Spore Dock / Blight Pit / Spore Net (Shift keeps placing, Esc or right click cancels) |
+| 6 / 7 / 8 / 9 or the bottom buttons | Pick how many of your spores to send (10 / 25 / 50 / 100 %) |
+| Z / X / C | Aim Wither Pod / Great Wither / Spore Burst |
+| W A S D or arrow keys | Move the camera |
+| , / . | Game speed down / up |
 | Mouse wheel | Zoom around the cursor |
 | Right drag | Pan |
 
