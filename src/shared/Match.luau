@@ -14,7 +14,7 @@ local Match = {}
 export type Result = {
 	winner: number, -- colony id (the biggest one when several win together)
 	winners: { number }, -- every winning colony (a whole alliance can win)
-	reason: string, -- "land" | "alliance" | "last" | "wiped" | "time"
+	reason: string, -- always "land" (the only win condition)
 }
 
 export type Standing = { id: number, name: string, tiles: number, alive: boolean, bot: boolean, place: number }
@@ -48,64 +48,20 @@ local function living(sim: any): { any }
 end
 
 -- Has the match been won? Checked once a second while playing.
--- landTiles: Match.landTiles(sim) (cached by the caller). elapsedSeconds:
--- real match time so far (for MatchMaxMinutes). anyHumanEver: a human colony
--- was planted this match (so "every human died" can end it).
+-- The ONLY way a match ends: one colony covers WinLandShare of the world's
+-- land. No last-colony, alliance, wipe-out or time-limit wins; if nobody
+-- reaches the share the match keeps going (wiped-out players can respawn).
+-- landTiles: Match.landTiles(sim) (cached by the caller). elapsedSeconds and
+-- anyHumanEver are kept for the caller's signature but no longer used.
 function Match.check(sim: any, config: any, landTiles: number, elapsedSeconds: number, anyHumanEver: boolean): Result?
 	local alive = living(sim)
 	if #alive == 0 then
 		return nil
 	end
 	local top = alive[1]
-
-	-- 1. One colony covers WinLandShare of the world's land.
 	local share = config.WinLandShare or 0.8
 	if top.tiles >= share * landTiles then
 		return { winner = top.id, winners = { top.id }, reason = "land" }
-	end
-
-	-- 2. Last colony alive, or every colony left is in one alliance.
-	if #alive == 1 then
-		return { winner = top.id, winners = { top.id }, reason = "last" }
-	end
-	local allAllied = true
-	for a = 1, #alive do
-		for b = a + 1, #alive do
-			if not sim:isAllied(alive[a].id, alive[b].id) then
-				allAllied = false
-				break
-			end
-		end
-		if not allAllied then
-			break
-		end
-	end
-	if allAllied then
-		local ids = {}
-		for _, p in alive do
-			table.insert(ids, p.id)
-		end
-		return { winner = top.id, winners = ids, reason = "alliance" }
-	end
-
-	-- 3. Every human colony was wiped out: the biggest colony wins so a new match can start.
-	if anyHumanEver then
-		local humanAlive = false
-		for _, p in alive do
-			if not p.isBot then
-				humanAlive = true
-				break
-			end
-		end
-		if not humanAlive then
-			return { winner = top.id, winners = { top.id }, reason = "wiped" }
-		end
-	end
-
-	-- 4. Time limit: the biggest colony wins.
-	local maxMinutes = config.MatchMaxMinutes or 0
-	if maxMinutes > 0 and elapsedSeconds >= maxMinutes * 60 then
-		return { winner = top.id, winners = { top.id }, reason = "time" }
 	end
 	return nil
 end

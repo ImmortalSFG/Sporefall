@@ -186,13 +186,13 @@ do
 	check("allied bots never took Alice's land", sim.players[1].tiles >= tilesBefore, tostring(sim.players[1].tiles))
 end
 
--- 5. Win rules
+-- 5. Win rules: holding WinLandShare of the land is the only way to win
 do
 	local sim = neighbours()
 	local land = Match.landTiles(sim)
 	check("land tiles counted", land > 100000, tostring(land))
 	check("no winner mid-game", Match.check(sim, Config, land, 10, true) == nil)
-	check("time limit", (Match.check(sim, Config, land, Config.MatchMaxMinutes * 60, true) or {}).reason == "time")
+	check("no time limit", Match.check(sim, Config, land, 10 * 3600, true) == nil)
 	local r = Match.check(sim, Config, math.max(sim.players[1].tiles, sim.players[2].tiles), 10, true)
 	check(
 		"land share wins",
@@ -200,27 +200,28 @@ do
 	)
 	sim:requestPact(1, 2)
 	sim:requestPact(2, 1)
-	r = Match.check(sim, Config, land, 10, true)
-	check("last two allied win together", r ~= nil and r.reason == "alliance" and #r.winners == 2)
+	check("last two allied: no win", Match.check(sim, Config, land, 10, true) == nil)
 	sim:breakPact(1, 2)
-	-- Wipe Bob: Alice is the last colony.
+	-- Wipe Bob: Alice is the last colony, but far from 80% of the land.
 	local list = sim.players[2].tileList
 	while #list > 0 do
 		sim:setOwner(list[#list], 1)
 	end
 	sim:tick()
-	r = Match.check(sim, Config, land, 10, true)
-	check("last colony standing", r ~= nil and r.reason == "last" and r.winner == 1)
+	check("last colony standing: no win", Match.check(sim, Config, land, 10, true) == nil)
+	check("eliminated colony is not alive", sim.players[2].alive == false and sim.players[2].spawned)
+	local share = Config.WinLandShare or 0.8
+	r = Match.check(sim, Config, math.floor(sim.players[1].tiles / share), 10, true)
+	check("last colony wins only with the land share", r ~= nil and r.reason == "land" and r.winner == 1)
 	local st = Match.standings(sim)
 	check("standings: winner first, dead last", st[1].id == 1 and st[#st].id == 2 and not st[#st].alive)
 
-	-- Only bots left: the match ends so a new one can start.
+	-- Only bots left: the match keeps going (players can respawn).
 	local sim2 = Sim.new(WorldMap, Config, 9)
 	local bots = Bots.new(sim2, Config)
 	bots:spawnAll(5)
 	sim2:addPlayer(1, "Alice")
-	r = Match.check(sim2, Config, land, 10, true)
-	check("every human gone ends the match", r ~= nil and r.reason == "wiped")
+	check("every human gone: keeps going", Match.check(sim2, Config, land, 10, true) == nil)
 	check("no human ever planted: keeps going", Match.check(sim2, Config, land, 10, false) == nil)
 	local summary = Match.summary(Match.standings(sim2), 3)
 	check("summary keeps top 3", #summary == 3)
@@ -401,6 +402,102 @@ do
 		betrayer > honest * 1.2,
 		string.format("%.1f vs %.1f", betrayer, honest)
 	)
+end
+
+-- 11. Respawn after being wiped out
+do
+	local sim = neighbours()
+	local bob = sim.players[2]
+	check("respawn refused while alive", not sim:respawnPlayer(2, neutralNeighbor(sim, 1)))
+	sim:requestPact(1, 2)
+	sim:requestPact(2, 1)
+	check("pact before wipe", sim:isAllied(1, 2))
+	sim:breakPact(1, 2)
+	sim:requestPact(1, 2)
+	sim:requestPact(2, 1)
+	-- Bob attacks Alice, then is wiped out.
+	bob.spores = 500
+	sim:attack(2, tileTouching(sim, 2, 1), 0.5)
+	local list = bob.tileList
+	while #list > 0 do
+		sim:setOwner(list[#list], 1)
+	end
+	sim:tick()
+	check("wiped colony is dead", not bob.alive and bob.tiles == 0)
+	check("not spawned tile refused", not sim:respawnPlayer(2, sim.players[1].tileList[1]))
+	local spot = Match.autoSpawnTile(sim, Config.AutoSpawnDistance)
+	check("respawn plants", spot >= 0 and sim:respawnPlayer(2, spot))
+	check("respawned colony alive with land", bob.alive and bob.spawned and bob.tiles > 0 and sim:ownerAt(spot) == 2)
+	check("spores reset", bob.spores == Config.StartSpores, tostring(bob.spores))
+	check("nutrients reset", bob.nutrients == (Config.StartNutrients or 0), tostring(bob.nutrients))
+	check("pacts dropped", not sim:isAllied(1, 2) and #sim:pactsOf(2).allies == 0)
+	check("no attacks left", #sim:attacksOf(2) == 0)
+	check("no growths or construction", #bob.growths == 0 and #sim:constructionSnapshot() == 0)
+	check("respawn refused once alive again", not sim:respawnPlayer(2, Match.autoSpawnTile(sim, 0)))
+	for _ = 1, 3 * TPS do
+		sim:tick()
+	end
+	check("respawned colony survives ticks", bob.alive and bob.tiles > 0)
+	local count = 0
+	for i = 0, sim.width * sim.height - 1 do
+		if sim:ownerAt(i) == 2 then
+			count += 1
+		end
+	end
+	check("tile count matches grid after respawn", count == bob.tiles, count .. " vs " .. bob.tiles)
+	check("never-planted colony cannot respawn", (function()
+		sim:addPlayer(3, "Late")
+		return not sim:respawnPlayer(3, Match.autoSpawnTile(sim, 0))
+	end)())
+end
+
+-- 12. Wilderness: a blast leaves neutral land anyone can retake
+do
+	local cfg = table.clone(Config)
+	cfg.BuildTimeScale = 0
+	cfg.LaunchGraceSeconds = 0
+	local sim = Sim.new(WorldMap, cfg, 7)
+	sim:addPlayer(1, "Alice")
+	sim:addPlayer(2, "Bob")
+	assert(sim:spawn(1, tileAt(sim, 48.0, 2.5)))
+	assert(sim:spawn(2, tileAt(sim, 48.0, 5.5)))
+	for t = 1, 40 * TPS do
+		if t % TPS == 1 then
+			sim:attack(1, neutralNeighbor(sim, 1), 0.5)
+			sim:attack(2, neutralNeighbor(sim, 2), 0.5)
+		end
+		sim:tick()
+	end
+	local alice = sim.players[1]
+	alice.nutrients = 1e6
+	check("wild: pit built", sim:build(1, alice.tileList[1], "pit"))
+	local target = sim.players[2].tileList[math.floor(#sim.players[2].tileList / 2) + 1]
+	check("wild: launch", (sim:launch(1, target, "wither")))
+	for _ = 1, 400 do
+		sim:tick()
+		sim:takeBlasts()
+		if #sim:bombsSnapshot() == 0 then
+			break
+		end
+	end
+	check("nuked tile is neutral", sim:ownerAt(target) == Sim.NEUTRAL, tostring(sim:ownerAt(target)))
+	sim.players[2].spores = 5000
+	-- Bob grows back into his scar by normal expansion.
+	local retaken = false
+	for t = 1, 30 * TPS do
+		if t % TPS == 1 then
+			local n = neutralNeighbor(sim, 2)
+			if n >= 0 then
+				sim:attack(2, n, 0.5)
+			end
+		end
+		sim:tick()
+		if sim:ownerAt(target) ~= Sim.NEUTRAL then
+			retaken = true
+			break
+		end
+	end
+	check("wilderness retaken", retaken, tostring(sim:ownerAt(target)))
 end
 
 print(string.format("\n%d passed, %d failed", passed, failed))
