@@ -29,7 +29,8 @@ local NEUTRAL = 0
 
 local gui = Instance.new("ScreenGui")
 gui.Name = "SporefallGui"
-gui.IgnoreGuiInset = true -- so AbsolutePosition matches GetMouseLocation()
+gui.IgnoreGuiInset = true -- the map covers the whole screen, from the very top
+gui.ScreenInsets = Enum.ScreenInsets.None
 gui.ResetOnSpawn = false
 gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 gui.Parent = playerGui
@@ -247,8 +248,12 @@ end
 centerView()
 mapFrame:GetPropertyChangedSignal("AbsoluteSize"):Connect(centerView)
 
+-- Mouse position in the map frame's space. The frame covers the whole screen
+-- from the top-left corner, and GetMouseLocation() is measured from that same
+-- corner, so no AbsolutePosition is involved. (AbsolutePosition can be offset
+-- by the top bar inset, which put spawns ~15 tiles away from the click.)
 local function mouseInFrame(): Vector2
-	return UserInputService:GetMouseLocation() - mapFrame.AbsolutePosition
+	return UserInputService:GetMouseLocation()
 end
 
 local function zoomAt(point: Vector2, factor: number)
@@ -265,7 +270,7 @@ end
 
 -- Returns the tile under the mouse, or nil if the mouse is off the map.
 local function tileUnderMouse(): number?
-	local rel = (UserInputService:GetMouseLocation() - mapImage.AbsolutePosition) / mapImage.AbsoluteSize
+	local rel = (mouseInFrame() - offset) / (baseSize() * zoom)
 	if rel.X < 0 or rel.X >= 1 or rel.Y < 0 or rel.Y >= 1 then
 		return nil
 	end
