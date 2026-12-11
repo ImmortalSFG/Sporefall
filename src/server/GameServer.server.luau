@@ -115,9 +115,21 @@ local function isFiniteNumber(v: any): boolean
 	return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge
 end
 
+-- Current game speed (one of Config.SpeedOptions): ticks run TickSeconds / speed apart.
+local gameSpeed = if Sim.isValidSpeed(Config, Config.DefaultSpeed) then Config.DefaultSpeed else 1
+
 Action.OnServerEvent:Connect(function(plr: Player, kind: any, tileIndex: any, share: any)
 	local id = idOf[plr]
 	if not id then
+		return
+	end
+	if kind == "speed" then
+		-- Action("speed", speedValue): tileIndex carries the speed multiplier.
+		-- TODO phase 5 (multiplayer): make this host-only or a vote; for now
+		-- any player may change it.
+		if Sim.isValidSpeed(Config, tileIndex) and allowAction(plr) then
+			gameSpeed = tileIndex
+		end
 		return
 	end
 	if kind ~= "spawn" and kind ~= "attack" then
@@ -161,11 +173,18 @@ end)
 ----------------------------------------------------------------------------
 -- Fixed-step loop
 
-local TICKS_PER_SECOND = math.max(1, math.round(1 / Config.TickSeconds))
+local lastBoardTime = -math.huge
 
+-- Sent once per frame that advanced the sim (not per tick, so 5x speed does
+-- not multiply network traffic).
 local function sendStats()
-	-- Leaderboard: top 5 colonies by tiles, once per second (nil on other ticks).
-	local colonies = if sim.tickCount % TICKS_PER_SECOND == 0 then sim:topColonies(5) else nil
+	-- Leaderboard: top 5 colonies by tiles, about once per real second (nil otherwise).
+	local now = os.clock()
+	local colonies = nil
+	if now - lastBoardTime >= 1 then
+		lastBoardTime = now
+		colonies = sim:topColonies(5)
+	end
 	for id, plr in playerOfId do
 		local p = sim.players[id]
 		if p then
@@ -179,7 +198,8 @@ local function sendStats()
 				p.alive,
 				id,
 				math.floor(p.nutrients),
-				colonies
+				colonies,
+				gameSpeed
 			)
 		end
 	end
@@ -200,7 +220,12 @@ local function step()
 
 	bots:tick()
 	sim:tick()
+end
 
+-- Changes from every tick of a frame go out as one delta (the change log
+-- holds each changed tile once, with its latest owner), tagged with the
+-- latest tick.
+local function flush()
 	local changes = sim:takeChanges()
 	if changes then
 		TileDelta:FireAllClients(changes, sim.tickCount)
@@ -208,18 +233,22 @@ local function step()
 	sendStats()
 end
 
-local MAX_STEPS_PER_FRAME = 5 -- avoid a death spiral after a long hitch
+local MAX_STEPS_PER_FRAME = 12 -- enough for 5x speed at 60 fps hitches; avoids a death spiral
 local accumulator = 0
 
 RunService.Heartbeat:Connect(function(dt: number)
+	local tickLen = Config.TickSeconds / gameSpeed
 	accumulator += dt
 	local steps = 0
-	while accumulator >= Config.TickSeconds and steps < MAX_STEPS_PER_FRAME do
-		accumulator -= Config.TickSeconds
+	while accumulator >= tickLen and steps < MAX_STEPS_PER_FRAME do
+		accumulator -= tickLen
 		steps += 1
 		step()
 	end
 	if steps == MAX_STEPS_PER_FRAME then
 		accumulator = 0
+	end
+	if steps > 0 then
+		flush()
 	end
 end)

@@ -121,13 +121,89 @@ local function dist2(sim: any, i: number, j: number): number
 	return dx * dx + dy * dy
 end
 
--- Spawn up to `count` wild colonies on random land, spread apart. Ids count
--- down from config.MaxPlayers, skipping ids already in use. Returns how many spawned.
+-- Land tiles per country, from the sim's country buffer: { [countryIdx]: { tile } }.
+local function tilesByCountry(sim: any): { [number]: { number } }
+	local out: { [number]: { number } } = {}
+	for i = 0, sim.width * sim.height - 1 do
+		if sim:ownerAt(i) == NEUTRAL then
+			local c = sim:countryIndexAt(i)
+			if c > 0 and sim.countries[c] then
+				local list = out[c]
+				if not list then
+					list = {}
+					out[c] = list
+				end
+				table.insert(list, i)
+			end
+		end
+	end
+	return out
+end
+
+-- Of `samples` random neutral tiles from `list`, the one farthest from every
+-- spawn so far. Returns tile, squared distance to the nearest spawn (or -1, 0).
+local function farthestTile(sim: any, list: { number }, spawns: { number }, samples: number): (number, number)
+	local best, bestD = -1, -1
+	for _ = 1, samples do
+		local i = list[math.floor(sim:random() * #list) + 1]
+		if sim:ownerAt(i) == NEUTRAL then
+			local d = math.huge
+			for _, s in spawns do
+				d = math.min(d, dist2(sim, i, s))
+			end
+			if d > bestD then
+				best, bestD = i, d
+			end
+		end
+	end
+	return best, bestD
+end
+
+-- Centroid of a tile list (circular mean in x, because the map wraps).
+local function centroid(sim: any, list: { number }): (number, number)
+	local w = sim.width
+	local sx, sy, cy = 0, 0, 0
+	for _, i in list do
+		local a = (i % w) / w * 2 * math.pi
+		sx += math.cos(a)
+		sy += math.sin(a)
+		cy += i // w
+	end
+	local ang = math.atan2(sy, sx)
+	if ang < 0 then
+		ang += 2 * math.pi
+	end
+	return ang / (2 * math.pi) * w, cy / #list
+end
+
+-- "North", "East", ... for tile i relative to a country's centroid.
+local function regionOf(sim: any, i: number, cx: number, cy: number): string
+	local w = sim.width
+	local dx = (i % w) - cx
+	if dx > w / 2 then
+		dx -= w
+	elseif dx < -w / 2 then
+		dx += w
+	end
+	local dy = (i // w) - cy -- y grows southwards
+	if math.abs(dx) < 3 and math.abs(dy) < 3 then
+		return "Central"
+	end
+	if math.abs(dx) >= math.abs(dy) then
+		return if dx > 0 then "East" else "West"
+	end
+	return if dy > 0 then "South" else "North"
+end
+
+-- Spawn up to `count` wild colonies, spread apart, ids counting down from
+-- config.MaxPlayers (skipping ids in use). With country data on the map:
+-- one colony per country, biggest countries first, named after the country;
+-- then extra colonies in big countries ("North Russia"); then random land
+-- with fungal names. Returns how many spawned.
 function Bots.spawnAll(self: BotsState, count: number): number
 	local sim, cfg = self.sim, self.config
 	local n = sim.width * sim.height
 	local period = cfg.BotThinkTicks
-	local minDist = cfg.BotMinSpawnDistance
 	local spawns: { number } = {}
 	local usedNames: { [string]: boolean } = {}
 	for _, p in sim.players do
@@ -135,12 +211,99 @@ function Bots.spawnAll(self: BotsState, count: number): number
 	end
 	local id = cfg.MaxPlayers
 	local spawned = 0
+
+	-- Try to start a colony called `name` at tile i. Returns true on success.
+	local function place(i: number, name: string): boolean
+		while id >= 1 and sim.players[id] do
+			id -= 1
+		end
+		if id < 1 then
+			return false
+		end
+		sim:addPlayer(id, name, true)
+		if sim:spawn(id, i) then
+			usedNames[name] = true
+			table.insert(spawns, i)
+			table.insert(self.list, makeBot(sim, id, period, spawned))
+			spawned += 1
+			id -= 1
+			return true
+		end
+		sim.players[id] = nil
+		return false
+	end
+
+	-- 1. One colony per country, biggest first.
+	local byCountry = tilesByCountry(sim)
+	local order: { number } = {}
+	for c, list in byCountry do
+		if #list >= (cfg.BotMinCountryTiles or 30) and not usedNames[sim.countries[c]] then
+			table.insert(order, c)
+		end
+	end
+	table.sort(order, function(a: number, b: number)
+		local na, nb = #byCountry[a], #byCountry[b]
+		if na ~= nb then
+			return na > nb
+		end
+		return a < b
+	end)
+	local minDist = cfg.BotMinSpawnDistance
+	local pending = order
+	while spawned < count and #pending > 0 and minDist >= 3 do
+		local deferred: { number } = {}
+		for _, c in pending do
+			if spawned >= count then
+				break
+			end
+			local i, d = farthestTile(sim, byCountry[c], spawns, 24)
+			if i >= 0 and d >= minDist * minDist and place(i, sim.countries[c]) then
+				continue
+			end
+			table.insert(deferred, c)
+		end
+		pending = deferred
+		minDist = math.floor(minDist * 0.7) -- crowded (Europe): relax spacing and retry
+	end
+
+	-- 2. Extra colonies in the biggest countries, named by region.
+	if spawned < count and #order > 0 then
+		minDist = cfg.BotMinSpawnDistance
+		local centres: { [number]: { number } } = {}
+		while spawned < count and minDist >= 3 do
+			local placedAny = false
+			for _, c in order do
+				if spawned >= count then
+					break
+				end
+				local list = byCountry[c]
+				if #list < 4 * (cfg.BotMinCountryTiles or 30) then
+					break -- order is by size, so the rest are small too
+				end
+				local i, d = farthestTile(sim, list, spawns, 32)
+				if i >= 0 and d >= minDist * minDist then
+					local ce = centres[c]
+					if not ce then
+						local cx, cy = centroid(sim, list)
+						ce = { cx, cy }
+						centres[c] = ce
+					end
+					local name = regionOf(sim, i, ce[1], ce[2]) .. " " .. sim.countries[c]
+					if not usedNames[name] and place(i, name) then
+						placedAny = true
+					end
+				end
+			end
+			if not placedAny then
+				minDist = math.floor(minDist * 0.7)
+			end
+		end
+	end
+
+	-- 3. Random land with fungal names.
+	minDist = cfg.BotMinSpawnDistance
 	local tries = 0
 	while spawned < count and id >= 1 do
-		if sim.players[id] then
-			id -= 1
-			continue
-		end
 		local i = math.floor(sim:random() * n)
 		local ok = sim:ownerAt(i) == NEUTRAL
 		if ok then
@@ -170,16 +333,7 @@ function Bots.spawnAll(self: BotsState, count: number): number
 			end
 			name = makeName(sim)
 		end
-		usedNames[name] = true
-		sim:addPlayer(id, name, true)
-		if sim:spawn(id, i) then
-			table.insert(spawns, i)
-			table.insert(self.list, makeBot(sim, id, period, spawned))
-			spawned += 1
-			id -= 1
-		else
-			sim.players[id] = nil
-		end
+		place(i, name)
 	end
 	return spawned
 end

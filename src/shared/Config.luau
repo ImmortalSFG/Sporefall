@@ -12,7 +12,7 @@ local Config = {
 	-- Spores (troops)
 	BaseSporeCap = 1000,
 	SporeCapPerTile = 25,
-	RegrowthRate = 0.003, -- peak regrowth per tick as a share of the cap (reached at a half-full pool)
+	RegrowthRate = 0.004, -- peak regrowth per tick as a share of the cap (reached at a half-full pool)
 	MinRegrowth = 1,
 
 	-- Spreading (attacks)
@@ -35,15 +35,37 @@ local Config = {
 	BotMinSpawnDistance = 25, -- tiles between wild colony spawns (relaxed if the map is crowded)
 	BotThinkTicks = 10, -- each bot decides about this often (staggered, jittered)
 	BotBorderSamples = 48, -- owned tiles sampled per decision to find neighbours
+	BotMinCountryTiles = 30, -- a country needs this many land tiles to get its own wild colony
+
+	-- Phase 3: terrain and game speed
+	-- speed: chance per attempt that a front tile is taken (1 = always), and
+	-- neutral tiles cost NeutralTileCost / speed. Enemy tiles cost
+	-- tileCost * defense / sqrt(speed). `name` is shown in the client tooltip.
+	Terrain = {
+		p = { name = "Plains", speed = 1.0, defense = 1.0 },
+		f = { name = "Forest", speed = 0.75, defense = 1.1 },
+		j = { name = "Jungle", speed = 0.6, defense = 1.2 },
+		d = { name = "Desert", speed = 0.85, defense = 1.0 },
+		t = { name = "Tundra", speed = 0.8, defense = 1.0 },
+		h = { name = "Hills", speed = 0.55, defense = 1.3 },
+		m = { name = "Mountains", speed = 0.3, defense = 1.8 },
+		i = { name = "Ice", speed = 0.45, defense = 1.0 },
+		s = { name = "Shallow water" },
+		w = { name = "Ocean" },
+	},
+	SpeedOptions = { 1, 2, 3, 5 }, -- game speed multipliers (ticks run TickSeconds / speed apart)
+	DefaultSpeed = 1,
 
 	MaxPlayers = 250, -- ids 1..250; 0 = neutral land, 255 = water
 
-	-- Colours (R, G, B in 0..255): dark retro neon blue theme
+	-- Map colours (R, G, B in 0..255). The map uses WorldMap.Palette (natural
+	-- terrain colours); WaterColor / NeutralColor are only the fallback if the
+	-- generated map has no palette. WaterColor also fills the area around the map.
 	WaterColor = { 4, 6, 18 }, -- near-black navy
-	WaterGridColor = { 10, 18, 44 }, -- faint retro grid lines drawn over the water
-	WaterGridSpacing = 10, -- every Nth row/column of water tiles is a grid line
 	NeutralColor = { 14, 28, 72 }, -- dim deep blue land
-	CoastColor = { 40, 200, 255 }, -- glowing cyan edge on neutral land next to water
+	MapBrightness = 0.9, -- terrain colours are multiplied by this so the neon HUD reads on top
+	ColonyInteriorBlend = 0.45, -- colony colour share over the terrain on interior tiles
+	ColonyBorderBlend = 0.95, -- colony colour share on border tiles, so territories read clearly
 	LocalPlayerColor = { 0, 240, 255 }, -- your own colony is always electric cyan
 	PlayerColors = { -- everyone else (no cyans, so yours stays unique)
 		{ 255, 50, 170 }, -- hot pink
@@ -57,7 +79,6 @@ local Config = {
 		{ 255, 90, 110 }, -- neon red
 		{ 120, 120, 255 }, -- periwinkle
 	},
-	InteriorDim = 0.5, -- interior tiles are drawn at this brightness; border tiles at full colour
 
 	-- HUD (R, G, B in 0..255)
 	UiPanelColor = { 6, 10, 32 },

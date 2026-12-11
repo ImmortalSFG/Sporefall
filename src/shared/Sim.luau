@@ -41,6 +41,12 @@ export type SimState = typeof(setmetatable(
 		height: number,
 		owner: buffer,
 		tilePos: buffer, -- u32 per tile: its slot in its owner's tileList
+		terrain: buffer, -- u8 per tile: terrain letter as a byte ("p", "m", ...)
+		country: buffer, -- u16 per tile: 1-based index into countries, 0 = none
+		countries: { string },
+		terrainSpeed: { [number]: number }, -- by terrain byte: chance per attempt to take a tile
+		neutralCostMul: { [number]: number }, -- by terrain byte
+		enemyCostMul: { [number]: number }, -- by terrain byte
 		config: any,
 		players: { [number]: Player },
 		attacks: { Attack },
@@ -70,15 +76,90 @@ local function decodeRuns(map: any, owner: buffer)
 	assert(i == map.Width * map.Height, "WorldMap runs do not add up to Width * Height")
 end
 
+local BYTE_P = string.byte("p")
+local BYTE_W = string.byte("w")
+local BYTE_S = string.byte("s")
+
+-- Terrain letters per tile from map.TerrainRows. Runs decide land vs water:
+-- a land tile with a water (or unknown) letter becomes plains, and without
+-- TerrainRows all land is plains and all water is ocean.
+local function decodeTerrain(map: any, config: any, owner: buffer, terrain: buffer)
+	local w, h = map.Width, map.Height
+	local known = config.Terrain or {}
+	local rows = map.TerrainRows
+	for i = 0, w * h - 1 do
+		local isLand = buffer.readu8(owner, i) ~= WATER
+		local b = if isLand then BYTE_P else BYTE_W
+		if rows then
+			local row = rows[i // w + 1]
+			local c = if row then string.byte(row, i % w + 1) else nil
+			if c then
+				local isWaterLetter = c == BYTE_W or c == BYTE_S
+				if isLand and not isWaterLetter and known[string.char(c)] then
+					b = c
+				elseif not isLand and isWaterLetter then
+					b = c
+				end
+			end
+		end
+		buffer.writeu8(terrain, i, b)
+	end
+end
+
+-- Country index per tile from map.CountryRuns ("idx:count,..." row-major).
+local function decodeCountries(map: any, country: buffer)
+	local runs = map.CountryRuns
+	if not runs then
+		return
+	end
+	local n = map.Width * map.Height
+	local i = 0
+	for idxStr, countStr in string.gmatch(runs, "(%d+):(%d+)") do
+		local idx = tonumber(idxStr) :: number
+		local count = tonumber(countStr) :: number
+		for _ = 1, count do
+			if i >= n then
+				break
+			end
+			buffer.writeu16(country, i * 2, idx)
+			i += 1
+		end
+	end
+end
+
 function Sim.new(map: any, config: any, seed: number?): SimState
 	local w, h = map.Width, map.Height
 	local owner = buffer.create(w * h)
 	decodeRuns(map, owner)
+	local terrain = buffer.create(w * h)
+	decodeTerrain(map, config, owner, terrain)
+	local country = buffer.create(w * h * 2)
+	decodeCountries(map, country)
+
+	-- Per-terrain spread modifiers, indexed by letter byte for the hot loop.
+	local terrainSpeed, neutralCostMul, enemyCostMul = {}, {}, {}
+	for letter, t in config.Terrain or {} do
+		local b = string.byte(letter)
+		local speed = math.clamp(t.speed or 1, 0.05, 1)
+		local defense = t.defense or 1
+		terrainSpeed[b] = speed
+		neutralCostMul[b] = 1 / speed
+		-- Enemy land: defense counts fully, slowness only by its square root,
+		-- since enemy tiles already cost a lot (EnemyCostPerDensity).
+		enemyCostMul[b] = defense / math.sqrt(speed)
+	end
+
 	local self = setmetatable({
 		width = w,
 		height = h,
 		owner = owner,
 		tilePos = buffer.create(w * h * 4),
+		terrain = terrain,
+		country = country,
+		countries = map.Countries or {},
+		terrainSpeed = terrainSpeed,
+		neutralCostMul = neutralCostMul,
+		enemyCostMul = enemyCostMul,
 		config = config,
 		players = {},
 		attacks = {},
@@ -108,6 +189,38 @@ end
 
 function Sim.ownerAt(self: SimState, i: number): number
 	return buffer.readu8(self.owner, i)
+end
+
+-- Terrain letter of tile i ("p" plains, "m" mountains, "w" ocean, ...).
+function Sim.terrainAt(self: SimState, i: number): string
+	return string.char(buffer.readu8(self.terrain, i))
+end
+
+-- Name of the country tile i lies in, or nil (water, or a map without countries).
+function Sim.countryAt(self: SimState, i: number): string?
+	local idx = buffer.readu16(self.country, i * 2)
+	if idx == 0 then
+		return nil
+	end
+	return self.countries[idx]
+end
+
+-- 1-based country index of tile i (0 = none).
+function Sim.countryIndexAt(self: SimState, i: number): number
+	return buffer.readu16(self.country, i * 2)
+end
+
+-- True if v is one of config.SpeedOptions (the game speed multipliers).
+function Sim.isValidSpeed(config: any, v: any): boolean
+	if type(v) ~= "number" then
+		return false
+	end
+	for _, s in config.SpeedOptions or { 1 } do
+		if s == v then
+			return true
+		end
+	end
+	return false
 end
 
 -- Four neighbours. The map wraps east to west (it is a globe), not north to south.
@@ -324,7 +437,7 @@ end
 ----------------------------------------------------------------------------
 -- Tick
 
--- Spores it costs to take one tile owned by `target` (0 = neutral).
+-- Spores it costs to take one plains tile owned by `target` (0 = neutral).
 function Sim.tileCost(self: SimState, target: number): number
 	if target == NEUTRAL then
 		return self.config.NeutralTileCost
@@ -339,6 +452,14 @@ function Sim.tileCost(self: SimState, target: number): number
 	return math.max(floor, density * self.config.EnemyCostPerDensity)
 end
 
+-- Spores it costs to take tile i from `target`: tileCost scaled by terrain
+-- (neutral: 1/speed; enemy: defense/sqrt(speed)).
+function Sim.tileCostAt(self: SimState, i: number, target: number): number
+	local b = buffer.readu8(self.terrain, i)
+	local mul = if target == NEUTRAL then self.neutralCostMul[b] else self.enemyCostMul[b]
+	return self:tileCost(target) * (mul or 1)
+end
+
 local function stepAttack(self: SimState, atk: Attack): boolean -- returns false when finished
 	local attacker = self.players[atk.attacker]
 	if not attacker or not attacker.alive then
@@ -350,8 +471,11 @@ local function stepAttack(self: SimState, atk: Attack): boolean -- returns false
 		return false
 	end
 
-	local cost = self:tileCost(atk.target)
+	local baseCost = self:tileCost(atk.target)
 	local cfg = self.config
+	local terrain = self.terrain
+	local speedOf = self.terrainSpeed
+	local costMul = if atk.target == NEUTRAL then self.neutralCostMul else self.enemyCostMul
 	-- Tiles per tick: a share of the front, capped by sqrt(spores in the attack)
 	-- so a thin trickle of spores cannot sweep a whole continent's border.
 	local budget = math.max(
@@ -361,7 +485,8 @@ local function stepAttack(self: SimState, atk: Attack): boolean -- returns false
 			math.floor(math.sqrt(atk.spores) * cfg.TilesPerSqrtSpore)
 		)
 	)
-	local taken = 0
+	local taken = 0 -- attempts this tick (successful or not)
+	local affordable = false -- some live front tile costs no more than we have
 	local front = atk.front
 	local nextFront: { number } = {}
 
@@ -379,7 +504,21 @@ local function stepAttack(self: SimState, atk: Attack): boolean -- returns false
 		if self:ownerAt(i) ~= atk.target or not isAdjacentTo(self, i, atk.attacker) then
 			continue -- stale entry
 		end
+		local tb = buffer.readu8(terrain, i)
+		local cost = baseCost * (costMul[tb] or 1)
+		if atk.spores >= cost then
+			affordable = true
+		end
 		if taken >= budget or atk.spores < cost then
+			table.insert(nextFront, i)
+			atk.inFront[i] = true
+			continue
+		end
+		-- Rough terrain: each attempt uses budget but only succeeds with
+		-- chance = terrain speed, so fronts flow around mountains.
+		taken += 1
+		local speed = speedOf[tb] or 1
+		if speed < 1 and self:random() >= speed then
 			table.insert(nextFront, i)
 			atk.inFront[i] = true
 			continue
@@ -389,7 +528,6 @@ local function stepAttack(self: SimState, atk: Attack): boolean -- returns false
 			defender.spores = math.max(0, defender.spores - cost * cfg.DefenderLossShare)
 		end
 		self:setOwner(i, atk.attacker)
-		taken += 1
 		local a, b, c, d = self:neighbors(i)
 		for _, n in { a, b, c, d } do
 			if n >= 0 and self:ownerAt(n) == atk.target and not atk.inFront[n] then
@@ -400,7 +538,7 @@ local function stepAttack(self: SimState, atk: Attack): boolean -- returns false
 	end
 	atk.front = nextFront
 
-	if #atk.front == 0 or atk.spores < cost then
+	if #atk.front == 0 or not affordable or atk.spores < baseCost then
 		attacker.spores += atk.spores -- leftover spores come home
 		return false
 	end

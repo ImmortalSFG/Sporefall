@@ -14,7 +14,7 @@ the more land you hold.
 - **Regrowth curve**: spores regrow fastest with a half-full pool and slowly
   near empty or near the cap, so neither hoarding nor dumping everything pays.
 - **Slower spread**: an attack takes at most `TilesPerSqrtSpore * sqrt(spores)`
-  tiles per tick; tiles cost more (a lone colony covers ~600 tiles in 2 minutes).
+  tiles per tick; tiles cost more (a lone colony covers ~1100 plains tiles in 2 minutes at 1x).
   Enemy tiles always cost more than neutral ones.
 - **Wild colonies**: `BotCount` AI colonies with fungal names spawn at match
   start (ids 250 downward), each with a personality (aggressive / greedy / turtle).
@@ -63,10 +63,20 @@ Then do step 4 above and Play.
 ## Regenerate the world map
 
 ```
-pip install global-land-mask numpy
-python tools/make_worldmap.py            # 500 x 200 (default)
-python tools/make_worldmap.py 600 240    # custom size (EditableImage max is 1024 per side)
+pip install global-land-mask numpy pillow tifffile imagecodecs pyshp shapely
+python tools/make_worldmap.py                       # 500 x 200 (default)
+python tools/make_worldmap.py 600 240               # custom size (EditableImage max is 1024 per side)
+python tools/make_worldmap.py --preview /tmp/prev   # also write colors.png / terrain.png
 ```
+
+`src/shared/WorldMap.luau` holds the land mask (`Runs`), a 90-colour `Palette` with
+per-tile `ColorRows`, per-tile `TerrainRows` (w deep ocean, s shallow/coast/lake,
+p plains, f forest, j jungle, d desert, t tundra, h hills, m mountains, i ice) and
+per-tile countries (`Countries` + `CountryRuns`). The format is documented at the top
+of the generated file. Sources, downloaded once into `/tmp/sporefall-worldmap-cache`
+(override with `SPOREFALL_WORLDMAP_CACHE`): `global-land-mask` (land vs water),
+Natural Earth NE1_50M_SR_W raster (colours and land cover), Natural Earth 10m admin-0
+countries, and AWS terrain tiles (terrarium, zoom 4) for elevation and ocean depth.
 
 ## Headless test
 
@@ -98,6 +108,9 @@ balance summary and the average tick time.
 - `BorderShareTakenPerTick`, `TilesPerSqrtSpore`, `MinTilesPerTick` – spread speed (share of the front, capped by sqrt of the attack's spores)
 - `StartNutrients`, `BaseNutrients`, `NutrientsPerTile` – nutrient income per tick
 - `BotCount`, `BotMinSpawnDistance`, `BotThinkTicks`, `BotBorderSamples` – wild colonies: how many, spawn spacing, how often each decides, how many owned tiles it samples to find neighbours
+- `BotMinCountryTiles` – a country needs this many land tiles to get its own wild colony, named after it (biggest countries first; extra colonies in big countries get names like "North Russia", then fungal names)
+- `Terrain` – per terrain letter (`p` plains, `f` forest, `j` jungle, `d` desert, `t` tundra, `h` hills, `m` mountains, `i` ice, `s`/`w` water): `name` (tooltip), `speed` (chance per tick that a front tile is taken; neutral tiles also cost `NeutralTileCost / speed`) and `defense` (enemy tiles cost `defense / sqrt(speed)` times more). Mountains (speed 0.3, defense 1.8) slow a front to a crawl, so colonies flow around the Alps and Himalaya
+- `SpeedOptions`, `DefaultSpeed` – game speed multipliers (1x, 2x, 3x, 5x); the server runs ticks `TickSeconds / speed` apart
 - `SendPresets`, `DefaultSend` – the % buttons
 - `MaxPlayers` – colony ids 1..250
 - `WaterColor`, `NeutralColor`, `PlayerColors`, `InteriorDim` – look
@@ -109,5 +122,11 @@ All in `ReplicatedStorage.SporefallNet`: `GetSnapshot` (full grid on join),
 numbers), `Action` (your clicks; validated and rate-limited to 10/s).
 
 `Stats` args: `spores, cap, tiles, sporesInFlight, spawned, alive, id,
-nutrients, colonies`. `colonies` is the top 5 as `{ {id, name, tiles} }`, sent
-once per second and `nil` on other ticks.
+nutrients, colonies, speed`. `colonies` is the top 5 as `{ {id, name, tiles} }`,
+sent about once per second and `nil` otherwise; `speed` is the current game
+speed. Stats and `TileDelta` go out once per server frame that ran at least one
+tick (a delta may cover several ticks at high speed).
+
+`Action` kinds: `("spawn", tile)`, `("attack", tile, share)`, and
+`("speed", value)` where `value` must be one of `SpeedOptions` (any player may
+change it for now; phase 5 multiplayer should make it host-only or a vote).

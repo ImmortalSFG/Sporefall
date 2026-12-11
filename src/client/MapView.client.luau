@@ -157,7 +157,9 @@ if not okImg or editableImage == nil then
 end
 
 ----------------------------------------------------------------------------
--- Colours: one packed RGBA u32 per owner code, full and dimmed.
+-- Colours. The map itself is a natural physical world map: each tile's base
+-- colour comes from WorldMap.Palette / ColorRows (generated from real terrain).
+-- Colonies are tinted over that base. Only the HUD uses the neon theme.
 
 local function pack(r: number, g: number, b: number): number
 	r = math.clamp(math.floor(r + 0.5), 0, 255)
@@ -181,29 +183,131 @@ local function colorForId(id: number): { number }
 	return Config.PlayerColors[((id - 1) % n) + 1]
 end
 
-local fullColor = buffer.create(256 * 4)
-local dimColor = buffer.create(256 * 4)
+local CFG: any = Config -- for optional keys that may not exist yet
+
+-- Optional terrain / country data from the generated world map.
+local WorldMap: any = nil
 do
-	local function set(code: number, c: { number }, dimmable: boolean)
-		buffer.writeu32(fullColor, code * 4, packC(c))
-		local k = if dimmable then Config.InteriorDim else 1
-		buffer.writeu32(dimColor, code * 4, pack(c[1] * k, c[2] * k, c[3] * k))
-	end
-	-- Water and neutral land are drawn flat; only colonies get bright borders.
-	set(NEUTRAL, Config.NeutralColor, false)
-	set(WATER, Config.WaterColor, false)
-	for id = 1, 254 do
-		set(id, colorForId(id), true)
+	local mod = Shared:FindFirstChild("WorldMap") or Shared:WaitForChild("WorldMap", 10)
+	if mod and mod:IsA("ModuleScript") then
+		local ok, res = pcall(require, mod)
+		if ok and type(res) == "table" then
+			WorldMap = res
+		end
 	end
 end
-local WATER_PX = packC(Config.WaterColor)
-local GRID_PX = packC(Config.WaterGridColor)
-local COAST_PX = packC(Config.CoastColor)
-local GRID_N = math.max(0, math.floor(Config.WaterGridSpacing))
+
+-- BEGIN paletteIndex (also used by the offline decode test)
+-- ColorRows byte -> 1-based palette index. Bytes 35..91 map to 1..57 and
+-- 94..126 to 58..90; 92 ('\') and 93 (']') are never used.
+local function paletteIndex(b: number): number
+	if b >= 94 then
+		return b - 36
+	end
+	return b - 34
+end
+-- END paletteIndex
+
+local function rowsOk(rows: any): boolean
+	if type(rows) ~= "table" or #rows ~= h then
+		return false
+	end
+	for y = 1, h do
+		if type(rows[y]) ~= "string" or #rows[y] ~= w then
+			return false
+		end
+	end
+	return true
+end
+
+local brightness = if type(CFG.MapBrightness) == "number" then CFG.MapBrightness else 0.9
+local function packBase(c: { number }): number
+	return pack(c[1] * brightness, c[2] * brightness, c[3] * brightness)
+end
 
 local owner = snapshot -- local mirror of the owner grid (u8 per tile)
 local pixels = buffer.create(tileCount * 4)
 local imageSize = Vector2.new(w, h)
+
+-- basePx: the natural terrain colour of every tile (packed RGBA), built once.
+local basePx = buffer.create(tileCount * 4)
+do
+	local palette = if WorldMap then WorldMap.Palette else nil
+	local colorRows = if WorldMap then WorldMap.ColorRows else nil
+	local usePalette = type(palette) == "table" and #palette > 0 and rowsOk(colorRows)
+	local waterPx = packC(Config.WaterColor)
+	local landPx = packC(Config.NeutralColor)
+	if usePalette then
+		local packed: { number } = {}
+		for k, c in palette do
+			packed[k] = packBase(c)
+		end
+		local n = #palette
+		for y = 0, h - 1 do
+			local row: string = colorRows[y + 1]
+			for x = 0, w - 1 do
+				local i = y * w + x
+				local idx = paletteIndex(string.byte(row, x + 1))
+				local px = if idx >= 1 and idx <= n
+					then packed[idx]
+					elseif buffer.readu8(owner, i) == WATER then waterPx
+					else landPx
+				buffer.writeu32(basePx, i * 4, px)
+			end
+		end
+	else
+		-- Fallback: the old flat colours.
+		for i = 0, tileCount - 1 do
+			buffer.writeu32(basePx, i * 4, if buffer.readu8(owner, i) == WATER then waterPx else landPx)
+		end
+	end
+end
+
+-- terrain: one letter byte per tile (0 if unknown). country: u16 index per tile.
+local terrainAt = buffer.create(tileCount)
+if WorldMap and rowsOk(WorldMap.TerrainRows) then
+	for y = 0, h - 1 do
+		local row: string = WorldMap.TerrainRows[y + 1]
+		for x = 0, w - 1 do
+			buffer.writeu8(terrainAt, y * w + x, (string.byte(row, x + 1)))
+		end
+	end
+end
+
+local countryNames: { string } = if WorldMap and type(WorldMap.Countries) == "table" then WorldMap.Countries else {}
+local countryAt = buffer.create(tileCount * 2)
+if WorldMap and type(WorldMap.CountryRuns) == "string" then
+	local pos = 0
+	for idxS, countS in string.gmatch(WorldMap.CountryRuns, "(%d+):(%d+)") do
+		local idx = tonumber(idxS) or 0
+		local count = tonumber(countS) or 0
+		if idx > 65535 then
+			idx = 0
+		end
+		local stop = math.min(pos + count, tileCount)
+		if idx ~= 0 then
+			for i = pos, stop - 1 do
+				buffer.writeu16(countryAt, i * 2, idx)
+			end
+		end
+		pos = stop
+		if pos >= tileCount then
+			break
+		end
+	end
+end
+
+-- Colony tint: border tiles almost solid colony colour, interior a light
+-- wash so the terrain shows through.
+local INTERIOR_BLEND = if type(CFG.ColonyInteriorBlend) == "number" then CFG.ColonyInteriorBlend else 0.45
+local BORDER_BLEND = if type(CFG.ColonyBorderBlend) == "number" then CFG.ColonyBorderBlend else 0.95
+local colR, colG, colB = buffer.create(256), buffer.create(256), buffer.create(256)
+for id = 1, 254 do
+	local c = colorForId(id)
+	buffer.writeu8(colR, id, c[1])
+	buffer.writeu8(colG, id, c[2])
+	buffer.writeu8(colB, id, c[3])
+end
 
 local function ownerAt(i: number): number
 	return buffer.readu8(owner, i)
@@ -211,27 +315,27 @@ end
 
 local function paint(i: number)
 	local o = buffer.readu8(owner, i)
-	local x = i % w
-	local px: number
-	if o == WATER then
-		-- Faint retro grid: every Nth row/column of water is slightly lighter.
-		local y = i // w
-		px = if GRID_N > 0 and (x % GRID_N == 0 or y % GRID_N == 0) then GRID_PX else WATER_PX
-	else
-		local left = buffer.readu8(owner, if x == 0 then i + w - 1 else i - 1)
-		local right = buffer.readu8(owner, if x == w - 1 then i - w + 1 else i + 1)
-		local up = if i >= w then buffer.readu8(owner, i - w) else o
-		local down = if i + w < tileCount then buffer.readu8(owner, i + w) else o
-		if o == NEUTRAL then
-			-- Neutral land touching water glows as a cyan coastline.
-			local coast = left == WATER or right == WATER or up == WATER or down == WATER
-			px = if coast then COAST_PX else buffer.readu32(fullColor, o * 4)
-		else
-			local border = left ~= o or right ~= o or up ~= o or down ~= o
-			px = buffer.readu32(if border then fullColor else dimColor, o * 4)
-		end
+	local p = i * 4
+	if o == WATER or o == NEUTRAL then
+		buffer.writeu32(pixels, p, buffer.readu32(basePx, p))
+		return
 	end
-	buffer.writeu32(pixels, i * 4, px)
+	local x = i % w
+	local left = buffer.readu8(owner, if x == 0 then i + w - 1 else i - 1)
+	local right = buffer.readu8(owner, if x == w - 1 then i - w + 1 else i + 1)
+	local up = if i >= w then buffer.readu8(owner, i - w) else o
+	local down = if i + w < tileCount then buffer.readu8(owner, i + w) else o
+	local a = if left ~= o or right ~= o or up ~= o or down ~= o then BORDER_BLEND else INTERIOR_BLEND
+	local br, bg, bb = buffer.readu8(basePx, p), buffer.readu8(basePx, p + 1), buffer.readu8(basePx, p + 2)
+	buffer.writeu32(
+		pixels,
+		p,
+		pack(
+			br + (buffer.readu8(colR, o) - br) * a,
+			bg + (buffer.readu8(colG, o) - bg) * a,
+			bb + (buffer.readu8(colB, o) - bb) * a
+		)
+	)
 end
 
 for i = 0, tileCount - 1 do
@@ -530,6 +634,97 @@ for k, v in Config.SendPresets do
 end
 refreshButtons()
 
+-- Speed bar, under the stats panel: neon toggle buttons, one per speed.
+local SPEEDS: { number } = if type(CFG.SpeedOptions) == "table" and #CFG.SpeedOptions > 0
+	then CFG.SpeedOptions
+	else { 1, 2, 3, 5 }
+local speed = 1 -- current game speed as reported by the server
+local speedButtons: { TextButton } = {}
+
+local speedBar = Instance.new("Frame")
+speedBar.Name = "SpeedBar"
+speedBar.Position = UDim2.fromOffset(12, 60 + hud.Size.Y.Offset + 10)
+speedBar.Size = UDim2.fromOffset(math.max(280, 80 + #SPEEDS * 50), 44)
+stylePanel(speedBar)
+speedBar.Parent = gui
+local speedLayout = Instance.new("UIListLayout")
+speedLayout.FillDirection = Enum.FillDirection.Horizontal
+speedLayout.HorizontalAlignment = Enum.HorizontalAlignment.Left
+speedLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+speedLayout.Padding = UDim.new(0, 6)
+speedLayout.SortOrder = Enum.SortOrder.LayoutOrder
+speedLayout.Parent = speedBar
+local speedPad = Instance.new("UIPadding")
+speedPad.PaddingLeft = UDim.new(0, 8)
+speedPad.Parent = speedBar
+
+local speedTitle = makeLabel("SpeedTitle", speedBar)
+speedTitle.Size = UDim2.fromOffset(64, 30)
+speedTitle.TextSize = 16
+speedTitle.TextColor3 = ACCENT
+speedTitle.Text = "SPEED"
+speedTitle.LayoutOrder = 0
+
+local function speedLabel(v: number): string
+	return if v == math.floor(v) then string.format("%dx", v) else string.format("%gx", v)
+end
+
+local function refreshSpeedButtons()
+	for k, b in speedButtons do
+		local selected = math.abs(SPEEDS[k] - speed) < 1e-6
+		b.BackgroundColor3 = if selected then ACCENT else PANEL
+		b.BackgroundTransparency = if selected then 0 else 0.2
+		b.TextColor3 = if selected then PANEL else ACCENT
+		b.TextStrokeTransparency = if selected then 1 else 0.3
+	end
+end
+
+local function requestSpeed(v: number)
+	Action:FireServer("speed", v, 0)
+	speed = v -- optimistic; the next Stats update confirms or corrects it
+	refreshSpeedButtons()
+end
+
+-- Step to the next slower (-1) or faster (+1) speed option.
+local function stepSpeed(dir: number)
+	local cur = 1
+	local best = math.huge
+	for k, v in SPEEDS do
+		local d = math.abs(v - speed)
+		if d < best then
+			best, cur = d, k
+		end
+	end
+	local nxt = math.clamp(cur + dir, 1, #SPEEDS)
+	if nxt ~= cur or best > 1e-6 then
+		requestSpeed(SPEEDS[nxt])
+	end
+end
+
+for k, v in SPEEDS do
+	local b = Instance.new("TextButton")
+	b.Name = "Speed" .. k
+	b.Size = UDim2.fromOffset(44, 30)
+	b.LayoutOrder = k
+	b.AutoButtonColor = false
+	b.BorderSizePixel = 0
+	b.FontFace = FONT
+	b.TextSize = 15
+	b.TextStrokeColor3 = TEXT_STROKE
+	b.Text = speedLabel(v)
+	b.Parent = speedBar
+	addCorner(b, 4)
+	addStroke(b, ACCENT, 1)
+	b.Activated:Connect(function()
+		requestSpeed(v)
+	end)
+	speedButtons[k] = b
+end
+refreshSpeedButtons()
+
+-- Latest leaderboard names, for the hover tooltip.
+local boardNameOf: { [number]: string } = {}
+
 local spawned = false
 local alive = true
 
@@ -543,8 +738,14 @@ StatsEvent.OnClientEvent:Connect(
 		isAlive: boolean,
 		_id: number,
 		nutrients: number?,
-		colonies: any
+		colonies: any,
+		serverSpeed: number?
 	)
+		local newSpeed = if type(serverSpeed) == "number" then serverSpeed else 1
+		if newSpeed ~= speed then
+			speed = newSpeed
+			refreshSpeedButtons()
+		end
 		spawned = isSpawned
 		alive = isAlive
 		sporesLabel.Text = string.format("SPORES  %d / %d", spores, cap)
@@ -553,6 +754,14 @@ StatsEvent.OnClientEvent:Connect(
 		flightLabel.Text = string.format("SPREADING  %d", inFlight)
 		if colonies ~= nil then -- the server sends the board about once a second; keep the last one between
 			updateBoard(colonies)
+			table.clear(boardNameOf)
+			if type(colonies) == "table" then
+				for _, c in colonies do
+					if type(c) == "table" and type(c.id) == "number" and c.name ~= nil then
+						boardNameOf[c.id] = tostring(c.name)
+					end
+				end
+			end
 		end
 		if not myId then
 			return
@@ -585,10 +794,118 @@ hover.ZIndex = 2
 hover.Parent = mapFrame
 addStroke(hover, rgb(Config.HoverColor), 2)
 
+-- Tooltip next to the hover outline: country, terrain and owner.
+local TERRAIN_NAMES: { [string]: string } = {
+	w = "Deep Ocean",
+	s = "Shallow Water",
+	p = "Plains",
+	f = "Forest",
+	j = "Jungle",
+	d = "Desert",
+	t = "Tundra",
+	h = "Hills",
+	m = "Mountains",
+	i = "Ice",
+}
+
+local function terrainName(letter: string): string?
+	local t = CFG.Terrain
+	if type(t) == "table" and type(t[letter]) == "table" and type(t[letter].name) == "string" then
+		return t[letter].name
+	end
+	return TERRAIN_NAMES[letter]
+end
+
+local tip = Instance.new("Frame")
+tip.Name = "Tooltip"
+tip.AutomaticSize = Enum.AutomaticSize.XY
+tip.Size = UDim2.fromOffset(0, 0)
+tip.Active = false
+tip.Visible = false
+tip.ZIndex = 3
+stylePanel(tip)
+tip.Parent = mapFrame
+local tipPad = Instance.new("UIPadding")
+tipPad.PaddingLeft = UDim.new(0, 8)
+tipPad.PaddingRight = UDim.new(0, 8)
+tipPad.PaddingTop = UDim.new(0, 5)
+tipPad.PaddingBottom = UDim.new(0, 5)
+tipPad.Parent = tip
+local tipLayout = Instance.new("UIListLayout")
+tipLayout.FillDirection = Enum.FillDirection.Vertical
+tipLayout.SortOrder = Enum.SortOrder.LayoutOrder
+tipLayout.Padding = UDim.new(0, 2)
+tipLayout.Parent = tip
+
+local function tipLine(name: string, order: number, color: Color3): TextLabel
+	local l = makeLabel(name, tip)
+	l.AutomaticSize = Enum.AutomaticSize.XY
+	l.Size = UDim2.fromOffset(0, 16)
+	l.TextSize = 14
+	l.TextXAlignment = Enum.TextXAlignment.Left
+	l.TextColor3 = color
+	l.LayoutOrder = order
+	l.ZIndex = 3
+	return l
+end
+local tipCountry = tipLine("Country", 1, ACCENT)
+local tipTerrain = tipLine("Terrain", 2, TEXT)
+local tipOwner = tipLine("Owner", 3, TEXT)
+
+local function setLine(l: TextLabel, text: string?)
+	if text then
+		if l.Text ~= text then
+			l.Text = text
+		end
+		l.Visible = true
+	else
+		l.Visible = false
+	end
+end
+
+local function ownerName(o: number): string
+	if myId ~= nil and o == myId then
+		return "Your colony"
+	end
+	return boardNameOf[o] or ("Colony #" .. o)
+end
+
+local function updateTooltip(i: number, anchor: Vector2, box: Vector2)
+	local o = ownerAt(i)
+	local letter = string.char(math.max(buffer.readu8(terrainAt, i), 1))
+	local cIdx = buffer.readu16(countryAt, i * 2)
+	local country = if cIdx > 0 then countryNames[cIdx] else nil
+	local isWater = o == WATER or letter == "w" or letter == "s"
+	if isWater and not country then
+		setLine(tipCountry, "Ocean")
+		setLine(tipTerrain, nil)
+	else
+		setLine(tipCountry, country or (if isWater then "Ocean" else "Unclaimed land"))
+		setLine(tipTerrain, terrainName(letter))
+	end
+	if o ~= WATER and o ~= NEUTRAL then
+		setLine(tipOwner, ownerName(o))
+		tipOwner.TextColor3 = rgb(colorForId(o))
+	else
+		setLine(tipOwner, nil)
+	end
+	-- To the right of the outline; flip to the left near the screen edge.
+	local ts = tip.AbsoluteSize
+	local screen = mapFrame.AbsoluteSize
+	local px = anchor.X + box.X + 10
+	if px + ts.X > screen.X - 4 then
+		px = anchor.X - 10 - ts.X
+	end
+	local py = math.clamp(anchor.Y + box.Y / 2 - ts.Y / 2, 4, math.max(4, screen.Y - ts.Y - 4))
+	tip.Position = UDim2.fromOffset(px, py)
+	tip.Visible = true
+end
+
 RunService.RenderStepped:Connect(function()
 	local i = tileUnderMouse()
 	if not i then
 		hover.Visible = false
+		tip.Visible = false
 		return
 	end
 	local x, y = i % w, i // w
@@ -599,6 +916,7 @@ RunService.RenderStepped:Connect(function()
 	hover.Position = UDim2.fromOffset(pos.X, pos.Y)
 	hover.Size = UDim2.fromOffset(box.X, box.Y)
 	hover.Visible = true
+	updateTooltip(i, pos, box)
 end)
 
 ----------------------------------------------------------------------------
@@ -645,6 +963,10 @@ UserInputService.InputBegan:Connect(function(input: InputObject, processed: bool
 		local k = NUMBER_KEYS[input.KeyCode]
 		if k then
 			selectPreset(k)
+		elseif input.KeyCode == Enum.KeyCode.Comma then
+			stepSpeed(-1)
+		elseif input.KeyCode == Enum.KeyCode.Period then
+			stepSpeed(1)
 		end
 	end
 end)
