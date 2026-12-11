@@ -307,3 +307,11 @@ on the win screen nothing is.
 3. Copy the pass id (the number in its URL) into `FlagPassId` in `src/shared/Config.luau`.
 4. Game Settings > Security: turn on **Enable Studio Access to API Services** so the flag
    DataStore works in Studio.
+
+## Feedback batch 3
+
+- The United States flag is first in the flag menu (`FIRST` in `tools/make_flags.py`).
+- Attack counts are plain outlined text (green when you're winning, red when not), no box.
+- Your land inside your Chitin Walls' radius is shaded darker; Spore Nets show a dashed range
+  circle (and so do walls and nets while you place them).
+- Spore Burst's blasts skip the launcher's own and allied land and buildings (`blastAt(..., spare)`).

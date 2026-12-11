@@ -173,5 +173,22 @@ for _, g in gsim2.players[2].growths do if g.kind == "fruiting" then fbLeft += 1
 check("great wither destroys growths", fbLeft == 0)
 check("spore burst makes several blasts", #gb >= 1 + (Config.Weapons.burst.count or 8), tostring(#gb))
 
+
+-- Spore Burst never hits the launcher's own land or buildings
+local ssim = setup(cfgWith({ LaunchGraceSeconds = 0 }))
+ssim.players[1].nutrients = 1e6
+local pitTile = ownTile(ssim, 1)
+ssim:build(1, pitTile, "pit")
+local myTiles = ssim.players[1].tiles
+local target = ssim.players[1].tileList[math.floor(#ssim.players[1].tileList / 2) + 1]
+check("burst on own land launches", (ssim:launch(1, target, "burst")))
+for _ = 1, 600 do
+	ssim:tick()
+	ssim:takeBlasts()
+	if #ssim:bombsSnapshot() == 0 then break end
+end
+check("burst spared own land", ssim.players[1].tiles >= myTiles, myTiles .. " -> " .. ssim.players[1].tiles)
+check("burst spared own pit", ssim:growthAt(pitTile) ~= nil)
+
 print(string.format("\n%d passed, %d failed", passed, failed))
 if failed > 0 then error("tests failed") end

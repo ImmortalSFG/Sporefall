@@ -2210,7 +2210,17 @@ end
 -- (destroyGrowths) or lose a level; a tile whose growth survives does not
 -- wither. Withered tiles recover to neutral land after about WitherTicks,
 -- the edge of the blast first.
-local function blastAt(self: SimState, cx: number, cy: number, radius: number, kind: string, destroyGrowths: boolean)
+-- spare: a colony whose land (and its allies' land) the blast skips: Spore
+-- Burst never hits its own launcher.
+local function blastAt(
+	self: SimState,
+	cx: number,
+	cy: number,
+	radius: number,
+	kind: string,
+	destroyGrowths: boolean,
+	spare: number?
+)
 	local cfg = self.config
 	local w, h = self.width, self.height
 	local r = math.max(0, math.floor(radius))
@@ -2238,6 +2248,9 @@ local function blastAt(self: SimState, cx: number, cy: number, radius: number, k
 			local o = buffer.readu8(owner, i)
 			if o == WATER then
 				continue
+			end
+			if spare and (o == spare or self:isAllied(spare, o)) then
+				continue -- your own and your allies' land are left alone
 			end
 			local victim = if o ~= NEUTRAL and o ~= WITHERED then self.players[o] else nil
 			if victim and before[o] == nil then
@@ -2312,7 +2325,7 @@ local function explode(self: SimState, b: Bomb)
 			local dist = scatter * math.sqrt(self:random())
 			local x = math.floor(cx + 0.5 + math.cos(ang) * dist) % w
 			local y = math.clamp(math.floor(cy + 0.5 + math.sin(ang) * dist), 0, h - 1)
-			blastAt(self, x, y, def.radius or 1, b.kind, def.destroysGrowths == true)
+			blastAt(self, x, y, def.radius or 1, b.kind, def.destroysGrowths == true, b.owner)
 		end
 	else
 		blastAt(self, cx, cy, def.radius or 1, b.kind, def.destroysGrowths == true)

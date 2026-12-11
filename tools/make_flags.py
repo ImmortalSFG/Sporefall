@@ -82,7 +82,8 @@ for n in names:
         if c not in data:
             data[c] = render(c)
             display[c] = n
-order = FREE + sorted((c for c in data if c not in FREE), key=lambda c: display[c])
+FIRST = ["us"]  # Michael: the United States comes first in the flag menu
+order = [c for c in FIRST if c in data] + FREE + sorted((c for c in data if c not in FREE and c not in FIRST), key=lambda c: display[c])
 
 
 def q(s):

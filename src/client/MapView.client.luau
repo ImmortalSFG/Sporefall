@@ -2943,18 +2943,10 @@ end)()
 		f.Size = UDim2.fromOffset(0, 24)
 		f.AutomaticSize = Enum.AutomaticSize.X
 		f.BackgroundColor3 = GOODC
-		f.BackgroundTransparency = 0.15
+		f.BackgroundTransparency = 1 -- plain text over the front, no box
 		f.BorderSizePixel = 0
 		f.Active = false
 		f.ZIndex = 5
-		local c = Instance.new("UICorner")
-		c.CornerRadius = UDim.new(0, 6)
-		c.Parent = f
-		local st = Instance.new("UIStroke")
-		st.Color = Color3.new(1, 1, 1)
-		st.Transparency = 0.4
-		st.Thickness = 1
-		st.Parent = f
 		local l = Instance.new("TextLabel")
 		l.BackgroundTransparency = 1
 		l.Size = UDim2.new(0, 0, 1, 0)
@@ -2963,10 +2955,11 @@ end)()
 		lp.PaddingLeft = UDim.new(0, 8)
 		lp.PaddingRight = UDim.new(0, 8)
 		lp.Parent = l
-		l.FontFace = FONT
-		l.TextSize = 14
+		l.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold)
+		l.TextSize = 15
 		l.TextColor3 = Color3.new(1, 1, 1)
-		l.TextStrokeTransparency = 0.5
+		l.TextStrokeColor3 = Color3.fromRGB(5, 10, 25)
+		l.TextStrokeTransparency = 0 -- outlined text, readable over any land
 		l.Active = false
 		l.ZIndex = 5
 		l.Parent = f
@@ -3004,7 +2997,7 @@ end)()
 						local mine = if type(a.spores) == "number" then a.spores else 0
 						local enemy = if type(a.enemy) == "number" then a.enemy else 0
 						local winning = mine >= enemy
-						b.frame.BackgroundColor3 = if winning then GOODC else BADC
+						b.label.TextColor3 = if winning then Color3.fromRGB(120, 255, 160) else Color3.fromRGB(255, 110, 130)
 						b.label.Text = if a.target == 0
 							then compactN(mine)
 							else compactN(mine) .. "  VS  " .. compactN(enemy)
@@ -3153,6 +3146,9 @@ end)()
 	local flashCount = 0
 	-- 3. Hover glow: every tile of the colony under the mouse is brightened.
 	local hovered = -1
+	-- 4. Chitin Wall cover: your land inside one of your walls' radius is shaded darker.
+	local wallCover = buffer.create(tileCount)
+	local WALL_SHADE = 0.68
 
 	local basePaint = paint
 	paint = function(i: number)
@@ -3167,6 +3163,12 @@ end)()
 				flashCount -= 1
 			else
 				amt = 0.6 * (1 - age / FLASH)
+			end
+		end
+		if myId and o == myId and buffer.readu8(wallCover, i) == 1 then
+			local p = i * 4
+			for c = 0, 2 do
+				buffer.writeu8(pixels, p + c, math.floor(buffer.readu8(pixels, p + c) * WALL_SHADE + 0.5))
 			end
 		end
 		if hovered >= 0 and o == hovered then
@@ -3205,6 +3207,105 @@ end)()
 			end
 		end
 	end
+
+	local function wallRadius(): number
+		local g = (CFG.Growths or {}).wall
+		return if g and type(g.radius) == "number" then g.radius else 10
+	end
+	local function refreshWallCover()
+		local newCover = buffer.create(tileCount)
+		local r = wallRadius()
+		for _, g in growthList do
+			if g.kind == "wall" and myId and g.owner == myId then
+				local cx, cy = g.tile % w, g.tile // w
+				for dy = -r, r do
+					local y = cy + dy
+					if y >= 0 and y < h then
+						for dx = -r, r do
+							if dx * dx + dy * dy <= r * r then
+								buffer.writeu8(newCover, y * w + (cx + dx) % w, 1)
+							end
+						end
+					end
+				end
+			end
+		end
+		for i = 0, tileCount - 1 do
+			if buffer.readu8(newCover, i) ~= buffer.readu8(wallCover, i) then
+				markDirty(i)
+			end
+		end
+		wallCover = newCover
+	end
+	hookRemote("Growths", function()
+		task.defer(refreshWallCover)
+	end)
+	task.defer(refreshWallCover)
+
+	-- 5. Dashed range circles: around each of your Spore Nets, and around the
+	-- spot under the mouse while placing a wall or a net.
+	local DASHES = 36
+	local circles: { { Frame } } = {}
+	local function circle(k: number): { Frame }
+		local c = circles[k]
+		if not c then
+			c = {}
+			for d = 1, DASHES do
+				local f = Instance.new("Frame")
+				f.AnchorPoint = Vector2.new(0.5, 0.5)
+				f.BorderSizePixel = 0
+				f.Active = false
+				f.ZIndex = 4
+				f.Visible = false
+				f.Parent = mapFrame
+				c[d] = f
+			end
+			circles[k] = c
+		end
+		return c
+	end
+	local NET_COLOR = Color3.fromRGB(120, 230, 255)
+	local function drawCircle(k: number, tile: number, radiusTiles: number, color: Color3)
+		local size = imgSize()
+		local pxPerTile = size.X / w
+		local center = offset + Vector2.new(((tile % w) + 0.5) / w, ((tile // w) + 0.5) / h) * size
+		local rpx = radiusTiles * pxPerTile
+		local dashLen = 2 * math.pi * rpx / DASHES * 0.55
+		for d, f in circle(k) do
+			local a = (d - 1) / DASHES * 2 * math.pi
+			local p = center + Vector2.new(math.cos(a), math.sin(a)) * rpx
+			f.Position = UDim2.fromOffset(math.floor(p.X + 0.5), math.floor(p.Y + 0.5))
+			f.Size = UDim2.fromOffset(math.max(2, math.floor(dashLen + 0.5)), 2)
+			f.Rotation = math.deg(a) + 90
+			f.BackgroundColor3 = color
+			f.Visible = rpx >= 6
+		end
+	end
+	local function hideFrom(k: number)
+		for j = k, #circles do
+			for _, f in circles[j] do
+				f.Visible = false
+			end
+		end
+	end
+	RunService.RenderStepped:Connect(function()
+		local k = 0
+		local netR = ((CFG.Growths or {}).net or {}).radius or 40
+		for _, g in growthList do
+			if g.kind == "net" and myId and g.owner == myId then
+				k += 1
+				drawCircle(k, g.tile, netR, NET_COLOR)
+			end
+		end
+		if placingKind == "net" or placingKind == "wall" then
+			local i = tileUnderMouse()
+			if i then
+				k += 1
+				drawCircle(k, i, if placingKind == "net" then netR else wallRadius(), ACCENT)
+			end
+		end
+		hideFrom(k + 1)
+	end)
 
 	local lastHoverChange = 0
 	RunService.RenderStepped:Connect(function()
