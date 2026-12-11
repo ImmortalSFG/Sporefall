@@ -2,45 +2,52 @@
 -- Sporefall tuning knobs. Shared by the server sim and the client view.
 
 local Config = {
-	TickSeconds = 0.2, -- simulation tick length (5 ticks per second)
+	TickSeconds = 0.1, -- simulation tick length (10 ticks per second)
 	Seed = 12345, -- change per match for different bot/spread randomness
 
 	-- Spawning
-	SpawnRadius = 2, -- tiles claimed around your first click
+	SpawnRadius = 3, -- tiles claimed around your first click
 	StartSpores = 500,
 
-	-- Spores (troops)
+	-- Spores (troops). Map is 1000 x 400: tiles are a quarter of the old
+	-- 500 x 200 ones, so per-tile costs and caps are a quarter too.
 	BaseSporeCap = 1000,
-	SporeCapPerTile = 25,
-	RegrowthRate = 0.004, -- peak regrowth per tick as a share of the cap (reached at a half-full pool)
-	MinRegrowth = 1,
+	SporeCapPerTile = 6.25,
+	RegrowthRate = 0.0022, -- peak regrowth per tick as a share of the cap (at RegrowthPeakFill)
+	RegrowthPeakFill = 0.45, -- regrowth is fastest with the pool this full (see Sim.regrowthPerTick)
+	RegrowthLowWidth = 0.31, -- Gaussian width of the falloff below the peak
+	MinRegrowth = 0.5,
+	OptimalFill = { low = 0.32, high = 0.6 }, -- recomputed from the curve at the bottom of this file
 
 	-- Spreading (attacks)
-	NeutralTileCost = 8, -- spores spent per neutral tile taken
+	NeutralTileCost = 2, -- spores spent per neutral tile taken
 	EnemyCostPerDensity = 1.2, -- cost per enemy tile = this * defender spores per tile
 	DefenderLossShare = 0.6, -- defender loses this share of the attacker's cost per tile
-	BorderShareTakenPerTick = 0.15, -- share of the current front that flips each tick (see TilesPerSqrtSpore)
+	FrontLayersPerTick = 1, -- the front advances this many tiles (one layer) per tick, budget allowing
 	MinTilesPerTick = 2,
 	SendPresets = { 0.1, 0.25, 0.5, 1.0 }, -- the % buttons on the HUD
 	DefaultSend = 0.25,
 
 	-- Phase 2: economy, regrowth shape, spread cap, wild colonies
 	StartNutrients = 0,
-	BaseNutrients = 0.05, -- nutrients per tick for any living colony
-	NutrientsPerTile = 0.01, -- per tile per tick: 100 tiles ~ 5 nutrients/s at 5 ticks/s
-	RegrowthFloor = 0.2, -- regrowth near an empty pool is at least this share of the peak
-	TilesPerSqrtSpore = 0.5, -- an attack takes at most this * sqrt(its spores) tiles per tick
+	BaseNutrients = 0.025, -- nutrients per tick for any living colony
+	NutrientsPerTile = 0.00125, -- per tile per tick: 400 tiles ~ 5 nutrients/s at 10 ticks/s
+	RegrowthFloor = 0.1, -- regrowth with an empty pool is this share of the peak
+	TilesPerSqrtSpore = 1.0, -- an attack takes at most this * sqrt(its spores) tiles per tick
 	EnemyMinCostFactor = 1.5, -- an enemy tile costs at least this * NeutralTileCost
-	BotCount = 40, -- wild colonies spawned at match start (ids MaxPlayers downward)
-	BotMinSpawnDistance = 25, -- tiles between wild colony spawns (relaxed if the map is crowded)
-	BotThinkTicks = 10, -- each bot decides about this often (staggered, jittered)
-	BotBorderSamples = 48, -- owned tiles sampled per decision to find neighbours
-	BotMinCountryTiles = 30, -- a country needs this many land tiles to get its own wild colony
+	BotCount = 40, -- at most this many wild colonies at match start (one per country; ids MaxPlayers downward)
+	BotMinSpawnDistance = 50, -- tiles between wild colony spawns (relaxed if the map is crowded)
+	BotThinkTicks = 20, -- each bot decides about this often (staggered, jittered)
+	BotBorderSamples = 64, -- owned tiles sampled per decision to find neighbours
+	BotMinCountryTiles = 120, -- a country needs this many land tiles to get a wild colony
+	BotRaftRange = 80, -- wild colonies aim rafts at coasts within this many tiles (x; half that in y)
 
 	-- Phase 3: terrain and game speed
-	-- speed: chance per attempt that a front tile is taken (1 = always), and
-	-- neutral tiles cost NeutralTileCost / speed. Enemy tiles cost
-	-- tileCost * defense / sqrt(speed). `name` is shown in the client tooltip.
+	-- speed: how fast a front crosses the tile (1 = one layer per tick; a
+	-- tile delays the wave by 1 / speed - 1 ticks, so mountains lag a few
+	-- layers behind as a clean band), and neutral tiles cost
+	-- NeutralTileCost / speed. Enemy tiles cost tileCost * defense / sqrt(speed).
+	-- `name` is shown in the client tooltip.
 	Terrain = {
 		p = { name = "Plains", speed = 1.0, defense = 1.0 },
 		f = { name = "Forest", speed = 0.75, defense = 1.1 },
@@ -65,15 +72,15 @@ local Config = {
 			baseCost = 1200,
 			maxLevel = 5,
 			capPerLevel = 3000, -- + spore cap per level
-			regrowthPerLevel = 6, -- + spores per tick per level (while below the cap)
+			regrowthPerLevel = 3, -- + spores per tick per level (while below the cap)
 		},
 		wall = {
 			name = "Chitin Wall",
 			baseCost = 800,
 			maxLevel = 5,
-			radius = 5, -- own tiles within this many tiles are defended
+			radius = 10, -- own tiles within this many tiles are defended
 			defensePerLevel = 0.4, -- enemy cost x (1 + this * level)
-			slowPerLevel = 0.2, -- enemy capture chance / (1 + this * level)
+			slowPerLevel = 0.2, -- enemy front speed / (1 + this * level)
 		},
 		dock = {
 			name = "Spore Dock",
@@ -85,19 +92,19 @@ local Config = {
 		},
 	},
 	GrowthCostGrowth = 1.6, -- cost = baseCost * this ^ (levels of that kind you own)
-	GrowthMinSpacing = 2, -- no two of your growths within this many tiles (Chebyshev)
+	GrowthMinSpacing = 4, -- no two of your growths within this many tiles (Chebyshev)
 	MaxDefenseMul = 5, -- cap on terrain defense x wall defense for enemy tile cost
-	RaftSpeed = 1.5, -- tiles per tick
+	RaftSpeed = 1.5, -- tiles per tick (15 tiles/s at 1x)
 	MaxRaftsPerPlayer = 3,
-	RaftMaxSearch = 40000, -- A* node cap for a raft path
-	BotRaftMaxSearch = 6000, -- smaller cap for wild colonies' rafts (they only aim nearby)
+	RaftMaxSearch = 80000, -- A* node cap for a raft path (~2 us per node: Brittany to Japan is ~55k)
+	BotRaftMaxSearch = 16000, -- smaller cap for wild colonies' rafts (they only aim nearby)
 	SeaPathWeight = 1.5, -- A* heuristic weight (>1: much faster, paths a little longer than shortest)
-	TradeIntervalTicks = 50, -- each dock may launch a Drift Pod this often
+	TradeIntervalTicks = 100, -- each dock may launch a Drift Pod this often (10 s at 1x)
 	TradeSpeed = 2, -- tiles per tick
 	TradeBaseNutrients = 10, -- each owner gets this + TradeNutrientsPerTile * path length on arrival
-	TradeNutrientsPerTile = 0.4,
+	TradeNutrientsPerTile = 0.2,
 	MaxTradePods = 40, -- active Drift Pods on the whole map
-	TradeMaxSearch = 8000, -- A* node cap for a trade route (routes are cached; longer ones are skipped)
+	TradeMaxSearch = 12000, -- A* node cap for a trade route (routes are cached; longer ones are skipped)
 	TradePathfindsPerTick = 1, -- new (uncached) trade routes searched per tick
 
 	MaxPlayers = 250, -- ids 1..250; 0 = neutral land, 255 = water
@@ -138,6 +145,12 @@ local Config = {
 	UiToastSeconds = 2.2, -- how long short messages ("Raft launched") stay up
 	GrowthIconMin = 8, -- growth icon size on the map, px (scales with zoom)
 	GrowthIconMax = 28,
+	UiGoodColor = { 80, 255, 130 }, -- spores/s and the optimal band while growth is near its peak
+	UiWarnColor = { 255, 170, 40 }, -- spores/s when the pool is outside the optimal band
+	UiMutedColor = { 120, 160, 215 }, -- captions and key hints
+	UiReferenceSize = { 1600, 900 }, -- HUD is designed for this screen; UIScale = min(view / this)
+	UiScaleMin = 0.75, -- HUD scale limits (1366x768 ~ 0.85, 1920x1080 = 1.2)
+	UiScaleMax = 1.5,
 }
 
 -- Nutrients for the next growth or upgrade of `kind`, given the total levels
@@ -148,6 +161,20 @@ function Config.GrowthCost(kind: string, ownedLevels: number): number
 		return math.huge
 	end
 	return math.floor(g.baseCost * Config.GrowthCostGrowth ^ ownedLevels + 0.5)
+end
+
+-- Spore fill band (share of the cap) where regrowth is at least ~85% of its
+-- peak: the "optimal troops" range the HUD shows. Derived from the curve in
+-- Sim.regrowthPerTick (Gaussian below the peak, (1 - d^2)^2 above it).
+do
+	local peak, width, floor = Config.RegrowthPeakFill, Config.RegrowthLowWidth, Config.RegrowthFloor
+	local good = 0.85
+	local low = peak - width * math.sqrt(-math.log((good - floor) / (1 - floor)))
+	local high = peak + (1 - peak) * math.sqrt(1 - math.sqrt(good))
+	Config.OptimalFill = {
+		low = math.ceil(low * 100) / 100,
+		high = math.floor(high * 100) / 100,
+	}
 end
 
 return Config

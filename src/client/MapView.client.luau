@@ -135,14 +135,55 @@ TileDelta.OnClientEvent:Connect(function(buf: any, tick: any)
 	applyDelta(buf)
 end)
 
-local okSnap, w: number, h: number, snapshot: buffer, myId: number?, snapTick: number, snapGrowths: any = pcall(function()
-	return GetSnapshot:InvokeServer()
-end)
-if not okSnap or type(w) ~= "number" or typeof(snapshot) ~= "buffer" then
+local okSnap, w: number, h: number, snapOwner: buffer, myId: number?, snapTick: number, snapGrowths: any, snapNames: any = pcall(
+	function()
+		return GetSnapshot:InvokeServer()
+	end
+)
+if
+	not okSnap
+	or type(w) ~= "number"
+	or type(h) ~= "number"
+	or w < 1
+	or h < 1
+	or typeof(snapOwner) ~= "buffer"
+then
 	fatal("Could not fetch the world from the server.")
 	return
 end
+w, h = math.floor(w), math.floor(h)
 local tileCount = w * h
+if type(snapTick) ~= "number" then
+	snapTick = -math.huge
+end
+
+-- BEGIN decodeOwner (also used by the offline RLE test)
+-- Owner grid from the snapshot: 5-byte records (u8 owner, u32 run length),
+-- row-major. A buffer of exactly w*h bytes is the old raw u8-per-tile grid.
+-- Runs past the end are clipped; a short stream leaves the rest as 0 (neutral).
+local function decodeOwner(src: buffer, count: number): buffer
+	local len = buffer.len(src)
+	if len == count then
+		local out = buffer.create(count)
+		buffer.copy(out, 0, src, 0, count)
+		return out
+	end
+	local out = buffer.create(count)
+	local pos = 0
+	for o = 0, len - 5, 5 do
+		if pos >= count then
+			break
+		end
+		local v = buffer.readu8(src, o)
+		local run = math.min(buffer.readu32(src, o + 1), count - pos)
+		if v ~= 0 and run > 0 then
+			buffer.fill(out, pos, v, run)
+		end
+		pos += run
+	end
+	return out
+end
+-- END decodeOwner
 
 local okImg, editableImage = pcall(function()
 	return AssetService:CreateEditableImage({ Size = Vector2.new(w, h) })
@@ -226,7 +267,7 @@ local function packBase(c: { number }): number
 	return pack(c[1] * brightness, c[2] * brightness, c[3] * brightness)
 end
 
-local owner = snapshot -- local mirror of the owner grid (u8 per tile)
+local owner = decodeOwner(snapOwner, tileCount) -- local mirror of the owner grid (u8 per tile)
 local pixels = buffer.create(tileCount * 4)
 local imageSize = Vector2.new(w, h)
 
@@ -383,12 +424,28 @@ RunService.RenderStepped:Connect(function()
 	if #dirtyList == 0 then
 		return
 	end
+	local minY, maxY = h, -1
 	for _, i in dirtyList do
 		buffer.writeu8(dirtyFlag, i, 0)
 		paint(i)
+		local y = i // w
+		if y < minY then
+			minY = y
+		end
+		if y > maxY then
+			maxY = y
+		end
 	end
 	dirtyList = {}
-	editableImage:WritePixelsBuffer(Vector2.zero, imageSize, pixels)
+	-- Upload only the band of rows that changed (one contiguous slice).
+	local rows = maxY - minY + 1
+	if rows >= h then
+		editableImage:WritePixelsBuffer(Vector2.zero, imageSize, pixels)
+	elseif rows > 0 then
+		local band = buffer.create(rows * w * 4)
+		buffer.copy(band, 0, pixels, minY * w * 4, rows * w * 4)
+		editableImage:WritePixelsBuffer(Vector2.new(0, minY), Vector2.new(w, rows), band)
+	end
 end)
 
 ----------------------------------------------------------------------------
@@ -400,12 +457,13 @@ mapImage.BackgroundTransparency = 1
 mapImage.BorderSizePixel = 0
 mapImage.Active = false
 mapImage.ImageContent = Content.fromObject(editableImage)
-mapImage.ResampleMode = Enum.ResamplerMode.Pixelated
+mapImage.ResampleMode = Enum.ResamplerMode.Pixelated -- crisp tiles, never bilinear
+mapImage.ScaleType = Enum.ScaleType.Stretch -- the label itself always has the exact w:h aspect
 mapImage.Parent = mapFrame
 
 local zoom = 1
-local MIN_ZOOM, MAX_ZOOM = 1, 24
-local offset = Vector2.zero -- image top-left, relative to mapFrame
+local MIN_ZOOM, MAX_ZOOM = 1, 40
+local offset = Vector2.zero -- image top-left, relative to mapFrame (whole pixels)
 
 local function baseSize(): Vector2
 	local v = mapFrame.AbsoluteSize
@@ -413,14 +471,25 @@ local function baseSize(): Vector2
 	return Vector2.new(w * s, h * s)
 end
 
+-- On-screen image size in whole pixels, keeping the exact w:h aspect (the
+-- height follows the rounded width). Every tile / mouse calculation uses this
+-- same size, so the hover outline and clicks match what is drawn.
+local function imgSize(): Vector2
+	local bw = math.max(1, math.floor(baseSize().X * zoom + 0.5))
+	return Vector2.new(bw, math.max(1, math.floor(bw * h / w + 0.5)))
+end
+
 local function applyView()
-	local size = baseSize() * zoom
+	-- Whole-pixel position and size: a fractional position makes the GPU
+	-- resample the pixelated image between texels, which looks soft.
+	offset = Vector2.new(math.floor(offset.X + 0.5), math.floor(offset.Y + 0.5))
+	local size = imgSize()
 	mapImage.Size = UDim2.fromOffset(size.X, size.Y)
 	mapImage.Position = UDim2.fromOffset(offset.X, offset.Y)
 end
 
 local function centerView()
-	offset = (mapFrame.AbsoluteSize - baseSize() * zoom) / 2
+	offset = (mapFrame.AbsoluteSize - imgSize()) / 2
 	applyView()
 end
 
@@ -436,20 +505,20 @@ local function mouseInFrame(): Vector2
 end
 
 local function zoomAt(point: Vector2, factor: number)
-	local oldSize = baseSize() * zoom
+	local oldSize = imgSize()
 	local newZoom = math.clamp(zoom * factor, MIN_ZOOM, MAX_ZOOM)
 	if newZoom == zoom then
 		return
 	end
 	local u = (point - offset) / oldSize -- 0..1 position on the image under the cursor
 	zoom = newZoom
-	offset = point - u * (baseSize() * zoom)
+	offset = point - u * imgSize()
 	applyView()
 end
 
 -- Returns the tile under the mouse, or nil if the mouse is off the map.
 local function tileUnderMouse(): number?
-	local rel = (mouseInFrame() - offset) / (baseSize() * zoom)
+	local rel = (mouseInFrame() - offset) / imgSize()
 	if rel.X < 0 or rel.X >= 1 or rel.Y < 0 or rel.Y >= 1 then
 		return nil
 	end
@@ -459,187 +528,326 @@ local function tileUnderMouse(): number?
 end
 
 ----------------------------------------------------------------------------
--- HUD
+-- HUD. Each HUD block carries its own UIScale (never the ScreenGui or the map,
+-- so the mouse / tile math stays in plain screen pixels). Sizes below are
+-- design pixels for a UiReferenceSize screen (1600 x 900); the scale follows
+-- the viewport, so 1366x768 is ~0.85 and 1920x1080 is 1.2.
 
--- Title, top-centre.
-local title = makeLabel("Title", gui)
-title.AnchorPoint = Vector2.new(0.5, 0)
-title.Position = UDim2.new(0.5, 0, 0, 10)
-title.Size = UDim2.fromOffset(320, 40)
-title.TextSize = 34
-title.TextColor3 = ACCENT
-title.TextStrokeTransparency = 0
-title.Text = "SPOREFALL"
-title.ZIndex = 5
-
--- Stats panel, top-left.
-local hud = Instance.new("Frame")
-hud.Name = "Hud"
-hud.Size = UDim2.fromOffset(280, 5 * 26 + 16)
-hud.Position = UDim2.fromOffset(12, 60)
-stylePanel(hud)
-hud.Parent = gui
-
-local sporesLabel = makeLabel("Spores", hud)
-local tilesLabel = makeLabel("Tiles", hud)
-local nutrientsLabel = makeLabel("Nutrients", hud)
-local incomeLabel = makeLabel("Income", hud)
-local flightLabel = makeLabel("InFlight", hud)
-for k, l in { sporesLabel, tilesLabel, nutrientsLabel, incomeLabel, flightLabel } do
-	l.Size = UDim2.new(1, -24, 0, 24)
-	l.Position = UDim2.fromOffset(12, 8 + (k - 1) * 26)
-	l.TextXAlignment = Enum.TextXAlignment.Left
-	l.TextSize = 16
-end
-nutrientsLabel.TextColor3 = GOLD
-incomeLabel.TextColor3 = GOLD
-incomeLabel.TextTransparency = 0.25
-incomeLabel.Text = "INCOME  +0.0/s"
-sporesLabel.Text = "SPORES  -"
-tilesLabel.Text = "TILES  0"
-nutrientsLabel.Text = "NUTRIENTS  0"
-flightLabel.Text = "SPREADING  0"
-
--- Hint / death message, under the title.
-local hint = makeLabel("Hint", gui)
-hint.AnchorPoint = Vector2.new(0.5, 0)
-hint.Size = UDim2.new(1, 0, 0, 28)
-hint.Position = UDim2.new(0.5, 0, 0, 52)
-hint.TextSize = 18
-hint.ZIndex = 5
-hint.Text = if myId then "CLICK LAND TO PLANT YOUR COLONY" else "SERVER FULL - SPECTATING"
-
--- Leaderboard, top-right. Hidden until the server sends colony data.
-local LEADER_ROWS = 5
-local board = Instance.new("Frame")
-board.Name = "Leaderboard"
-board.AnchorPoint = Vector2.new(1, 0)
-board.Position = UDim2.new(1, -12, 0, 60)
-board.Size = UDim2.fromOffset(230, 34 + LEADER_ROWS * 22)
-board.Visible = false
-stylePanel(board)
-board.Parent = gui
-
-local boardTitle = makeLabel("Title", board)
-boardTitle.Size = UDim2.new(1, -20, 0, 24)
-boardTitle.Position = UDim2.fromOffset(10, 6)
-boardTitle.TextSize = 16
-boardTitle.TextColor3 = ACCENT
-boardTitle.TextXAlignment = Enum.TextXAlignment.Left
-boardTitle.Text = "TOP COLONIES"
-
-local boardNames: { TextLabel } = {}
-local boardTiles: { TextLabel } = {}
-for r = 1, LEADER_ROWS do
-	local y = 32 + (r - 1) * 22
-	local nameL = makeLabel("Name" .. r, board)
-	nameL.Size = UDim2.new(1, -90, 0, 20)
-	nameL.Position = UDim2.fromOffset(10, y)
-	nameL.TextSize = 14
-	nameL.TextXAlignment = Enum.TextXAlignment.Left
-	nameL.TextTruncate = Enum.TextTruncate.AtEnd
-	local tilesL = makeLabel("Tiles" .. r, board)
-	tilesL.Size = UDim2.fromOffset(70, 20)
-	tilesL.Position = UDim2.new(1, -80, 0, y)
-	tilesL.TextSize = 14
-	tilesL.TextXAlignment = Enum.TextXAlignment.Right
-	boardNames[r] = nameL
-	boardTiles[r] = tilesL
+local function cfgColor(key: string, fallback: { number }): Color3
+	local c = CFG[key]
+	return rgb(if type(c) == "table" and #c >= 3 then c else fallback)
 end
 
-local function updateBoard(colonies: any)
-	if type(colonies) ~= "table" or #colonies == 0 then
-		board.Visible = false
-		return
-	end
-	local shown = 0
-	for r = 1, LEADER_ROWS do
-		local c = colonies[r]
-		local nameL, tilesL = boardNames[r], boardTiles[r]
-		if type(c) == "table" then
-			shown = r
-			local id = if type(c.id) == "number" then c.id else 0
-			local col = if id >= 1 and id <= 254 then rgb(colorForId(id)) else TEXT
-			nameL.Text = string.format("%d. %s", r, tostring(c.name or "?"))
-			tilesL.Text = tostring(math.floor(if type(c.tiles) == "number" then c.tiles else 0))
-			nameL.TextColor3 = col
-			tilesL.TextColor3 = col
-			nameL.Visible = true
-			tilesL.Visible = true
-		else
-			nameL.Visible = false
-			tilesL.Visible = false
+local GOOD = cfgColor("UiGoodColor", { 80, 255, 130 })
+local WARN = cfgColor("UiWarnColor", { 255, 170, 40 })
+local MUTED = cfgColor("UiMutedColor", { 120, 160, 215 })
+local BAR_BG = Color3.fromRGB(14, 22, 58)
+
+local UI_REF = if type(CFG.UiReferenceSize) == "table" and #CFG.UiReferenceSize >= 2
+	then Vector2.new(CFG.UiReferenceSize[1], CFG.UiReferenceSize[2])
+	else Vector2.new(1600, 900)
+local UI_MIN = if type(CFG.UiScaleMin) == "number" then CFG.UiScaleMin else 0.75
+local UI_MAX = if type(CFG.UiScaleMax) == "number" then CFG.UiScaleMax else 1.5
+local MARGIN = 12 -- screen px between HUD blocks and the screen edge
+
+-- Spore pool fill (share of the cap) where regrowth is near its peak.
+local OPT_LOW, OPT_HIGH = 0.35, 0.6
+do
+	local of = CFG.OptimalFill
+	if type(of) == "table" then
+		local lo = if type(of.low) == "number" then of.low else of[1]
+		local hi = if type(of.high) == "number" then of.high else of[2]
+		if type(lo) == "number" and type(hi) == "number" and hi > lo then
+			OPT_LOW, OPT_HIGH = math.clamp(lo, 0, 1), math.clamp(hi, 0, 1)
 		end
 	end
-	board.Size = UDim2.fromOffset(230, 38 + shown * 22)
-	board.Visible = shown > 0
 end
 
--- Send-% bar, bottom-centre: neon toggle buttons.
-local bar = Instance.new("Frame")
-bar.Name = "SendBar"
-bar.AnchorPoint = Vector2.new(0.5, 1)
-bar.Position = UDim2.new(0.5, 0, 1, -16)
-bar.Size = UDim2.fromOffset(#Config.SendPresets * 98 + 90, 52)
-stylePanel(bar)
-bar.Parent = gui
-local barLayout = Instance.new("UIListLayout")
-barLayout.FillDirection = Enum.FillDirection.Horizontal
-barLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
-barLayout.VerticalAlignment = Enum.VerticalAlignment.Center
-barLayout.Padding = UDim.new(0, 8)
-barLayout.SortOrder = Enum.SortOrder.LayoutOrder
-barLayout.Parent = bar
+local uiScale = 1
+local uiScales: { UIScale } = {}
+local function scaled(f: GuiObject)
+	local s = Instance.new("UIScale")
+	s.Scale = uiScale
+	s.Parent = f
+	table.insert(uiScales, s)
+end
+local function updateUiScale()
+	local v = mapFrame.AbsoluteSize -- the map frame covers the whole screen
+	if v.X <= 0 or v.Y <= 0 then
+		return
+	end
+	uiScale = math.clamp(math.min(v.X / UI_REF.X, v.Y / UI_REF.Y), UI_MIN, UI_MAX)
+	for _, s in uiScales do
+		s.Scale = uiScale
+	end
+end
+updateUiScale()
+mapFrame:GetPropertyChangedSignal("AbsoluteSize"):Connect(updateUiScale)
 
-local sendTitle = makeLabel("SendTitle", bar)
-sendTitle.Size = UDim2.fromOffset(70, 36)
-sendTitle.TextColor3 = ACCENT
-sendTitle.Text = "SEND"
-sendTitle.LayoutOrder = 0
+local function hex(c: Color3): string
+	return string.format("#%02x%02x%02x", math.floor(c.R * 255 + 0.5), math.floor(c.G * 255 + 0.5), math.floor(c.B * 255 + 0.5))
+end
 
-local share = Config.DefaultSend
-local presetButtons: { TextButton } = {}
+-- 1234567 -> "1,234,567"
+local function fmtInt(n: number): string
+	if n ~= n or math.abs(n) >= 1e15 then
+		return "-"
+	end
+	local s = string.format("%.0f", math.abs(n))
+	local out = string.reverse((string.gsub(string.reverse(s), "(%d%d%d)", "%1,")))
+	if string.sub(out, 1, 1) == "," then
+		out = string.sub(out, 2)
+	end
+	return (if n <= -0.5 then "-" else "") .. out
+end
 
-local function refreshButtons()
-	for k, b in presetButtons do
-		local selected = math.abs(Config.SendPresets[k] - share) < 1e-6
-		b.BackgroundColor3 = if selected then ACCENT else PANEL
-		b.BackgroundTransparency = if selected then 0 else 0.2
-		b.TextColor3 = if selected then PANEL else ACCENT
-		b.TextStrokeTransparency = if selected then 1 else 0.3
+-- Per-second rates: one decimal below 100, whole numbers above.
+local function fmtRate(r: number): string
+	local sign = if r < 0 then "-" else "+"
+	local a = math.abs(r)
+	return sign .. (if a >= 100 then fmtInt(a) else string.format("%.1f", a))
+end
+
+local function text(name: string, parent: Instance, size: number, color: Color3, height: number): TextLabel
+	local l = makeLabel(name, parent)
+	l.Size = UDim2.new(1, 0, 0, height)
+	l.TextSize = size
+	l.TextColor3 = color
+	l.TextXAlignment = Enum.TextXAlignment.Left
+	return l
+end
+
+local function listLayout(parent: Instance, dir: Enum.FillDirection, pad: number): UIListLayout
+	local l = Instance.new("UIListLayout")
+	l.FillDirection = dir
+	l.Padding = UDim.new(0, pad)
+	l.SortOrder = Enum.SortOrder.LayoutOrder
+	l.VerticalAlignment = Enum.VerticalAlignment.Center
+	l.Parent = parent
+	return l
+end
+
+local function padding(parent: Instance, x: number, y: number)
+	local p = Instance.new("UIPadding")
+	p.PaddingLeft = UDim.new(0, x)
+	p.PaddingRight = UDim.new(0, x)
+	p.PaddingTop = UDim.new(0, y)
+	p.PaddingBottom = UDim.new(0, y)
+	p.Parent = parent
+end
+
+local function blank(name: string, parent: Instance): Frame
+	local f = Instance.new("Frame")
+	f.Name = name
+	f.BackgroundTransparency = 1
+	f.BorderSizePixel = 0
+	f.Parent = parent
+	return f
+end
+
+-- Neon toggle button style shared by the send and speed buttons.
+local function styleToggle(b: TextButton, selected: boolean)
+	b.BackgroundColor3 = if selected then ACCENT else PANEL
+	b.BackgroundTransparency = if selected then 0 else 0.2
+	b.TextColor3 = if selected then PANEL else ACCENT
+	b.TextStrokeTransparency = if selected then 1 else 0.3
+	for _, c in b:GetChildren() do
+		if c:IsA("TextLabel") then
+			c.TextColor3 = if selected then PANEL else MUTED
+			c.TextStrokeTransparency = if selected then 1 else 0.4
+		end
 	end
 end
 
-local function selectPreset(k: number)
-	local v = Config.SendPresets[k]
-	if v then
-		share = v
-		refreshButtons()
-	end
-end
-
-for k, v in Config.SendPresets do
+local function toggleButton(name: string, parent: Instance, size: Vector2, label: string, key: string?): TextButton
 	local b = Instance.new("TextButton")
-	b.Name = "Send" .. k
-	b.Size = UDim2.fromOffset(90, 36)
-	b.LayoutOrder = k
+	b.Name = name
+	b.Size = UDim2.fromOffset(size.X, size.Y)
 	b.AutoButtonColor = false
 	b.BorderSizePixel = 0
 	b.FontFace = FONT
-	b.TextSize = 15
+	b.TextSize = 18
 	b.TextStrokeColor3 = TEXT_STROKE
-	b.Text = string.format("%d%% [%d]", math.floor(v * 100 + 0.5), k)
-	b.Parent = bar
+	b.Text = label
+	b.Parent = parent
 	addCorner(b, 4)
 	addStroke(b, ACCENT, 1)
-	b.Activated:Connect(function()
-		selectPreset(k)
-	end)
-	presetButtons[k] = b
+	if key then
+		b.TextYAlignment = Enum.TextYAlignment.Top
+		local p = Instance.new("UIPadding")
+		p.PaddingTop = UDim.new(0, 6)
+		p.Parent = b
+		local k = makeLabel("Key", b)
+		k.AnchorPoint = Vector2.new(0.5, 1)
+		k.Position = UDim2.new(0.5, 0, 1, -2)
+		k.Size = UDim2.new(1, 0, 0, 12)
+		k.TextSize = 11
+		k.Text = key
+	end
+	return b
 end
-refreshButtons()
 
--- Speed bar, under the stats panel: neon toggle buttons, one per speed.
+-- Title and hint, top-centre. The title stays small; the hint says what a click does.
+local topCenter = blank("TopCenter", gui)
+topCenter.AnchorPoint = Vector2.new(0.5, 0)
+topCenter.Position = UDim2.new(0.5, 0, 0, MARGIN)
+topCenter.Size = UDim2.fromOffset(560, 48)
+topCenter.ZIndex = 5
+scaled(topCenter)
+
+local title = makeLabel("Title", topCenter)
+title.Size = UDim2.new(1, 0, 0, 20)
+title.TextSize = 18
+title.TextColor3 = ACCENT
+title.TextStrokeTransparency = 0
+title.Text = "SPOREFALL"
+
+local hint = makeLabel("Hint", topCenter)
+hint.Position = UDim2.fromOffset(0, 24)
+hint.Size = UDim2.new(1, 0, 0, 22)
+hint.TextSize = 16
+hint.Text = if myId then "CLICK LAND TO PLANT YOUR COLONY" else "SERVER FULL - SPECTATING"
+
+----------------------------------------------------------------------------
+-- Colony panel, top-left: who you are, spores (big), the spore bar with the
+-- optimal band, spores per second, then tiles / nutrients / spreading.
+
+local PANEL_W = 320
+local colonyPanel = Instance.new("Frame")
+colonyPanel.Name = "ColonyPanel"
+colonyPanel.Position = UDim2.fromOffset(MARGIN, MARGIN)
+colonyPanel.Size = UDim2.fromOffset(PANEL_W, 0)
+colonyPanel.AutomaticSize = Enum.AutomaticSize.Y
+stylePanel(colonyPanel)
+colonyPanel.Active = true -- clicks on the HUD do not reach the map
+colonyPanel.Parent = gui
+scaled(colonyPanel)
+padding(colonyPanel, 14, 12)
+listLayout(colonyPanel, Enum.FillDirection.Vertical, 4)
+
+local whoCaption = text("WhoCaption", colonyPanel, 12, MUTED, 14)
+whoCaption.Text = if myId then "YOUR COLONY" else "SPECTATING"
+whoCaption.LayoutOrder = 1
+
+local whoName = text("Who", colonyPanel, 20, rgb(Config.LocalPlayerColor), 22)
+whoName.TextTruncate = Enum.TextTruncate.AtEnd
+whoName.Text = string.upper(localPlayer.Name)
+whoName.LayoutOrder = 2
+
+local sporeHead = blank("SporeHead", colonyPanel)
+sporeHead.Size = UDim2.new(1, 0, 0, 16)
+sporeHead.LayoutOrder = 3
+local sporeCaption = text("Caption", sporeHead, 13, MUTED, 16)
+sporeCaption.Text = "SPORES"
+local capLabel = text("Cap", sporeHead, 13, MUTED, 16)
+capLabel.TextXAlignment = Enum.TextXAlignment.Right
+capLabel.Text = "CAP -"
+
+local sporesBig = text("Spores", colonyPanel, 40, TEXT, 40)
+sporesBig.Text = "-"
+sporesBig.LayoutOrder = 4
+
+-- Spore bar: fill = spores / cap, the optimal band in green, a bright marker at the fill.
+local barHolder = blank("SporeBar", colonyPanel)
+barHolder.Size = UDim2.new(1, 0, 0, 32)
+barHolder.LayoutOrder = 5
+
+local sporeBar = Instance.new("Frame")
+sporeBar.Name = "Bar"
+sporeBar.Position = UDim2.fromOffset(0, 4)
+sporeBar.Size = UDim2.new(1, 0, 0, 14)
+sporeBar.BackgroundColor3 = BAR_BG
+sporeBar.BorderSizePixel = 0
+sporeBar.Parent = barHolder
+addCorner(sporeBar, 3)
+addStroke(sporeBar, ACCENT, 1).Transparency = 0.5
+
+local sporeFill = Instance.new("Frame")
+sporeFill.Name = "Fill"
+sporeFill.Size = UDim2.fromScale(0, 1)
+sporeFill.BackgroundColor3 = ACCENT
+sporeFill.BackgroundTransparency = 0.35
+sporeFill.BorderSizePixel = 0
+sporeFill.ZIndex = 1
+sporeFill.Parent = sporeBar
+addCorner(sporeFill, 3)
+
+local band = Instance.new("Frame")
+band.Name = "OptimalBand"
+band.Position = UDim2.fromScale(OPT_LOW, 0)
+band.Size = UDim2.fromScale(OPT_HIGH - OPT_LOW, 1)
+band.BackgroundColor3 = GOOD
+band.BackgroundTransparency = 0.6
+band.BorderSizePixel = 0
+band.ZIndex = 2
+band.Parent = sporeBar
+addStroke(band, GOOD, 1).Transparency = 0.2
+
+local marker = Instance.new("Frame")
+marker.Name = "Marker"
+marker.AnchorPoint = Vector2.new(0.5, 0.5)
+marker.Position = UDim2.fromScale(0, 0.5)
+marker.Size = UDim2.new(0, 3, 1, 8)
+marker.BackgroundColor3 = TEXT
+marker.BorderSizePixel = 0
+marker.ZIndex = 3
+marker.Parent = sporeBar
+
+local bandLabel = makeLabel("OptimalLabel", barHolder)
+bandLabel.AnchorPoint = Vector2.new(0.5, 0)
+bandLabel.Position = UDim2.new((OPT_LOW + OPT_HIGH) / 2, 0, 0, 20)
+bandLabel.Size = UDim2.fromOffset(80, 11)
+bandLabel.TextSize = 10
+bandLabel.TextColor3 = GOOD
+bandLabel.Text = "OPTIMAL"
+
+local rateLabel = text("SporeRate", colonyPanel, 26, GOOD, 28)
+rateLabel.Text = "+0.0 spores/s"
+rateLabel.LayoutOrder = 6
+
+local rateHint = text("SporeHint", colonyPanel, 12, MUTED, 0)
+rateHint.AutomaticSize = Enum.AutomaticSize.Y
+rateHint.TextWrapped = true
+rateHint.Text = "Plant your colony to start growing"
+rateHint.LayoutOrder = 7
+
+local divider = Instance.new("Frame")
+divider.Name = "Divider"
+divider.Size = UDim2.new(1, 0, 0, 1)
+divider.BackgroundColor3 = ACCENT
+divider.BackgroundTransparency = 0.6
+divider.BorderSizePixel = 0
+divider.LayoutOrder = 8
+divider.Parent = colonyPanel
+
+local function statRow(name: string, order: number, color: Color3): TextLabel
+	local row = blank(name, colonyPanel)
+	row.Size = UDim2.new(1, 0, 0, 24)
+	row.LayoutOrder = order
+	local cap = text("Caption", row, 14, MUTED, 24)
+	cap.Text = string.upper(name)
+	local v = text("Value", row, 20, color, 24)
+	v.TextXAlignment = Enum.TextXAlignment.Right
+	v.RichText = true
+	v.Text = "0"
+	return v
+end
+local tilesValue = statRow("Tiles", 9, TEXT)
+local nutrientsValue = statRow("Nutrients", 10, GOLD)
+local spreadingValue = statRow("Spreading", 11, TEXT)
+
+----------------------------------------------------------------------------
+-- Right column, top-right: speed buttons, then the leaderboard.
+
+local RIGHT_W = 280
+local rightCol = blank("RightColumn", gui)
+rightCol.AnchorPoint = Vector2.new(1, 0)
+rightCol.Position = UDim2.new(1, -MARGIN, 0, MARGIN)
+rightCol.Size = UDim2.fromOffset(RIGHT_W, 0)
+rightCol.AutomaticSize = Enum.AutomaticSize.Y
+scaled(rightCol)
+listLayout(rightCol, Enum.FillDirection.Vertical, 8)
+
 local SPEEDS: { number } = if type(CFG.SpeedOptions) == "table" and #CFG.SpeedOptions > 0
 	then CFG.SpeedOptions
 	else { 1, 2, 3, 5 }
@@ -648,27 +856,28 @@ local speedButtons: { TextButton } = {}
 
 local speedBar = Instance.new("Frame")
 speedBar.Name = "SpeedBar"
-speedBar.Position = UDim2.fromOffset(12, 60 + hud.Size.Y.Offset + 10)
-speedBar.Size = UDim2.fromOffset(math.max(280, 80 + #SPEEDS * 50), 44)
+speedBar.Size = UDim2.new(1, 0, 0, 42)
+speedBar.LayoutOrder = 1
 stylePanel(speedBar)
-speedBar.Parent = gui
-local speedLayout = Instance.new("UIListLayout")
-speedLayout.FillDirection = Enum.FillDirection.Horizontal
-speedLayout.HorizontalAlignment = Enum.HorizontalAlignment.Left
-speedLayout.VerticalAlignment = Enum.VerticalAlignment.Center
-speedLayout.Padding = UDim.new(0, 6)
-speedLayout.SortOrder = Enum.SortOrder.LayoutOrder
-speedLayout.Parent = speedBar
-local speedPad = Instance.new("UIPadding")
-speedPad.PaddingLeft = UDim.new(0, 8)
-speedPad.Parent = speedBar
+speedBar.Active = true
+speedBar.Parent = rightCol
+padding(speedBar, 10, 0)
+listLayout(speedBar, Enum.FillDirection.Horizontal, 5)
 
 local speedTitle = makeLabel("SpeedTitle", speedBar)
-speedTitle.Size = UDim2.fromOffset(64, 30)
-speedTitle.TextSize = 16
+speedTitle.Size = UDim2.fromOffset(54, 28)
+speedTitle.TextSize = 14
 speedTitle.TextColor3 = ACCENT
+speedTitle.TextXAlignment = Enum.TextXAlignment.Left
 speedTitle.Text = "SPEED"
 speedTitle.LayoutOrder = 0
+
+local speedKeys = makeLabel("SpeedKeys", speedBar)
+speedKeys.Size = UDim2.fromOffset(28, 28)
+speedKeys.TextSize = 12
+speedKeys.TextColor3 = MUTED
+speedKeys.Text = ", ."
+speedKeys.LayoutOrder = 100
 
 local function speedLabel(v: number): string
 	return if v == math.floor(v) then string.format("%dx", v) else string.format("%gx", v)
@@ -676,11 +885,7 @@ end
 
 local function refreshSpeedButtons()
 	for k, b in speedButtons do
-		local selected = math.abs(SPEEDS[k] - speed) < 1e-6
-		b.BackgroundColor3 = if selected then ACCENT else PANEL
-		b.BackgroundTransparency = if selected then 0 else 0.2
-		b.TextColor3 = if selected then PANEL else ACCENT
-		b.TextStrokeTransparency = if selected then 1 else 0.3
+		styleToggle(b, math.abs(SPEEDS[k] - speed) < 1e-6)
 	end
 end
 
@@ -707,25 +912,190 @@ local function stepSpeed(dir: number)
 end
 
 for k, v in SPEEDS do
-	local b = Instance.new("TextButton")
-	b.Name = "Speed" .. k
-	b.Size = UDim2.fromOffset(44, 30)
-	b.LayoutOrder = k
-	b.AutoButtonColor = false
-	b.BorderSizePixel = 0
-	b.FontFace = FONT
+	local b = toggleButton("Speed" .. k, speedBar, Vector2.new(38, 28), speedLabel(v), nil)
 	b.TextSize = 15
-	b.TextStrokeColor3 = TEXT_STROKE
-	b.Text = speedLabel(v)
-	b.Parent = speedBar
-	addCorner(b, 4)
-	addStroke(b, ACCENT, 1)
+	b.LayoutOrder = k
 	b.Activated:Connect(function()
 		requestSpeed(v)
 	end)
 	speedButtons[k] = b
 end
 refreshSpeedButtons()
+
+-- Colony names: from the snapshot and the Names remote ({ [tostring(id)] = name }),
+-- with the leaderboard names as a fallback.
+local nameOf: { [number]: string } = {}
+local boardNameOf: { [number]: string } = {}
+
+local function setNames(map: any)
+	if type(map) ~= "table" then
+		return
+	end
+	table.clear(nameOf)
+	for k, v in map do
+		local id = tonumber(k)
+		if id and v ~= nil then
+			nameOf[id] = tostring(v)
+		end
+	end
+end
+setNames(snapNames)
+
+local function ownerName(o: number): string
+	if myId ~= nil and o == myId then
+		return "Your colony (" .. localPlayer.Name .. ")"
+	end
+	return nameOf[o] or boardNameOf[o] or ("Colony #" .. o)
+end
+
+-- Leaderboard. Hidden until the server sends colony data.
+local LEADER_ROWS = 5
+local board = Instance.new("Frame")
+board.Name = "Leaderboard"
+board.Size = UDim2.fromScale(1, 0)
+board.AutomaticSize = Enum.AutomaticSize.Y
+board.LayoutOrder = 2
+board.Visible = false
+stylePanel(board)
+board.Active = true
+board.Parent = rightCol
+padding(board, 12, 8)
+listLayout(board, Enum.FillDirection.Vertical, 2)
+
+local boardTitle = text("Title", board, 14, ACCENT, 20)
+boardTitle.Text = "TOP COLONIES"
+boardTitle.LayoutOrder = 0
+
+local boardNames: { TextLabel } = {}
+local boardTiles: { TextLabel } = {}
+local boardRows: { Frame } = {}
+for r = 1, LEADER_ROWS do
+	local row = blank("Row" .. r, board)
+	row.Size = UDim2.new(1, 0, 0, 22)
+	row.LayoutOrder = r
+	local nameL = text("Name", row, 14, TEXT, 22)
+	nameL.Size = UDim2.new(1, -72, 0, 22)
+	nameL.TextTruncate = Enum.TextTruncate.AtEnd
+	local tilesL = text("Tiles", row, 14, TEXT, 22)
+	tilesL.AnchorPoint = Vector2.new(1, 0)
+	tilesL.Position = UDim2.fromScale(1, 0)
+	tilesL.Size = UDim2.fromOffset(68, 22)
+	tilesL.TextXAlignment = Enum.TextXAlignment.Right
+	boardRows[r] = row
+	boardNames[r] = nameL
+	boardTiles[r] = tilesL
+end
+
+local function updateBoard(colonies: any)
+	table.clear(boardNameOf)
+	if type(colonies) ~= "table" then
+		board.Visible = false
+		return
+	end
+	for _, c in colonies do
+		if type(c) == "table" and type(c.id) == "number" and c.name ~= nil then
+			boardNameOf[c.id] = tostring(c.name)
+		end
+	end
+	local shown = 0
+	for r = 1, LEADER_ROWS do
+		local c = colonies[r]
+		if type(c) == "table" then
+			shown = r
+			local id = if type(c.id) == "number" then c.id else 0
+			local col = if id >= 1 and id <= 254 then rgb(colorForId(id)) else TEXT
+			local nm = if id >= 1 then ownerName(id) else tostring(c.name or "?")
+			boardNames[r].Text = string.format("%d. %s", r, nm)
+			boardTiles[r].Text = fmtInt(if type(c.tiles) == "number" then c.tiles else 0)
+			boardNames[r].TextColor3 = col
+			boardTiles[r].TextColor3 = col
+			boardRows[r].Visible = true
+		else
+			boardRows[r].Visible = false
+		end
+	end
+	board.Visible = shown > 0
+end
+
+----------------------------------------------------------------------------
+-- Bottom dock, bottom-centre: GROW (build buttons, filled in below) | SEND %.
+
+local dock = Instance.new("Frame")
+dock.Name = "Dock"
+dock.AnchorPoint = Vector2.new(0.5, 1)
+dock.Position = UDim2.new(0.5, 0, 1, -MARGIN)
+dock.Size = UDim2.fromOffset(0, 0)
+dock.AutomaticSize = Enum.AutomaticSize.XY
+stylePanel(dock)
+dock.Active = true
+dock.Parent = gui
+scaled(dock)
+padding(dock, 12, 8)
+listLayout(dock, Enum.FillDirection.Horizontal, 14)
+
+-- A captioned group of buttons; returns the row the buttons go in.
+local function dockSection(name: string, caption: string, order: number): Frame
+	local sec = blank(name, dock)
+	sec.Size = UDim2.fromOffset(0, 66)
+	sec.AutomaticSize = Enum.AutomaticSize.X
+	sec.LayoutOrder = order
+	local l = listLayout(sec, Enum.FillDirection.Vertical, 4)
+	l.VerticalAlignment = Enum.VerticalAlignment.Top
+	local cap = makeLabel("Caption", sec)
+	cap.Size = UDim2.fromOffset(0, 16)
+	cap.AutomaticSize = Enum.AutomaticSize.X
+	cap.TextSize = 12
+	cap.TextColor3 = MUTED
+	cap.TextXAlignment = Enum.TextXAlignment.Left
+	cap.Text = caption
+	cap.LayoutOrder = 0
+	local row = blank("Buttons", sec)
+	row.Size = UDim2.fromOffset(0, 46)
+	row.AutomaticSize = Enum.AutomaticSize.X
+	row.LayoutOrder = 1
+	listLayout(row, Enum.FillDirection.Horizontal, 6)
+	return row
+end
+
+local growRow = dockSection("Grow", "GROW  (NUTRIENTS)", 1)
+
+local dockSep = Instance.new("Frame")
+dockSep.Name = "Separator"
+dockSep.Size = UDim2.fromOffset(1, 58)
+dockSep.BackgroundColor3 = ACCENT
+dockSep.BackgroundTransparency = 0.6
+dockSep.BorderSizePixel = 0
+dockSep.LayoutOrder = 2
+dockSep.Parent = dock
+
+local sendRow = dockSection("Send", "SEND SPORES", 3)
+
+local share = Config.DefaultSend
+local presetButtons: { TextButton } = {}
+
+local function refreshButtons()
+	for k, b in presetButtons do
+		styleToggle(b, math.abs(Config.SendPresets[k] - share) < 1e-6)
+	end
+end
+
+local function selectPreset(k: number)
+	local v = Config.SendPresets[k]
+	if v then
+		share = v
+		refreshButtons()
+	end
+end
+
+for k, v in Config.SendPresets do
+	local b = toggleButton("Send" .. k, sendRow, Vector2.new(70, 46), string.format("%d%%", math.floor(v * 100 + 0.5)), tostring(k))
+	b.LayoutOrder = k
+	b.Activated:Connect(function()
+		selectPreset(k)
+	end)
+	presetButtons[k] = b
+end
+refreshButtons()
 
 ----------------------------------------------------------------------------
 -- Growths (phase 3): buildings on your own tiles, paid for with nutrients.
@@ -851,7 +1221,7 @@ local function makeShape(kind: string, parent: Instance, color: Color3): (Frame,
 end
 
 ----------------------------------------------------------------------------
--- Build bar, bottom-centre above the send bar. Q / W / E pick a growth and
+-- Build buttons, in the dock's GROW section. Q / W / E pick a growth and
 -- enter placement mode.
 
 local BUILD_KEYS: { Enum.KeyCode } = {
@@ -867,27 +1237,6 @@ local INVALID = rgb(if type(CFG.UiInvalidColor) == "table" then CFG.UiInvalidCol
 local DISABLED = Color3.fromRGB(90, 100, 130)
 
 local placingKind: string? = nil -- growth kind being placed, nil when not in placement mode
-
-local buildBar = Instance.new("Frame")
-buildBar.Name = "BuildBar"
-buildBar.AnchorPoint = Vector2.new(0.5, 1)
-buildBar.Position = UDim2.new(0.5, 0, 1, -16 - 52 - 10)
-buildBar.Size = UDim2.fromOffset(#GROWTH_ORDER * 188 + 90, 52)
-stylePanel(buildBar)
-buildBar.Parent = gui
-local buildLayout = Instance.new("UIListLayout")
-buildLayout.FillDirection = Enum.FillDirection.Horizontal
-buildLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
-buildLayout.VerticalAlignment = Enum.VerticalAlignment.Center
-buildLayout.Padding = UDim.new(0, 8)
-buildLayout.SortOrder = Enum.SortOrder.LayoutOrder
-buildLayout.Parent = buildBar
-
-local buildTitle = makeLabel("BuildTitle", buildBar)
-buildTitle.Size = UDim2.fromOffset(70, 36)
-buildTitle.TextColor3 = ACCENT
-buildTitle.Text = "GROW"
-buildTitle.LayoutOrder = 0
 
 type BuildButton = {
 	button: TextButton,
@@ -911,7 +1260,7 @@ local function refreshBuildButtons()
 		bb.shapeStroke.Color = fg
 		bb.name.TextColor3 = fg
 		bb.name.TextStrokeTransparency = if selected then 1 else 0.3
-		bb.cost.Text = if cost == nil then "?" elseif cost == math.huge then "-" else tostring(math.ceil(cost))
+		bb.cost.Text = if cost == nil then "?" elseif cost == math.huge then "-" else fmtInt(math.ceil(cost)) .. " N"
 		bb.cost.TextColor3 = if selected then PANEL elseif affordable then GOLD else DANGER
 		bb.cost.TextStrokeTransparency = if selected then 1 else 0.3
 	end
@@ -938,35 +1287,35 @@ end
 for k, kind in GROWTH_ORDER do
 	local b = Instance.new("TextButton")
 	b.Name = "Build_" .. kind
-	b.Size = UDim2.fromOffset(180, 40)
+	b.Size = UDim2.fromOffset(176, 46)
 	b.LayoutOrder = k
 	b.AutoButtonColor = false
 	b.BorderSizePixel = 0
 	b.Text = ""
-	b.Parent = buildBar
+	b.Parent = growRow
 	addCorner(b, 4)
 	local stroke = addStroke(b, ACCENT, 1)
 
 	local iconHolder = Instance.new("Frame")
 	iconHolder.Name = "Icon"
 	iconHolder.BackgroundTransparency = 1
-	iconHolder.Size = UDim2.fromOffset(20, 20)
-	iconHolder.Position = UDim2.fromOffset(8, 10)
+	iconHolder.Size = UDim2.fromOffset(22, 22)
+	iconHolder.Position = UDim2.fromOffset(9, 12)
 	iconHolder.Parent = b
 	local _, shapeStroke = makeShape(kind, iconHolder, ACCENT)
 
 	local nameL = makeLabel("Name", b)
-	nameL.Size = UDim2.new(1, -40, 0, 18)
-	nameL.Position = UDim2.fromOffset(34, 3)
+	nameL.Size = UDim2.new(1, -44, 0, 18)
+	nameL.Position = UDim2.fromOffset(38, 5)
 	nameL.TextSize = 14
 	nameL.TextXAlignment = Enum.TextXAlignment.Left
 	nameL.TextTruncate = Enum.TextTruncate.AtEnd
 	local key = BUILD_KEY_NAMES[k]
-	nameL.Text = string.upper(growthName(kind)) .. (if key then " [" .. key .. "]" else "")
+	nameL.Text = (if key then "[" .. key .. "] " else "") .. string.upper(growthName(kind))
 
 	local costL = makeLabel("Cost", b)
-	costL.Size = UDim2.new(1, -40, 0, 16)
-	costL.Position = UDim2.fromOffset(34, 21)
+	costL.Size = UDim2.new(1, -44, 0, 16)
+	costL.Position = UDim2.fromOffset(38, 24)
 	costL.TextSize = 13
 	costL.TextXAlignment = Enum.TextXAlignment.Left
 
@@ -984,22 +1333,28 @@ local function setNutrients(n: number)
 	end
 end
 
--- Toast: a short-lived message above the build bar.
+-- Toast: a short-lived message just above the dock (scales with it).
 local TOAST_SECONDS = if type(CFG.UiToastSeconds) == "number" then CFG.UiToastSeconds else 2.2
-local toast = makeLabel("Toast", gui)
-toast.AnchorPoint = Vector2.new(0.5, 1)
-toast.Position = UDim2.new(0.5, 0, 1, -16 - 52 - 10 - 52 - 8)
-toast.Size = UDim2.new(1, 0, 0, 26)
-toast.TextSize = 18
+-- (Its own scaled holder, not a dock child: the dock's list layout and
+-- automatic size would take it in.) DOCK_H = section 66 + padding 2 * 8.
+local DOCK_H = 82
+local toastHolder = blank("ToastHolder", gui)
+toastHolder.AnchorPoint = Vector2.new(0.5, 1)
+toastHolder.Position = UDim2.new(0.5, 0, 1, -MARGIN)
+toastHolder.Size = UDim2.fromOffset(1000, DOCK_H + 10 + 24)
+scaled(toastHolder)
+local toast = makeLabel("Toast", toastHolder)
+toast.Size = UDim2.new(1, 0, 0, 24)
+toast.TextSize = 16
 toast.ZIndex = 6
 toast.TextTransparency = 1
 toast.TextStrokeTransparency = 1
 local toastSerial = 0
 
-showToast = function(text: string, color: Color3)
+showToast = function(msg: string, color: Color3)
 	toastSerial += 1
 	local serial = toastSerial
-	toast.Text = text
+	toast.Text = msg
 	toast.TextColor3 = color
 	toast.TextTransparency = 0
 	toast.TextStrokeTransparency = 0.15
@@ -1012,60 +1367,106 @@ showToast = function(text: string, color: Color3)
 	end)
 end
 
--- Latest leaderboard names, for the hover tooltip.
-local boardNameOf: { [number]: string } = {}
+----------------------------------------------------------------------------
+-- Stats: fill the colony panel.
 
 local spawned = false
 local alive = true
 
--- Income: nutrients gained per second, measured over ~1 s windows (spending is ignored).
-local incomeGain, incomeStart, lastNutrients = 0, os.clock(), nil :: number?
+-- Fallback rate measurement when the server does not send rates: gains per
+-- second over ~1 s windows (spending is ignored, so this is regrowth / income).
+type RateMeter = { gain: number, start: number, last: number?, rate: number }
+local function newMeter(): RateMeter
+	return { gain = 0, start = os.clock(), last = nil, rate = 0 }
+end
+local function feedMeter(m: RateMeter, v: number)
+	if m.last ~= nil and v > (m.last :: number) then
+		m.gain += v - (m.last :: number)
+	end
+	m.last = v
+	local now = os.clock()
+	if now - m.start >= 1 then
+		m.rate = m.gain / (now - m.start)
+		m.gain, m.start = 0, now
+	end
+end
+local sporeMeter, nutrientMeter = newMeter(), newMeter()
+
+local function num(v: any): number
+	return if type(v) == "number" and v == v then v else 0
+end
+
+-- Colour and advice for the current pool fill (share of the cap).
+local function growthAdvice(fill: number): (Color3, string)
+	if not myId then
+		return MUTED, "Spectating"
+	elseif not spawned then
+		return MUTED, "Plant your colony to start growing"
+	elseif not alive then
+		return DANGER, "Your colony was wiped out"
+	elseif fill > OPT_HIGH then
+		return (if fill >= 0.97 then DANGER else WARN), "Too full: send spores to grow faster"
+	elseif fill < OPT_LOW then
+		return (if fill < OPT_LOW * 0.5 then DANGER else WARN), "Too few: wait to regrow"
+	end
+	return GOOD, "Optimal growth"
+end
 
 StatsEvent.OnClientEvent:Connect(
 	function(
-		spores: number,
-		cap: number,
-		tiles: number,
-		inFlight: number,
-		isSpawned: boolean,
-		isAlive: boolean,
-		_id: number,
-		nutrients: number?,
+		sporesArg: any,
+		capArg: any,
+		tilesArg: any,
+		inFlightArg: any,
+		isSpawned: any,
+		isAlive: any,
+		_id: any,
+		nutrientsArg: any,
 		colonies: any,
-		serverSpeed: number?
+		serverSpeed: any,
+		sporeRateArg: any,
+		nutrientRateArg: any
 	)
 		local newSpeed = if type(serverSpeed) == "number" then serverSpeed else 1
 		if newSpeed ~= speed then
 			speed = newSpeed
 			refreshSpeedButtons()
 		end
-		spawned = isSpawned
-		alive = isAlive
-		sporesLabel.Text = string.format("SPORES  %d / %d", spores, cap)
-		tilesLabel.Text = string.format("TILES  %d", tiles)
-		local n = if type(nutrients) == "number" then nutrients else 0
-		nutrientsLabel.Text = string.format("NUTRIENTS  %d", math.floor(n))
-		if lastNutrients ~= nil and n > lastNutrients then
-			incomeGain += n - lastNutrients
-		end
-		lastNutrients = n
-		local now = os.clock()
-		if now - incomeStart >= 1 then
-			incomeLabel.Text = string.format("INCOME  +%.1f/s", incomeGain / (now - incomeStart))
-			incomeGain, incomeStart = 0, now
-		end
+		spawned = isSpawned == true
+		alive = isAlive ~= false
+		local spores, cap = num(sporesArg), num(capArg)
+		local n = num(nutrientsArg)
+		feedMeter(sporeMeter, spores)
+		feedMeter(nutrientMeter, n)
+		local sporeRate = if type(sporeRateArg) == "number" then sporeRateArg else sporeMeter.rate
+		local nutrientRate = if type(nutrientRateArg) == "number" then nutrientRateArg else nutrientMeter.rate
+
+		-- Spores, bar and growth advice.
+		local fill = if cap > 0 then math.clamp(spores / cap, 0, 1) else 0
+		local color, advice = growthAdvice(fill)
+		sporesBig.Text = fmtInt(spores)
+		capLabel.Text = if cap > 0 then string.format("%d%% OF %s", math.floor(fill * 100 + 0.5), fmtInt(cap)) else "CAP -"
+		sporeFill.Size = UDim2.fromScale(fill, 1)
+		marker.Position = UDim2.fromScale(fill, 0.5)
+		marker.BackgroundColor3 = if color == GOOD then TEXT else color
+		local live = spawned and alive
+		rateLabel.Text = fmtRate(if live then sporeRate else 0) .. " spores/s"
+		rateLabel.TextColor3 = if live then color else MUTED
+		rateHint.Text = advice
+		rateHint.TextColor3 = color
+
+		tilesValue.Text = fmtInt(num(tilesArg))
+		nutrientsValue.Text = string.format(
+			'%s  <font color="%s">%s/s</font>',
+			fmtInt(math.floor(n)),
+			hex(GOOD),
+			fmtRate(if live then nutrientRate else 0)
+		)
+		spreadingValue.Text = fmtInt(num(inFlightArg))
 		setNutrients(n)
-		flightLabel.Text = string.format("SPREADING  %d", inFlight)
+
 		if colonies ~= nil then -- the server sends the board about once a second; keep the last one between
 			updateBoard(colonies)
-			table.clear(boardNameOf)
-			if type(colonies) == "table" then
-				for _, c in colonies do
-					if type(c) == "table" and type(c.id) == "number" and c.name ~= nil then
-						boardNameOf[c.id] = tostring(c.name)
-					end
-				end
-			end
 		end
 		if not myId then
 			return
@@ -1085,7 +1486,7 @@ StatsEvent.OnClientEvent:Connect(
 ----------------------------------------------------------------------------
 -- Hover highlight: a neon outline around the tile under the mouse, so the
 -- player sees exactly which tile a click will hit. Uses the same tile math
--- as tileUnderMouse (image top-left = offset, image size = baseSize() * zoom).
+-- as tileUnderMouse (image top-left = offset, image size = imgSize()).
 
 local HOVER_MIN = 6
 local hover = Instance.new("Frame")
@@ -1130,6 +1531,7 @@ tip.Visible = false
 tip.ZIndex = 4
 stylePanel(tip)
 tip.Parent = mapFrame
+scaled(tip)
 local tipPad = Instance.new("UIPadding")
 tipPad.PaddingLeft = UDim.new(0, 8)
 tipPad.PaddingRight = UDim.new(0, 8)
@@ -1168,13 +1570,6 @@ local function setLine(l: TextLabel, text: string?)
 	else
 		l.Visible = false
 	end
-end
-
-local function ownerName(o: number): string
-	if myId ~= nil and o == myId then
-		return "Your colony"
-	end
-	return boardNameOf[o] or ("Colony #" .. o)
 end
 
 local function updateTooltip(i: number, anchor: Vector2, box: Vector2)
@@ -1444,7 +1839,7 @@ local function setRafts(list: any)
 end
 
 RunService.RenderStepped:Connect(function(dt: number)
-	local size = baseSize() * zoom
+	local size = imgSize()
 	local cellX = size.X / w
 	local screen = mapFrame.AbsoluteSize
 	local iconPx = math.clamp(cellX * 1.3, ICON_MIN, ICON_MAX)
@@ -1467,7 +1862,7 @@ RunService.RenderStepped:Connect(function(dt: number)
 		for _, e in rafts do
 			e.dx += (e.tx - e.dx) * alpha
 			e.dy += (e.ty - e.dy) * alpha
-			-- +0.5: tile coordinates count from the tile's corner, draw at its centre
+			-- x, y from the server are already tile-centre coordinates
 			local p = offset + Vector2.new(e.dx / w, e.dy / h) * size
 			local px = if e.trade then tradePx else raftPx
 			e.root.Position = UDim2.fromOffset(p.X, p.Y)
@@ -1496,6 +1891,7 @@ end
 setGrowths(snapGrowths)
 hookRemote("Growths", setGrowths)
 hookRemote("Rafts", setRafts)
+hookRemote("Names", setNames)
 
 ----------------------------------------------------------------------------
 -- Placement checks (client-side guess; the server decides).
@@ -1573,7 +1969,7 @@ RunService.RenderStepped:Connect(function()
 		return
 	end
 	local x, y = i % w, i // w
-	local size = baseSize() * zoom
+	local size = imgSize()
 	local cell = size / Vector2.new(w, h)
 	local box = Vector2.new(math.max(cell.X, HOVER_MIN), math.max(cell.Y, HOVER_MIN))
 	local pos = offset + Vector2.new(x / w, y / h) * size + (cell - box) / 2

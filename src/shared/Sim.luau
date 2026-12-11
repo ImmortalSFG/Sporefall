@@ -51,12 +51,27 @@ export type Raft = {
 	value: number, -- trade: nutrients each owner gets on arrival
 }
 
+-- An attack's front is a bucket queue of target tiles keyed by "wave time":
+-- key = off + straight-line distance from the tile's seed (the front tile
+-- the wave started from), where off = the seed's start level plus terrain
+-- delays (1 / speed - 1 per rough tile crossed). Buckets are whole key
+-- units; each tick takes every tile in buckets below `limit` (budget
+-- allowing), then `limit` moves on by FrontLayersPerTick. So the border
+-- advances as a clean, round band, and rough land lags by its delay.
 export type Attack = {
 	attacker: number,
 	target: number, -- owner code being spread into (0 = neutral)
 	spores: number,
-	front: { number }, -- candidate tile indices (may hold stale entries)
-	inFront: { [number]: boolean },
+	buckets: { [number]: { number } }, -- bucket -> tiles (may hold superseded entries)
+	rd: { [number]: number }, -- bucket -> next read position
+	head: number, -- lowest bucket that may hold unread entries
+	maxBucket: number,
+	limit: number, -- this tick takes buckets < limit
+	size: number, -- live front tiles
+	fKey: { [number]: number }, -- live tile -> key
+	fBkt: { [number]: number }, -- live tile -> the bucket holding its valid entry
+	fSeed: { [number]: number }, -- live tile -> seed tile
+	fOff: { [number]: number }, -- live tile -> start level + terrain delays so far
 }
 
 local Sim = {}
@@ -502,38 +517,127 @@ local function isAdjacentTo(self: SimState, i: number, owner: number): boolean
 		or (d >= 0 and self:ownerAt(d) == owner)
 end
 
-local function pushFront(atk: Attack, i: number)
-	if not atk.inFront[i] then
-		atk.inFront[i] = true
-		table.insert(atk.front, i)
+-- Defined with the walls below.
+local wallLevelAt: (SimState, number, Player) -> number
+
+local function newAttack(attacker: number, target: number, spores: number): Attack
+	return {
+		attacker = attacker,
+		target = target,
+		spores = spores,
+		buckets = {},
+		rd = {},
+		head = 0,
+		maxBucket = 0,
+		limit = 0,
+		size = 0,
+		fKey = {},
+		fBkt = {},
+		fSeed = {},
+		fOff = {},
+	}
+end
+
+-- Append tile i to bucket b (the queue may move back to b).
+local function enqueue(atk: Attack, i: number, b: number)
+	local list = atk.buckets[b]
+	if not list then
+		list = {}
+		atk.buckets[b] = list
+		atk.rd[b] = 1
+	end
+	list[#list + 1] = i
+	if b > atk.maxBucket then
+		atk.maxBucket = b
+	end
+	if b < atk.head then
+		atk.head = b
 	end
 end
 
--- Build the list of target tiles that touch the attacker's land. Walks only
--- the attacker's own tiles, not the whole grid.
-local function buildFront(self: SimState, atk: Attack)
-	atk.front = {}
-	atk.inFront = {}
+-- Put tile i on the front with this key (or lower its key if it is already
+-- there with a higher one).
+local function setFront(atk: Attack, i: number, key: number, seed: number, off: number)
+	local old = atk.fKey[i]
+	if old ~= nil and key >= old - 1e-9 then
+		return
+	end
+	if old == nil then
+		atk.size += 1
+	end
+	local b = math.floor(key)
+	atk.fKey[i] = key
+	atk.fBkt[i] = b
+	atk.fSeed[i] = seed
+	atk.fOff[i] = off
+	enqueue(atk, i, b)
+end
+
+local function dropFront(atk: Attack, i: number)
+	if atk.fBkt[i] ~= nil then
+		atk.size -= 1
+		atk.fKey[i] = nil
+		atk.fBkt[i] = nil
+		atk.fSeed[i] = nil
+		atk.fOff[i] = nil
+	end
+end
+
+-- Wave delay of crossing tile i: 1 / speed - 1 (0 on plains), with the
+-- defender's Chitin Walls dividing the speed.
+local function frontDelay(self: SimState, i: number, defender: Player?): number
+	local speed = self.terrainSpeed[buffer.readu8(self.terrain, i)] or 1
+	if defender and (defender.growthLevels.wall or 0) > 0 then
+		local lvl = wallLevelAt(self, i, defender)
+		if lvl > 0 then
+			speed /= 1 + self.wallSlow * lvl
+		end
+	end
+	return 1 / speed - 1
+end
+
+-- Add the target tiles that touch the attacker's land (and are not on the
+-- front yet) as seeds at the attack's current level, nearest to `origin`
+-- (the clicked tile) first. Walks only the attacker's own tiles, not the
+-- whole grid.
+local function buildFront(self: SimState, atk: Attack, origin: number)
 	local p = self.players[atk.attacker]
 	if not p then
 		return
 	end
 	local owner = self.owner
 	local target = atk.target
+	local found: { number } = {}
+	local seen: { [number]: boolean } = {}
+	local function consider(n: number)
+		if n >= 0 and not seen[n] and atk.fBkt[n] == nil and buffer.readu8(owner, n) == target then
+			seen[n] = true
+			found[#found + 1] = n
+		end
+	end
 	for _, i in p.tileList do
 		local a, b, c, d = self:neighbors(i)
-		if buffer.readu8(owner, a) == target then
-			pushFront(atk, a)
+		consider(a)
+		consider(b)
+		consider(c)
+		consider(d)
+	end
+	local dist: { [number]: number } = {}
+	for _, n in found do
+		dist[n] = dist2(self, n, origin)
+	end
+	table.sort(found, function(x: number, y: number): boolean
+		local dx, dy = dist[x], dist[y]
+		if dx ~= dy then
+			return dx < dy
 		end
-		if buffer.readu8(owner, b) == target then
-			pushFront(atk, b)
-		end
-		if c >= 0 and buffer.readu8(owner, c) == target then
-			pushFront(atk, c)
-		end
-		if d >= 0 and buffer.readu8(owner, d) == target then
-			pushFront(atk, d)
-		end
+		return x < y
+	end)
+	local defender = self.players[target]
+	local base = math.max(0, atk.limit - 1)
+	for _, n in found do
+		local off = base + frontDelay(self, n, defender)
+		setFront(atk, n, off, n, off)
 	end
 end
 
@@ -560,19 +664,20 @@ function Sim.attack(self: SimState, id: number, i: number, share: number): boole
 		return false
 	end
 
-	-- Merge with an existing attack on the same target.
+	-- Merge with an existing attack on the same target (its queue keeps its
+	-- order; border tiles it does not hold yet join as new seeds).
 	for _, a in self.attacks do
 		if a.attacker == id and a.target == target then
 			p.spores -= send
 			a.spores += send
-			buildFront(self, a)
+			buildFront(self, a, i)
 			return true
 		end
 	end
 
-	local atk: Attack = { attacker = id, target = target, spores = send, front = {}, inFront = {} }
-	buildFront(self, atk)
-	if #atk.front == 0 then
+	local atk = newAttack(id, target, send)
+	buildFront(self, atk, i)
+	if atk.size == 0 then
 		return false -- no shared border
 	end
 	p.spores -= send
@@ -600,7 +705,7 @@ end
 
 -- Highest level of `defender`'s Chitin Walls covering tile i (0 = none).
 -- Walks only the defender's own growths, so it is cheap.
-local function wallLevelAt(self: SimState, i: number, defender: Player): number
+function wallLevelAt(self: SimState, i: number, defender: Player): number
 	if (defender.growthLevels.wall or 0) <= 0 then
 		return 0
 	end
@@ -665,85 +770,129 @@ local function stepAttack(self: SimState, atk: Attack): boolean -- returns false
 		return false
 	end
 
-	local baseCost = self:tileCost(atk.target)
+	local buckets, rd = atk.buckets, atk.rd
+	-- Skip fully read buckets: head becomes the lowest bucket with unread entries.
+	while atk.head <= atk.maxBucket do
+		local list = buckets[atk.head]
+		if list and rd[atk.head] <= #list then
+			break
+		end
+		buckets[atk.head] = nil
+		rd[atk.head] = nil
+		atk.head += 1
+	end
+	if atk.size <= 0 or atk.head > atk.maxBucket then
+		attacker.spores += atk.spores -- nothing left to take: spores come home
+		return false
+	end
+	-- The last layer is done: the wave moves on (gaps left by rough terrain
+	-- delays are waited out one layer per tick).
 	local cfg = self.config
-	local terrain = self.terrain
-	local speedOf = self.terrainSpeed
-	local costMul = if atk.target == NEUTRAL then self.neutralCostMul else self.enemyCostMul
-	local walled = defender ~= nil and (defender.growthLevels.wall or 0) > 0
-	-- Tiles per tick: a share of the front, capped by sqrt(spores in the attack)
-	-- so a thin trickle of spores cannot sweep a whole continent's border.
-	local budget = math.max(
-		cfg.MinTilesPerTick,
-		math.min(
-			math.floor(#atk.front * cfg.BorderShareTakenPerTick),
-			math.floor(math.sqrt(atk.spores) * cfg.TilesPerSqrtSpore)
-		)
-	)
-	local taken = 0 -- attempts this tick (successful or not)
-	local affordable = false -- some live front tile costs no more than we have
-	local front = atk.front
-	local nextFront: { number } = {}
-
-	-- Random order so the spread looks organic instead of sweeping row by row.
-	for k = #front, 2, -1 do
-		local j = math.floor(self:random() * k) + 1
-		front[k], front[j] = front[j], front[k]
+	if atk.head >= atk.limit then
+		atk.limit += cfg.FrontLayersPerTick or 1
 	end
 
-	local idx = 1
-	while idx <= #front do
-		local i = front[idx]
-		idx += 1
-		atk.inFront[i] = nil
-		if self:ownerAt(i) ~= atk.target or not isAdjacentTo(self, i, atk.attacker) then
-			continue -- stale entry
+	local baseCost = self:tileCost(atk.target)
+	local owner = self.owner
+	local terrain = self.terrain
+	local target = atk.target
+	local costMul = if target == NEUTRAL then self.neutralCostMul else self.enemyCostMul
+	local walled = defender ~= nil and (defender.growthLevels.wall or 0) > 0
+	-- Tiles per tick: the whole layer, capped by sqrt(spores in the attack)
+	-- so a thin trickle of spores cannot sweep a whole continent's border.
+	local budget = math.max(cfg.MinTilesPerTick, math.floor(math.sqrt(atk.spores) * cfg.TilesPerSqrtSpore))
+	local maxReads = budget * 8 + 64 -- bounds work on superseded / stale entries
+	local fBkt, fSeed, fOff = atk.fBkt, atk.fSeed, atk.fOff
+	local taken, reads = 0, 0
+	local skipped: { number }? = nil -- live tiles we cannot afford right now
+	local w = self.width
+	local h = self.height
+
+	while taken < budget and reads < maxReads do
+		local b = atk.head
+		if b >= atk.limit then
+			break
+		end
+		local list = buckets[b]
+		local r = if list then rd[b] else 1
+		if not list or r > #list then
+			if b >= atk.maxBucket then
+				break
+			end
+			buckets[b] = nil
+			rd[b] = nil
+			atk.head = b + 1
+			continue
+		end
+		local i = list[r]
+		rd[b] = r + 1
+		reads += 1
+		if fBkt[i] ~= b then
+			continue -- superseded by a lower key, or already gone
+		end
+		if buffer.readu8(owner, i) ~= target or not isAdjacentTo(self, i, atk.attacker) then
+			dropFront(atk, i) -- stale
+			continue
 		end
 		local tb = buffer.readu8(terrain, i)
 		local tm = costMul[tb] or 1
 		local cost = baseCost * tm
 		local lossCost = cost -- what the defender loses ignores walls
-		local slow = 1
 		if walled then
 			local lvl = wallLevelAt(self, i, defender :: Player)
 			if lvl > 0 then
 				cost = baseCost * wallCostMul(self, tm, lvl)
-				slow = 1 + self.wallSlow * lvl
 			end
 		end
-		if atk.spores >= cost then
-			affordable = true
-		end
-		if taken >= budget or atk.spores < cost then
-			table.insert(nextFront, i)
-			atk.inFront[i] = true
+		if atk.spores < cost then
+			if not skipped then
+				skipped = {}
+			end
+			table.insert(skipped :: { number }, i)
 			continue
 		end
-		-- Rough terrain: each attempt uses budget but only succeeds with
-		-- chance = terrain speed, so fronts flow around mountains.
 		taken += 1
-		local speed = (speedOf[tb] or 1) / slow
-		if speed < 1 and self:random() >= speed then
-			table.insert(nextFront, i)
-			atk.inFront[i] = true
-			continue
-		end
 		atk.spores -= cost
 		if defender then
 			defender.spores = math.max(0, defender.spores - lossCost * cfg.DefenderLossShare)
 		end
+		local seed, off = fSeed[i], fOff[i]
+		dropFront(atk, i)
 		self:setOwner(i, atk.attacker)
-		local a, b, c, d = self:neighbors(i)
-		for _, n in { a, b, c, d } do
-			if n >= 0 and self:ownerAt(n) == atk.target and not atk.inFront[n] then
-				atk.inFront[n] = true
-				table.insert(nextFront, n)
+		-- Neighbours join the front: key = delays so far + distance from the seed.
+		local x = i % w
+		local sx, sy = seed % w, seed // w
+		for k = 1, 4 do
+			local n
+			if k == 1 then
+				n = if x == 0 then i + w - 1 else i - 1
+			elseif k == 2 then
+				n = if x == w - 1 then i - w + 1 else i + 1
+			elseif k == 3 then
+				n = if i < w then -1 else i - w
+			else
+				n = if i >= (h - 1) * w then -1 else i + w
+			end
+			if n >= 0 and buffer.readu8(owner, n) == target then
+				local noff = off + frontDelay(self, n, defender)
+				local dx = math.abs(n % w - sx)
+				if w - dx < dx then
+					dx = w - dx
+				end
+				local dy = n // w - sy
+				setFront(atk, n, noff + math.sqrt(dx * dx + dy * dy), seed, noff)
 			end
 		end
 	end
-	atk.front = nextFront
 
-	if #atk.front == 0 or not affordable or atk.spores < baseCost then
+	-- Tiles we could not afford stay on the front, at the end of their layer.
+	if skipped then
+		for _, i in skipped do
+			enqueue(atk, i, fBkt[i])
+		end
+	end
+
+	if atk.size <= 0 or (taken == 0 and skipped ~= nil) or atk.spores < baseCost then
 		attacker.spores += atk.spores -- leftover spores come home
 		return false
 	end
@@ -1281,14 +1430,17 @@ local function landRaft(self: SimState, r: Raft)
 		end
 	end
 	local fresh = atk == nil
-	local a: Attack = atk or { attacker = r.owner, target = target, spores = 0, front = {}, inFront = {} }
+	local a: Attack = atk or newAttack(r.owner, target, 0)
+	local base = math.max(0, a.limit - 1)
 	local n1, n2, n3, n4 = self:neighbors(i)
 	for _, n in { n1, n2, n3, n4 } do
 		if n >= 0 and self:ownerAt(n) == target then
-			pushFront(a, n)
+			-- Seeded from the beachhead, so the wave spreads round from it.
+			local off = base + frontDelay(self, n, defender)
+			setFront(a, n, off + 1, i, off)
 		end
 	end
-	if fresh and #a.front == 0 then
+	if fresh and a.size == 0 then
 		p.spores += r.spores -- nothing left to take there
 		return
 	end
@@ -1545,7 +1697,6 @@ function Sim.tick(self: SimState)
 	end
 
 	-- Regrowth, income and elimination
-	local cfg = self.config
 	for _, p in self.players do
 		if p.spawned and p.alive and p.tiles == 0 then
 			p.alive = false
@@ -1553,7 +1704,7 @@ function Sim.tick(self: SimState)
 		end
 		if p.alive and p.spawned then
 			p.spores = math.min(self:sporeCap(p), p.spores + self:regrowth(p))
-			p.nutrients += cfg.BaseNutrients + cfg.NutrientsPerTile * p.tiles
+			p.nutrients += self:income(p)
 		end
 	end
 
@@ -1561,23 +1712,53 @@ function Sim.tick(self: SimState)
 	stepTrade(self)
 end
 
--- Spores regrown this tick. Logistic-ish: fastest with a half-full pool, slow
--- near empty (but never below RegrowthFloor of the peak) and near the cap, so
--- neither hoarding at max nor dumping everything pays.
-function Sim.regrowth(self: SimState, p: Player): number
-	local cfg = self.config
-	local cap = self:sporeCap(p)
-	if p.spores >= cap then
+-- Spores regrown per tick for a pool of `spores` out of `cap`, plus a flat
+-- `bonus` (Fruiting Bodies). The "optimal troops" curve: fastest at
+-- RegrowthPeakFill of the cap (a Gaussian falloff below it down to
+-- RegrowthFloor of the peak when empty, ~27% at 5% full), and dropping to
+-- nothing as the pool fills ((1 - d^2)^2 above the peak), so both hoarding
+-- and dumping everything slow you down. Config.OptimalFill is the band where
+-- it is at least ~85% of the peak. Used by the sim, the server's Stats
+-- (sporesPerSecond) and the client.
+function Sim.regrowthPerTick(config: any, spores: number, cap: number, bonus: number?): number
+	if cap <= 0 or spores >= cap then
 		return 0
 	end
-	local x = math.max(0, p.spores / cap)
-	local shape = 4 * x * (1 - x) -- 0 at empty and full, 1 at half
-	if x < 0.5 then
-		shape = math.max(cfg.RegrowthFloor, shape)
+	local x = math.max(0, spores / cap)
+	local peak = config.RegrowthPeakFill or 0.45
+	local shape
+	if x <= peak then
+		local d = (peak - x) / (config.RegrowthLowWidth or 0.31)
+		local floor = config.RegrowthFloor or 0.1
+		shape = floor + (1 - floor) * math.exp(-d * d)
+	else
+		local d = (x - peak) / (1 - peak)
+		local q = 1 - d * d
+		shape = q * q
 	end
-	-- Fruiting Bodies add a flat amount on top (still never past the cap).
+	return math.max(config.MinRegrowth or 0, config.RegrowthRate * cap * shape) + (bonus or 0)
+end
+
+-- Spores regrown this tick for player p (see regrowthPerTick).
+function Sim.regrowth(self: SimState, p: Player): number
 	local bonus = (p.growthLevels.fruiting or 0) * self.fruitRegrowth
-	return math.max(cfg.MinRegrowth, cfg.RegrowthRate * cap * shape) + bonus
+	return Sim.regrowthPerTick(self.config, p.spores, self:sporeCap(p), bonus)
+end
+
+-- Net spores gained per tick right now (regrowth, never past the cap).
+function Sim.netRegrowth(self: SimState, p: Player): number
+	if not p.alive or not p.spawned then
+		return 0
+	end
+	return math.max(0, math.min(self:regrowth(p), self:sporeCap(p) - p.spores))
+end
+
+-- Nutrients earned per tick from land (trade comes on top).
+function Sim.income(self: SimState, p: Player): number
+	if not p.alive or not p.spawned then
+		return 0
+	end
+	return self.config.BaseNutrients + self.config.NutrientsPerTile * p.tiles
 end
 
 -- A random tile owned by `id` (or -1). Deterministic via sim:random().
@@ -1608,6 +1789,16 @@ function Sim.topColonies(self: SimState, n: number): { { id: number, name: strin
 	for k = 1, math.min(n, #all) do
 		local p = all[k]
 		out[k] = { id = p.id, name = p.name, tiles = p.tiles }
+	end
+	return out
+end
+
+-- Every current colony's name keyed by tostring(id) (string keys survive
+-- Roblox remotes): what the server's Names remote and GetSnapshot send.
+function Sim.namesMap(self: SimState): { [string]: string }
+	local out: { [string]: string } = {}
+	for id, p in self.players do
+		out[tostring(id)] = p.name
 	end
 	return out
 end
@@ -1653,6 +1844,57 @@ function Sim.snapshot(self: SimState): buffer
 	local copy = buffer.create(buffer.len(self.owner))
 	buffer.copy(copy, 0, self.owner)
 	return copy
+end
+
+-- The owner grid run-length encoded, for players who just joined (what
+-- GetSnapshot sends): 5-byte records (u8 owner, u32 little-endian run
+-- length), row-major from tile 0; the run lengths add up to width * height.
+-- About 30 KB for the 1000 x 400 map instead of 400 KB raw.
+function Sim.snapshotRLE(self: SimState): buffer
+	local o = self.owner
+	local n = buffer.len(o)
+	local runs = 0
+	local prev = -1
+	for i = 0, n - 1 do
+		local v = buffer.readu8(o, i)
+		if v ~= prev then
+			runs += 1
+			prev = v
+		end
+	end
+	local out = buffer.create(runs * 5)
+	local k = -1
+	prev = -1
+	local start = 0
+	for i = 0, n do
+		local v = if i < n then buffer.readu8(o, i) else -1
+		if v ~= prev then
+			if k >= 0 then
+				buffer.writeu8(out, k * 5, prev)
+				buffer.writeu32(out, k * 5 + 1, i - start)
+			end
+			k += 1
+			prev = v
+			start = i
+		end
+	end
+	return out
+end
+
+-- Decode a snapshotRLE buffer back into a raw owner grid of `n` tiles
+-- (u8 per tile). Shared with the client.
+function Sim.decodeRLE(rle: buffer, n: number): buffer
+	local out = buffer.create(n)
+	local i = 0
+	for k = 0, buffer.len(rle) // 5 - 1 do
+		local v = buffer.readu8(rle, k * 5)
+		local len = math.min(buffer.readu32(rle, k * 5 + 1), n - i)
+		if v ~= 0 then
+			buffer.fill(out, i, v, len)
+		end
+		i += len
+	end
+	return out
 end
 
 return Sim

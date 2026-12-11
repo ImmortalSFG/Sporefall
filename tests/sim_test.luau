@@ -8,6 +8,8 @@ local Sim = require("../src/shared/Sim")
 local Bots = require("../src/shared/Bots")
 
 local passed, failed = 0, 0
+-- Ticks per second (10 at TickSeconds 0.1): time-based checks are written in seconds.
+local TPS = math.floor(1 / Config.TickSeconds + 0.5)
 local function check(name: string, ok: boolean, detail: string?)
 	if ok then
 		passed += 1
@@ -26,14 +28,17 @@ local function tileAt(sim, lat: number, lon: number): number
 end
 
 -- Any neutral land tile touching player `id` (what a player would click).
+-- Walks the player's own tiles (in their deterministic list order).
 local function neutralNeighbor(sim, id: number): number
-	for i = 0, sim.width * sim.height - 1 do
-		if sim:ownerAt(i) == id then
-			local l, r, u, d = sim:neighbors(i)
-			for _, n in { l, r, u, d } do
-				if n >= 0 and sim:ownerAt(n) == Sim.NEUTRAL then
-					return n
-				end
+	local p = sim.players[id]
+	if not p then
+		return -1
+	end
+	for _, i in p.tileList do
+		local l, r, u, d = sim:neighbors(i)
+		for _, n in { l, r, u, d } do
+			if n >= 0 and sim:ownerAt(n) == Sim.NEUTRAL then
+				return n
 			end
 		end
 	end
@@ -47,12 +52,12 @@ local function run(seed: number)
 	-- Alice in central France, Bob in central Germany.
 	assert(sim:spawn(1, tileAt(sim, 46.5, 2.5)), "Alice spawn failed")
 	assert(sim:spawn(2, tileAt(sim, 51.0, 10.5)), "Bob spawn failed")
-	for t = 1, 300 do
-		if t % 10 == 1 then
+	for t = 1, 60 * TPS do
+		if t % (2 * TPS) == 1 then
 			sim:attack(1, neutralNeighbor(sim, 1), 0.5)
 			sim:attack(2, neutralNeighbor(sim, 2), 0.5)
 		end
-		if t == 200 then
+		if t == 40 * TPS then
 			-- Alice sends everything into Bob if they touch.
 			local bobTile = -1
 			for i = 0, sim.width * sim.height - 1 do
@@ -77,8 +82,11 @@ for i = 0, sim.width * sim.height - 1 do
 		land += 1
 	end
 end
-check("map size", sim.width * sim.height == 100000)
-check("land share 25-35%", land > 25000 and land < 35000, tostring(land))
+local N = sim.width * sim.height
+check("map size", sim.width == WorldMap.Width and sim.height == WorldMap.Height and N == WorldMap.Width * WorldMap.Height,
+	string.format("%d x %d", sim.width, sim.height))
+check("land share 25-35%", land > N * 0.25 and land < N * 0.35, string.format("%d of %d", land, N))
+print(string.format("map %d x %d, %d land tiles", sim.width, sim.height, land))
 check("Paris is land", sim:ownerAt(tileAt(sim, 48.9, 2.35)) == Sim.NEUTRAL)
 check("mid-Atlantic is water", sim:ownerAt(tileAt(sim, 30, -40)) == Sim.WATER)
 
@@ -87,14 +95,14 @@ sim:addPlayer(1, "Alice")
 check("cannot spawn on water", not sim:spawn(1, tileAt(sim, 30, -40)))
 check("spawn on land", sim:spawn(1, tileAt(sim, 46.5, 2.5)))
 local tilesAfterSpawn = sim.players[1].tiles
-check("spawn claims 9-21 tiles", tilesAfterSpawn >= 9 and tilesAfterSpawn <= 21, tostring(tilesAfterSpawn))
+check("spawn claims a small patch (9-50 tiles)", tilesAfterSpawn >= 9 and tilesAfterSpawn <= 50, tostring(tilesAfterSpawn))
 check("cannot spawn twice", not sim:spawn(1, tileAt(sim, 40, -100)))
 
 -- 3. Sending 50% spores spreads into neutral land and spends spores.
 local before = sim.players[1].spores
 check("attack starts", sim:attack(1, tileAt(sim, 44.0, 4.0), 0.5))
 check("spores deducted", sim.players[1].spores == before - math.floor(before * 0.5))
-for _ = 1, 30 do
+for _ = 1, 6 * TPS do
 	sim:tick()
 end
 check("territory grew", sim.players[1].tiles > tilesAfterSpawn, tostring(sim.players[1].tiles))
@@ -121,14 +129,14 @@ for i = 0, a.width * a.height - 1 do
 end
 check("tile counts match grid", counted[1] == a.players[1].tiles and counted[2] == a.players[2].tiles,
 	string.format("%d/%d vs %d/%d", counted[1], a.players[1].tiles, counted[2], a.players[2].tiles))
-print(string.format("after 300 ticks: Alice %d tiles, %.0f spores; Bob %d tiles, %.0f spores",
+print(string.format("after 60 s: Alice %d tiles, %.0f spores; Bob %d tiles, %.0f spores",
 	a.players[1].tiles, a.players[1].spores, a.players[2].tiles, a.players[2].spores))
 
 -- 7. Deterministic: same seed and actions give the same grid.
 local b = run(42)
 check("deterministic", buffer.tostring(a.owner) == buffer.tostring(b.owner))
 
-check("both colonies grew", a.players[1].tiles > 100 and a.players[2].tiles > 100)
+check("both colonies grew", a.players[1].tiles > 400 and a.players[2].tiles > 400)
 
 -- 8. Speed of one tick (with a fresh attack call each tick, the slow path).
 local t0 = os.clock()
@@ -148,8 +156,8 @@ do
 	e:tick()
 	local small = p1.nutrients - n0
 	check("nutrients income formula", math.abs(small - (Config.BaseNutrients + Config.NutrientsPerTile * t0)) < 1e-9)
-	for t = 1, 300 do
-		if t % 10 == 1 then
+	for t = 1, 60 * TPS do
+		if t % (2 * TPS) == 1 then
 			e:attack(1, neutralNeighbor(e, 1), 0.5)
 		end
 		e:tick()
@@ -199,7 +207,8 @@ do
 	check("enemy tiles cost more than neutral", ok)
 end
 
--- 12. Regrowth peaks mid-pool.
+-- 12. Regrowth: an optimal amount of spores. Peaks inside Config.OptimalFill,
+-- clearly lower at 5% and 95% full, nothing at the cap.
 do
 	local e = Sim.new(WorldMap, Config, 9)
 	e:addPlayer(1, "A")
@@ -212,22 +221,50 @@ do
 	end
 	check("regrowth peaks mid-pool", g(0.5) > g(0.05) and g(0.5) > g(0.95) and g(0.5) > g(0.25) and g(1.0) == 0,
 		string.format("%.2f %.2f %.2f %.2f", g(0.05), g(0.25), g(0.5), g(0.95)))
+	-- The pure curve on a big cap (so MinRegrowth does not flatten it).
+	local C = 1e6
+	local function f(x)
+		return Sim.regrowthPerTick(Config, C * x, C, 0)
+	end
+	local bestX, best = 0, -1
+	for k = 0, 1000 do
+		local v = f(k / 1000)
+		if v > best then
+			bestX, best = k / 1000, v
+		end
+	end
+	local band = Config.OptimalFill
+	check("Config.OptimalFill is a band", type(band) == "table" and band.low > 0.1 and band.low < band.high and band.high < 0.9)
+	check("regrowth peaks inside OptimalFill", bestX >= band.low and bestX <= band.high,
+		string.format("peak at %.3f, band %.2f-%.2f", bestX, band.low, band.high))
+	check("regrowth >= 85% of peak across OptimalFill", f(band.low) >= 0.84 * best and f(band.high) >= 0.84 * best
+		and f((band.low + band.high) / 2) >= 0.84 * best)
+	check("regrowth below 85% of peak outside OptimalFill", f(band.low - 0.05) < 0.85 * best and f(band.high + 0.05) < 0.85 * best)
+	check("regrowth at 5% full ~25-30% of peak", f(0.05) >= 0.2 * best and f(0.05) <= 0.35 * best,
+		string.format("%.2f", f(0.05) / best))
+	check("regrowth at 95% full small, nothing when full", f(0.95) < 0.1 * best and f(1.0) == 0,
+		string.format("%.3f", f(0.95) / best))
+	check("regrowthPerTick adds the bonus", math.abs(Sim.regrowthPerTick(Config, C * 0.5, C, 7) - f(0.5) - 7) < 1e-6)
+	print(string.format("regrowth curve (share of peak): 0%% %.2f, 5%% %.2f, 20%% %.2f, %d%% 1.00, 80%% %.2f, 95%% %.2f; optimal band %.2f-%.2f; peak %.1f%% of cap per second",
+		f(0) / best, f(0.05) / best, f(0.2) / best, math.floor(bestX * 100 + 0.5), f(0.8) / best, f(0.95) / best, band.low, band.high,
+		best / C * TPS * 100))
 end
 
--- 13. A lone colony spending sensibly (send 40% whenever half full) for 2 minutes.
+-- 13. A lone colony spending sensibly (send 40% whenever half full, checked
+-- once a second) for 2 minutes at 1x.
 do
 	local e = Sim.new(WorldMap, Config, 7)
 	e:addPlayer(1, "Lone")
 	e:spawn(1, tileAt(e, 55, 60)) -- central Russia: room to grow in every direction
 	local p1 = e.players[1]
-	for t = 1, 600 do
-		if t % 5 == 0 and p1.spores >= e:sporeCap(p1) * 0.5 then
+	for t = 1, 120 * TPS do
+		if t % TPS == 0 and p1.spores >= e:sporeCap(p1) * 0.5 then
 			e:attack(1, neutralNeighbor(e, 1), 0.4)
 		end
 		e:tick()
 	end
 	print(string.format("lone colony after 2 min: %d tiles, %.0f nutrients", p1.tiles, p1.nutrients))
-	check("lone colony ~ a large country in 2 min (700-1500 tiles)", p1.tiles >= 700 and p1.tiles <= 1500, tostring(p1.tiles))
+	check("lone colony ~ a large country in 2 min (3500-4500 tiles)", p1.tiles >= 3500 and p1.tiles <= 4500, tostring(p1.tiles))
 
 	-- Same on the same land with every land tile plains (terrain stripped).
 	local flat = Sim.new({ Width = WorldMap.Width, Height = WorldMap.Height, Runs = WorldMap.Runs }, Config, 7)
@@ -235,31 +272,32 @@ do
 	flat:spawn(1, tileAt(flat, 55, 60))
 	local f1 = flat.players[1]
 	local at1min = 0
-	for t = 1, 600 do
-		if t % 5 == 0 and f1.spores >= flat:sporeCap(f1) * 0.5 then
+	for t = 1, 120 * TPS do
+		if t % TPS == 0 and f1.spores >= flat:sporeCap(f1) * 0.5 then
 			flat:attack(1, neutralNeighbor(flat, 1), 0.4)
 		end
 		flat:tick()
-		if t == 300 then
+		if t == 60 * TPS then
 			at1min = f1.tiles
 		end
 	end
 	print(string.format("lone colony on all-plains land: %d tiles at 1 min, %d at 2 min", at1min, f1.tiles))
-	check("lone colony on plains 900-1300 tiles in 2 min", f1.tiles >= 900 and f1.tiles <= 1300, tostring(f1.tiles))
+	check("lone colony on plains 4000-7500 tiles in 2 min", f1.tiles >= 4000 and f1.tiles <= 7500, tostring(f1.tiles))
+	check("plains faster than real terrain", f1.tiles > p1.tiles)
 end
 
--- 14. 40 wild colonies for 2 minutes (600 ticks).
+-- 14. 40 wild colonies for 2 minutes.
 local function runBots(seed: number)
 	local e = Sim.new(WorldMap, Config, seed)
 	local bots = Bots.new(e, Config)
 	local n = bots:spawnAll(40)
 	local t0 = os.clock()
-	for _ = 1, 600 do
+	for _ = 1, 120 * TPS do
 		bots:tick()
 		e:tick()
 		e:takeChanges()
 	end
-	return e, n, (os.clock() - t0) / 600 * 1000
+	return e, n, (os.clock() - t0) / (120 * TPS) * 1000
 end
 
 local ba, nSpawned, msA = runBots(99)
@@ -423,58 +461,177 @@ do
 	check("terrainAt/countryAt on a map without countries", m:terrainAt(i) == "m" and m:countryAt(i) == nil)
 end
 
--- 17. Wild colonies are named after the countries they start in.
+-- 17. Wild colonies: at most one per country, named exactly after it, and
+-- started inside it.
 do
-	local nCountryNamed, nRegional, nOther = 0, 0, 0
 	local isCountry: { [string]: boolean } = {}
 	for _, c in WorldMap.Countries or {} do
 		isCountry[c] = true
 	end
 	local listed = {}
-	local homeOk = true
+	local nCountry, nOther = 0, 0
+	local seen: { [string]: boolean } = {}
+	local unique = true
 	for k = 0, 39 do
-		local id = Config.MaxPlayers - k
-		local p = ba.players[id]
+		local p = ba.players[Config.MaxPlayers - k]
 		if p then
 			if k < 10 then
 				table.insert(listed, p.name)
 			end
-			local region, rest = string.match(p.name, "^(%a+) (.+)$")
 			if isCountry[p.name] then
-				nCountryNamed += 1
-			elseif region and isCountry[rest :: string] then
-				nRegional += 1
+				nCountry += 1
 			else
 				nOther += 1
 			end
+			if seen[p.name] then
+				unique = false
+			end
+			seen[p.name] = true
 		end
 	end
 	print("first 10 bots: " .. table.concat(listed, ", "))
-	print(string.format("bot names: %d country, %d regional, %d fungal", nCountryNamed, nRegional, nOther))
 	if WorldMap.CountryRuns then
-		check("bot names are country names", nCountryNamed >= 30 and nOther == 0,
-			string.format("%d/%d/%d", nCountryNamed, nRegional, nOther))
-		-- Each country-named bot spawned inside that country.
+		check("bot names are exactly country names (WorldMap.Countries)", nCountry == nSpawned and nOther == 0,
+			string.format("%d country, %d other", nCountry, nOther))
+		check("one bot per country (names unique)", unique)
 		local fresh = Sim.new(WorldMap, Config, 99)
 		local fb = Bots.new(fresh, Config)
 		fb:spawnAll(40)
+		local homeOk = true
 		for _, p in fresh.players do
-			if isCountry[p.name] then
-				local t = p.tileList[1]
-				local inside = false
-				for _, j in p.tileList do
-					if fresh:countryAt(j) == p.name then
-						inside = true
-					end
+			local inside = false
+			for _, j in p.tileList do
+				if fresh:countryAt(j) == p.name then
+					inside = true
 				end
-				homeOk = homeOk and t ~= nil and inside
 			end
+			homeOk = homeOk and inside
 		end
 		check("country bots start inside their country", homeOk)
 		check("biggest country gets a bot", fresh.players[Config.MaxPlayers].name == "Russia", fresh.players[Config.MaxPlayers].name)
+		-- BotCount is a maximum: asking for more colonies than eligible
+		-- countries spawns one per eligible country, no more.
+		local eligible = 0
+		do
+			local counts: { [number]: number } = {}
+			local c0 = Sim.new(WorldMap, Config, 1)
+			for i = 0, c0.width * c0.height - 1 do
+				local c = c0:countryIndexAt(i)
+				if c > 0 and c0:ownerAt(i) == Sim.NEUTRAL then
+					counts[c] = (counts[c] or 0) + 1
+				end
+			end
+			local names: { [string]: boolean } = {}
+			for c, n in counts do
+				if n >= Config.BotMinCountryTiles and not names[c0.countries[c]] then
+					names[c0.countries[c]] = true
+					eligible += 1
+				end
+			end
+		end
+		local many = Sim.new(WorldMap, Config, 5)
+		local nMany = Bots.new(many, Config):spawnAll(Config.MaxPlayers)
+		local manyNames: { [string]: boolean } = {}
+		local manyOk = true
+		for _, p in many.players do
+			manyOk = manyOk and isCountry[p.name] == true and not manyNames[p.name]
+			manyNames[p.name] = true
+		end
+		print(string.format("eligible countries (>= %d tiles): %d; spawnAll(%d) spawned %d", Config.BotMinCountryTiles,
+			eligible, Config.MaxPlayers, nMany))
+		check("BotCount is a max: at most one bot per eligible country", nMany <= eligible and nMany > 40 and manyOk,
+			string.format("%d of %d", nMany, eligible))
 	else
-		check("no countries: fungal names", nOther == 40)
+		check("no countries: no wild colonies", nSpawned == 0)
 	end
+end
+
+-- 17b. Names map (what the Names remote and GetSnapshot's 7th value send).
+do
+	local e = Sim.new(WorldMap, Config, 31)
+	e:addPlayer(1, "builderman")
+	local nb = Bots.new(e, Config):spawnAll(3)
+	local names = e:namesMap()
+	local count, ok = 0, true
+	for k, v in names do
+		count += 1
+		local id = tonumber(k)
+		ok = ok and type(k) == "string" and id ~= nil and e.players[id :: number] ~= nil and e.players[id :: number].name == v
+	end
+	check("names map: every colony by tostring(id)", ok and count == 1 + nb and names["1"] == "builderman"
+		and names[tostring(Config.MaxPlayers)] == e.players[Config.MaxPlayers].name, tostring(count))
+	e:removePlayer(1)
+	check("names map drops a colony that left", e:namesMap()["1"] == nil)
+end
+
+-- 17c. RLE snapshot round-trips (GetSnapshot's 3rd value).
+do
+	local e = Sim.new(WorldMap, Config, 32)
+	Bots.new(e, Config):spawnAll(10)
+	for _ = 1, 5 * TPS do
+		e:tick()
+	end
+	local rle = e:snapshotRLE()
+	local n = e.width * e.height
+	local total, okRuns = 0, true
+	for k = 0, buffer.len(rle) // 5 - 1 do
+		local len = buffer.readu32(rle, k * 5 + 1)
+		okRuns = okRuns and len > 0 and (k == 0 or buffer.readu8(rle, k * 5) ~= buffer.readu8(rle, k * 5 - 5))
+		total += len
+	end
+	check("RLE snapshot: 5-byte records, runs add up to width * height", buffer.len(rle) % 5 == 0 and total == n and okRuns)
+	check("RLE snapshot round-trips", buffer.tostring(Sim.decodeRLE(rle, n)) == buffer.tostring(e:snapshot()))
+	print(string.format("snapshot: %d bytes RLE vs %d raw", buffer.len(rle), n))
+end
+
+-- 17d. The front advances as a smooth, solid band: on flat plains, after
+-- a while every tile within the conquered radius is owned (no holes, no
+-- salt-and-pepper), and the edge is round (max radius close to min).
+do
+	local W, H = 120, 120
+	local runs = { "1" }
+	for y = 0, H - 1 do
+		table.insert(runs, tostring(W - 2))
+		table.insert(runs, if y == H - 1 then "1" else "2")
+	end
+	local e = Sim.new({ Width = W, Height = H, Runs = table.concat(runs, ",") }, Config, 2)
+	e:addPlayer(1, "Wave")
+	local c = e:index(60, 60)
+	assert(e:spawn(1, c), "wave spawn failed")
+	e.players[1].spores = 200000
+	assert(e:attack(1, c + 4, 0.25), "wave attack failed")
+	local holesOk, roundOk, minR, maxR = true, true, 0, 0
+	for t = 1, 40 do
+		e:tick()
+		if t % 10 == 0 then
+			-- Radius of the nearest unowned tile vs the farthest owned one.
+			minR, maxR = math.huge, 0
+			for i = 0, W * H - 1 do
+				if e:ownerAt(i) ~= Sim.WATER then
+					local d = math.sqrt(Sim.dist2(e, i, c))
+					if e:ownerAt(i) == 1 then
+						maxR = math.max(maxR, d)
+					else
+						minR = math.min(minR, d)
+					end
+				end
+			end
+			-- A hole: an unowned tile with all four neighbours owned.
+			for i = 0, W * H - 1 do
+				if e:ownerAt(i) == Sim.NEUTRAL then
+					local l, r, u, d = e:neighbors(i)
+					if e:ownerAt(l) == 1 and e:ownerAt(r) == 1 and u >= 0 and e:ownerAt(u) == 1 and d >= 0 and e:ownerAt(d) == 1 then
+						holesOk = false
+					end
+				end
+			end
+			roundOk = roundOk and maxR - minR <= 2.5
+		end
+	end
+	print(string.format("wave after 40 ticks: owned radius %.1f, nearest unowned %.1f, %d tiles", maxR, minR, e.players[1].tiles))
+	check("front advances as a solid band (no holes behind it)", holesOk)
+	check("front stays round (owned radius - unowned radius <= 2.5)", roundOk, string.format("%.1f vs %.1f", maxR, minR))
+	check("front advances about one layer per tick", maxR >= 30 and maxR <= 46, string.format("%.1f", maxR))
 end
 
 -- 18. Game speed options.
@@ -550,12 +707,13 @@ do
 		string.format("%.1f -> %.1f", regrow0, e:regrowth(p1)))
 	ok, why = e:canBuild(1, home, "wall")
 	check("other kind on an occupied tile refused", not ok and why == "occupied", tostring(why))
-	ok, why = e:canBuild(1, home + 2, "wall")
-	check("growth within 2 tiles refused", not ok and why == "spacing", tostring(why))
-	check("growth 3 tiles away allowed", e:build(1, home + 3, "wall"))
+	local gap = Config.GrowthMinSpacing
+	ok, why = e:canBuild(1, home + gap, "wall")
+	check("growth within GrowthMinSpacing refused", not ok and why == "spacing", tostring(why))
+	check("growth just beyond GrowthMinSpacing allowed", e:build(1, home + gap + 1, "wall"))
 	ok, why = e:canBuild(1, home + 40, "fruiting")
 	check("cannot build on another colony's tile", not ok and why == "tile", tostring(why))
-	ok, why = e:canBuild(1, home - 3 * e.width, "dock")
+	ok, why = e:canBuild(1, home - 6 * e.width, "dock")
 	check("dock must be coastal", not ok and why == "coastal", tostring(why))
 	for _ = 1, 3 do
 		e:build(1, home, "fruiting")
@@ -600,7 +758,7 @@ do
 		local d = e.players[2]
 		if walls then
 			d.nutrients = 1e30
-			for y = 1, H - 1, 3 do
+			for y = 1, H - 1, Config.GrowthMinSpacing + 1 do
 				for _ = 1, 5 do
 					e:build(2, e:index(30, y), "wall")
 				end
@@ -722,7 +880,7 @@ do
 	end
 	check("raft limit per player", maxOk and not e:raft(1, ny, 0.1) and e:raftCount(1) == Config.MaxRaftsPerPlayer)
 	local landedAt = -1
-	for t = 1, 400 do
+	for t = 1, 120 * TPS do
 		e:tick()
 		if #e.rafts == 0 then
 			landedAt = t
@@ -733,7 +891,7 @@ do
 		#r.path - 1, ms, landedAt))
 	check("raft lands and claims the tile", landedAt > 0 and e:ownerAt(ny) == 1)
 	local tilesAtLanding = p1.tiles
-	for _ = 1, 30 do
+	for _ = 1, 3 * TPS do
 		e:tick()
 	end
 	check("beachhead keeps spreading", p1.tiles > tilesAtLanding + 5, string.format("%d -> %d", tilesAtLanding, p1.tiles))
@@ -749,7 +907,7 @@ do
 	e2.players[1].spores = 20000
 	e2.players[2].spores = 10
 	check("raft at an enemy launches", e2:raft(1, ny, 1.0))
-	for _ = 1, 400 do
+	for _ = 1, 120 * TPS do
 		e2:tick()
 		if #e2.rafts == 0 then
 			break
@@ -796,7 +954,7 @@ do
 		local rafts, pods = 0, 0
 		local seen = {}
 		local t0 = os.clock()
-		for _ = 1, 1500 do
+		for _ = 1, 300 * TPS do
 			bots:tick()
 			e:tick()
 			e:takeChanges()
@@ -811,7 +969,7 @@ do
 				end
 			end
 		end
-		local ms = (os.clock() - t0) / 1500 * 1000
+		local ms = (os.clock() - t0) / (300 * TPS) * 1000
 		local parts = {}
 		for _, g in e:growthsSnapshot() do
 			table.insert(parts, string.format("%d:%s:%d:%d", g.tile, g.kind, g.level, g.owner))

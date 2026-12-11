@@ -9,28 +9,40 @@ the more land you hold.
 
 **Phase 2**:
 - **Nutrients** (gold): every colony earns `BaseNutrients + NutrientsPerTile * tiles`
-  per tick (100 tiles ~ 5/s). Taking a colony's last tile takes all its nutrients.
+  per tick (400 tiles ~ 5/s). Taking a colony's last tile takes all its nutrients.
   Spent on growths (phase 3).
-- **Regrowth curve**: spores regrow fastest with a half-full pool and slowly
-  near empty or near the cap, so neither hoarding nor dumping everything pays.
-- **Slower spread**: an attack takes at most `TilesPerSqrtSpore * sqrt(spores)`
-  tiles per tick; tiles cost more (a lone colony covers ~1100 plains tiles in 2 minutes at 1x).
-  Enemy tiles always cost more than neutral ones.
-- **Wild colonies**: `BotCount` AI colonies with fungal names spawn at match
-  start (ids 250 downward), each with a personality (aggressive / greedy / turtle).
-  They grab neutral land first, then pick on the weakest neighbour.
+- **Optimal spores** (regrowth curve, `Sim.regrowthPerTick(config, spores, cap, bonus)`):
+  spores regrow fastest at `RegrowthPeakFill` (45%) of the cap and fall off on both
+  sides: ~27% of the peak at 5% full (21% when empty), ~35% at 80%, ~3% at 95% and
+  nothing at the cap. `Config.OptimalFill = { low = 0.32, high = 0.6 }` is the band
+  where growth is at least ~85% of the peak (computed from the curve; the HUD shows it).
+  So hoarding at the cap and dumping everything both slow you down.
+- **Smooth spread**: each attack's front is a wave, not a random pick. Front tiles
+  are queued by "wave time" (distance from where the wave started plus terrain
+  delays) and taken a whole layer per tick (`FrontLayersPerTick`), so the border
+  advances as a clean, round band. The per-tick budget is
+  `max(MinTilesPerTick, TilesPerSqrtSpore * sqrt(spores in the attack))`; when it
+  runs out mid-layer the rest of the layer goes first next tick, nearest the
+  clicked tile first. A lone colony covers ~4000 tiles of real terrain in 2 minutes
+  at 1x (~6000 on all-plains land). Enemy tiles always cost more than neutral ones.
+- **Wild colonies**: up to `BotCount` AI colonies spawn at match start (ids 250
+  downward), at most one per country, each named exactly after its country and
+  started inside it (biggest countries with at least `BotMinCountryTiles` land tiles
+  first; fewer if fewer countries qualify). Each has a personality (aggressive /
+  greedy / turtle). They grab neutral land first, then pick on the weakest neighbour.
+  Players are named by their Roblox username (`Player.Name`).
 - **Leaderboard**: the top 5 colonies by tiles are sent to clients once per second.
 
 **Phase 3** (this code): terrain, game speed, and growths (buildings) plus sea crossing.
 - **Growths**: spend nutrients to grow a building on one of your tiles. Building the
   same kind on a tile that already has it upgrades it (up to its max level); another
-  kind on an occupied tile is refused, and so is a new growth within 2 tiles of one
+  kind on an occupied tile is refused, and so is a new growth within 4 tiles of one
   of yours (`GrowthMinSpacing`). Cost: `Config.GrowthCost(kind, ownedLevels)` =
   `baseCost * 1.6 ^ (levels of that kind you already own)`.
-  - **Fruiting Body** (1200, max 5): +3000 spore cap and +6 spores/tick regrowth per level.
-  - **Chitin Wall** (800, max 5): your tiles within 5 tiles cost an attacker
+  - **Fruiting Body** (1200, max 5): +3000 spore cap and +3 spores/tick (30/s) regrowth per level.
+  - **Chitin Wall** (800, max 5): your tiles within 10 tiles cost an attacker
     `1 + 0.4 * level` times more (on top of terrain defense, total capped at
-    `MaxDefenseMul`) and each capture attempt succeeds `1 + 0.2 * level` times less often.
+    `MaxDefenseMul`) and the attacking wave crosses them `1 + 0.2 * level` times slower.
   - **Spore Dock** (1000, max 3): only on a coastal land tile. Lets you send rafts and
     launches Drift Pods (trade).
   - When a tile with a growth is taken, the growth goes to the taker one level lower
@@ -58,7 +70,7 @@ default.project.json            Rojo project
 src/shared/Config.luau          tuning knobs + colours       -> ReplicatedStorage.Shared.Config
 src/shared/Sim.luau             pure deterministic simulation -> ReplicatedStorage.Shared.Sim
 src/shared/Bots.luau            wild colony AI (pure, uses Sim) -> ReplicatedStorage.Shared.Bots
-src/shared/WorldMap.luau        generated land/water grid (500x200) -> ReplicatedStorage.Shared.WorldMap
+src/shared/WorldMap.luau        generated land/water grid (1000x400) -> ReplicatedStorage.Shared.WorldMap
 src/server/GameServer.server.luau   authoritative server loop  -> ServerScriptService.Server.GameServer
 src/client/MapView.client.luau      map rendering, input, HUD  -> StarterPlayerScripts.Client.MapView
 tools/make_worldmap.py          regenerates WorldMap.luau
@@ -94,7 +106,7 @@ Then do step 4 above and Play.
 
 ```
 pip install global-land-mask numpy pillow tifffile imagecodecs pyshp shapely
-python tools/make_worldmap.py                       # 500 x 200 (default)
+python tools/make_worldmap.py 1000 400              # the shipped map (1000 x 400, ~120k land tiles, 183 countries)
 python tools/make_worldmap.py 600 240               # custom size (EditableImage max is 1024 per side)
 python tools/make_worldmap.py --preview /tmp/prev   # also write colors.png / terrain.png
 ```
@@ -115,8 +127,12 @@ luau tests/sim_test.luau
 ```
 
 `Sim.luau` and `Bots.luau` use no Roblox APIs, so they run in the standalone
-`luau` CLI. The test also runs 40 wild colonies for 2 minutes and prints a
-balance summary and the average tick time, checks growths (build, upgrade,
+`luau` CLI. Time-based checks are written in seconds (ticks = seconds / `TickSeconds`).
+The test also runs 40 wild colonies for 2 minutes and prints a
+balance summary and the average tick time (must stay under 10 ms; ~0.3-1 ms on the
+1000 x 400 map), checks the regrowth curve against `OptimalFill`, that a wave on flat
+land stays a solid round band, one-bot-per-country names, the names map, the RLE
+snapshot round-trip, growths (build, upgrade,
 refusals, capture), walls slowing a front, a raft from Brittany to New York,
 trade between Brest and Lisbon, and 5 minutes of bots with growths, rafts and
 trade for determinism and tick time.
@@ -132,17 +148,18 @@ trade for determinism and tick time.
 
 ## Tuning (src/shared/Config.luau)
 
-- `TickSeconds` – sim step (0.2 = 5 ticks/s)
+- `TickSeconds` – sim step (0.1 = 10 ticks/s). Every per-tick number below is tuned for 10 ticks/s on the 1000 x 400 map
 - `StartSpores`, `SpawnRadius` – starting state
 - `BaseSporeCap`, `SporeCapPerTile` – max spores; more land, bigger cap
-- `RegrowthRate`, `RegrowthFloor`, `MinRegrowth` – peak regrowth per tick (share of the cap, at a half-full pool), the floor near empty, and the minimum
+- `RegrowthRate`, `RegrowthPeakFill`, `RegrowthLowWidth`, `RegrowthFloor`, `MinRegrowth` – regrowth curve: peak per tick (share of the cap; 0.0022 = 2.2%/s), the fill where it peaks, the width of the falloff below it, the share of the peak with an empty pool, and the minimum per tick
+- `OptimalFill` – `{ low, high }`, the fill band where regrowth is >= ~85% of its peak (derived from the curve at the bottom of Config; for the HUD)
 - `NeutralTileCost` – spores per neutral tile
 - `EnemyCostPerDensity`, `EnemyMinCostFactor`, `DefenderLossShare` – cost of taking enemy land (at least `EnemyMinCostFactor` x neutral) and how much it hurts the defender
-- `BorderShareTakenPerTick`, `TilesPerSqrtSpore`, `MinTilesPerTick` – spread speed (share of the front, capped by sqrt of the attack's spores)
+- `FrontLayersPerTick`, `TilesPerSqrtSpore`, `MinTilesPerTick` – spread speed (layers the wave advances per tick, capped at `TilesPerSqrtSpore * sqrt(spores)` tiles per tick)
 - `StartNutrients`, `BaseNutrients`, `NutrientsPerTile` – nutrient income per tick
-- `BotCount`, `BotMinSpawnDistance`, `BotThinkTicks`, `BotBorderSamples` – wild colonies: how many, spawn spacing, how often each decides, how many owned tiles it samples to find neighbours
-- `BotMinCountryTiles` – a country needs this many land tiles to get its own wild colony, named after it (biggest countries first; extra colonies in big countries get names like "North Russia", then fungal names)
-- `Terrain` – per terrain letter (`p` plains, `f` forest, `j` jungle, `d` desert, `t` tundra, `h` hills, `m` mountains, `i` ice, `s`/`w` water): `name` (tooltip), `speed` (chance per tick that a front tile is taken; neutral tiles also cost `NeutralTileCost / speed`) and `defense` (enemy tiles cost `defense / sqrt(speed)` times more). Mountains (speed 0.3, defense 1.8) slow a front to a crawl, so colonies flow around the Alps and Himalaya
+- `BotCount`, `BotMinSpawnDistance`, `BotThinkTicks`, `BotBorderSamples`, `BotRaftRange` – wild colonies: the most to spawn, spawn spacing, how often each decides, how many owned tiles it samples to find neighbours, how far it aims rafts
+- `BotMinCountryTiles` – a country needs this many land tiles to get a wild colony (one per country, named exactly after it, biggest countries first)
+- `Terrain` – per terrain letter (`p` plains, `f` forest, `j` jungle, `d` desert, `t` tundra, `h` hills, `m` mountains, `i` ice, `s`/`w` water): `name` (tooltip), `speed` (how fast a front crosses the tile: each tile delays the wave by `1 / speed - 1` ticks, so rough land lags behind as a clean band; neutral tiles also cost `NeutralTileCost / speed`) and `defense` (enemy tiles cost `defense / sqrt(speed)` times more). Mountains (speed 0.3, defense 1.8) slow a front to a crawl, so colonies flow around the Alps and Himalaya
 - `SpeedOptions`, `DefaultSpeed` – game speed multipliers (1x, 2x, 3x, 5x); the server runs ticks `TickSeconds / speed` apart
 - `GrowthOrder`, `Growths` – growth kinds (`baseCost`, `maxLevel`, and per kind: `capPerLevel` / `regrowthPerLevel`; `radius` / `defensePerLevel` / `slowPerLevel`; `coastal` / `keepOnCapture` / `tradePerLevel`); `GrowthCostGrowth` (cost x per owned level), `GrowthMinSpacing`, `MaxDefenseMul`
 - `RaftSpeed`, `MaxRaftsPerPlayer`, `RaftMaxSearch`, `BotRaftMaxSearch`, `SeaPathWeight` – rafts and sea pathfinding (A* node caps; heuristic weight > 1 trades a little path length for a lot of speed)
@@ -155,23 +172,38 @@ trade for determinism and tick time.
 
 All in `ReplicatedStorage.SporefallNet`: `GetSnapshot` (full grid on join),
 `TileDelta` (changed tiles each tick, 5 bytes per tile), `Stats` (your
-numbers), `Action` (your clicks; validated and rate-limited to 10/s).
+numbers), `Names` (colony names), `Action` (your clicks; validated and
+rate-limited to 10/s, rafts also to 1/s with a burst of 3).
 
 `Stats` args: `spores, cap, tiles, sporesInFlight, spawned, alive, id,
-nutrients, colonies, speed`. `colonies` is the top 5 as `{ {id, name, tiles} }`,
-sent about once per second and `nil` otherwise; `speed` is the current game
-speed. Stats and `TileDelta` go out once per server frame that ran at least one
-tick (a delta may cover several ticks at high speed).
+nutrients, colonies, speed, sporesPerSecond, nutrientsPerSecond`. `colonies` is
+the top 5 as `{ {id, name, tiles} }`, sent about once per second and `nil`
+otherwise; `speed` is the current game speed. `sporesPerSecond` (11) is the net
+regrowth right now (regrowth, never past the cap; 0 when full) and
+`nutrientsPerSecond` (12) the land income (trade pods come on top), both per
+real second at the current game speed, as unrounded numbers. Stats and
+`TileDelta` go out once per server frame that ran at least one tick (a delta
+may cover several ticks at high speed).
 
-`GetSnapshot` returns `width, height, ownerBuffer, yourId, tickCount, growths`
-(`growths` as in the `Growths` remote below).
+`GetSnapshot` returns `width, height, ownerRLE, yourId, tickCount, growths, names`.
+`ownerRLE` is the owner grid run-length encoded: a buffer of 5-byte records,
+`u8 owner` then `u32 runLength` (little-endian, at offsets `k*5` and `k*5+1`),
+row-major from tile 0; the runs add up to `width * height` (~30 KB instead of
+400 KB). `Sim.decodeRLE(ownerRLE, width * height)` turns it back into the raw
+u8-per-tile grid. `growths` is as in the `Growths` remote below, `names` as in `Names`.
+
+`Names`: fired to everyone whenever a colony joins or leaves with
+`{ [tostring(id)] = name }` for every current colony (string keys so the table
+survives remotes). Players are named by their Roblox username, wild colonies by
+their country.
 
 `Growths`: fired to everyone whenever any growth is built, upgraded, captured
 or removed (and to each player on join) with the full list
 `{ {tile, kind, level, owner} }`, `kind` one of `GrowthOrder`.
 
-`Rafts`: fired to everyone once per server frame while any raft or Drift Pod is
-at sea, then once with an empty list when the last one arrives:
+`Rafts`: fired to everyone at most 10 times a second while any raft or Drift Pod is
+at sea, then once with an empty list when the last one arrives (clients should
+interpolate between updates):
 `{ {id, owner, x, y, kind, spores} }` with `kind` `"raft"` or `"trade"`,
 `spores` only on rafts, and `x, y` in tile coordinates (tile centre = index +
 0.5), interpolated along the path (also between ticks).

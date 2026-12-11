@@ -35,37 +35,6 @@ function Bots.new(sim: any, config: any): BotsState
 end
 
 ----------------------------------------------------------------------------
--- Names
-
-local GLOW = {
-	"Glow", "Gloom", "Moss", "Damp", "Rot", "Mire", "Bog", "Dusk", "Pale", "Velvet",
-	"Ash", "Murk", "Spore", "Hush", "Ember", "Frost", "Silt", "Lichen", "Dew", "Ink",
-}
-local CAP = { "cap", "gill", "stalk", "veil", "bloom", "puff", "crown", "root", "shelf", "thread" }
-local PLACE = {
-	"Hollow", "Grove", "Mound", "Deep", "Bower", "Warren", "Fen", "Barrow", "Glade", "Burrow",
-	"Thicket", "Sink", "Undergrowth", "Rest", "Reach",
-}
-local COLOR = { "Blue", "Black", "White", "Amber", "Violet", "Grey", "Red", "Gold", "Green", "Ochre" }
-local ROT = { "Rot", "Mould", "Mycel", "Spore", "Blight", "Mildew", "Fuzz", "Bloom" }
-local GROUP = { "Kin", "Brood", "Choir", "Court", "Circle", "Swarm", "Clan", "Host", "Throng", "Coven" }
-
-local function pick(sim: any, list: { string }): string
-	return list[math.floor(sim:random() * #list) + 1]
-end
-
-local function makeName(sim: any): string
-	local r = sim:random()
-	if r < 0.45 then
-		return pick(sim, GLOW) .. pick(sim, CAP) .. " " .. pick(sim, PLACE) -- "Glowcap Hollow"
-	elseif r < 0.8 then
-		return pick(sim, COLOR) .. " " .. pick(sim, ROT) .. " " .. pick(sim, GROUP) -- "Blue Rot Kin"
-	else
-		return "The " .. pick(sim, GLOW) .. pick(sim, CAP) .. " " .. pick(sim, GROUP) -- "The Mossgill Court"
-	end
-end
-
-----------------------------------------------------------------------------
 -- Spawning
 
 local function between(sim: any, lo: number, hi: number): number
@@ -79,8 +48,8 @@ local function makeBot(sim: any, id: number, period: number, k: number): Bot
 		b = {
 			id = id,
 			personality = "aggressive",
-			threshold = between(sim, 0.3, 0.45),
-			share = between(sim, 0.35, 0.5),
+			threshold = between(sim, 0.4, 0.5), -- around the regrowth peak (Config.OptimalFill)
+			share = between(sim, 0.3, 0.45),
 			avoidRatio = 1.5,
 			enemyBias = 0.3,
 			nextThink = 0,
@@ -179,50 +148,14 @@ local function farthestTile(sim: any, list: { number }, spawns: { number }, samp
 	return best, bestD
 end
 
--- Centroid of a tile list (circular mean in x, because the map wraps).
-local function centroid(sim: any, list: { number }): (number, number)
-	local w = sim.width
-	local sx, sy, cy = 0, 0, 0
-	for _, i in list do
-		local a = (i % w) / w * 2 * math.pi
-		sx += math.cos(a)
-		sy += math.sin(a)
-		cy += i // w
-	end
-	local ang = math.atan2(sy, sx)
-	if ang < 0 then
-		ang += 2 * math.pi
-	end
-	return ang / (2 * math.pi) * w, cy / #list
-end
-
--- "North", "East", ... for tile i relative to a country's centroid.
-local function regionOf(sim: any, i: number, cx: number, cy: number): string
-	local w = sim.width
-	local dx = (i % w) - cx
-	if dx > w / 2 then
-		dx -= w
-	elseif dx < -w / 2 then
-		dx += w
-	end
-	local dy = (i // w) - cy -- y grows southwards
-	if math.abs(dx) < 3 and math.abs(dy) < 3 then
-		return "Central"
-	end
-	if math.abs(dx) >= math.abs(dy) then
-		return if dx > 0 then "East" else "West"
-	end
-	return if dy > 0 then "South" else "North"
-end
-
--- Spawn up to `count` wild colonies, spread apart, ids counting down from
--- config.MaxPlayers (skipping ids in use). With country data on the map:
--- one colony per country, biggest countries first, named after the country;
--- then extra colonies in big countries ("North Russia"); then random land
--- with fungal names. Returns how many spawned.
+-- Spawn up to `count` wild colonies, at most one per country, each named
+-- exactly after its country and started inside it: biggest countries first
+-- (those with at least BotMinCountryTiles land tiles), spread apart by
+-- BotMinSpawnDistance (relaxed in crowded regions). Ids count down from
+-- config.MaxPlayers (skipping ids in use). With fewer eligible countries
+-- (or a map without countries) fewer colonies spawn. Returns how many.
 function Bots.spawnAll(self: BotsState, count: number): number
 	local sim, cfg = self.sim, self.config
-	local n = sim.width * sim.height
 	local period = cfg.BotThinkTicks
 	local spawns: { number } = {}
 	local usedNames: { [string]: boolean } = {}
@@ -253,7 +186,6 @@ function Bots.spawnAll(self: BotsState, count: number): number
 		return false
 	end
 
-	-- 1. One colony per country, biggest first.
 	local byCountry = tilesByCountry(sim)
 	local order: { number } = {}
 	for c, list in byCountry do
@@ -276,84 +208,18 @@ function Bots.spawnAll(self: BotsState, count: number): number
 			if spawned >= count then
 				break
 			end
+			local name = sim.countries[c]
+			if usedNames[name] then
+				continue -- two map entries with one name: still one colony
+			end
 			local i, d = farthestTile(sim, byCountry[c], spawns, 24)
-			if i >= 0 and d >= minDist * minDist and place(i, sim.countries[c]) then
+			if i >= 0 and d >= minDist * minDist and place(i, name) then
 				continue
 			end
 			table.insert(deferred, c)
 		end
 		pending = deferred
 		minDist = math.floor(minDist * 0.7) -- crowded (Europe): relax spacing and retry
-	end
-
-	-- 2. Extra colonies in the biggest countries, named by region.
-	if spawned < count and #order > 0 then
-		minDist = cfg.BotMinSpawnDistance
-		local centres: { [number]: { number } } = {}
-		while spawned < count and minDist >= 3 do
-			local placedAny = false
-			for _, c in order do
-				if spawned >= count then
-					break
-				end
-				local list = byCountry[c]
-				if #list < 4 * (cfg.BotMinCountryTiles or 30) then
-					break -- order is by size, so the rest are small too
-				end
-				local i, d = farthestTile(sim, list, spawns, 32)
-				if i >= 0 and d >= minDist * minDist then
-					local ce = centres[c]
-					if not ce then
-						local cx, cy = centroid(sim, list)
-						ce = { cx, cy }
-						centres[c] = ce
-					end
-					local name = regionOf(sim, i, ce[1], ce[2]) .. " " .. sim.countries[c]
-					if not usedNames[name] and place(i, name) then
-						placedAny = true
-					end
-				end
-			end
-			if not placedAny then
-				minDist = math.floor(minDist * 0.7)
-			end
-		end
-	end
-
-	-- 3. Random land with fungal names.
-	minDist = cfg.BotMinSpawnDistance
-	local tries = 0
-	while spawned < count and id >= 1 do
-		local i = math.floor(sim:random() * n)
-		local ok = sim:ownerAt(i) == NEUTRAL
-		if ok then
-			for _, s in spawns do
-				if dist2(sim, i, s) < minDist * minDist then
-					ok = false
-					break
-				end
-			end
-		end
-		if not ok then
-			tries += 1
-			if tries > 4000 then
-				-- Crowded map: relax the spacing rather than give up.
-				minDist = math.floor(minDist * 0.7)
-				tries = 0
-				if minDist < 1 then
-					break
-				end
-			end
-			continue
-		end
-		local name = makeName(sim)
-		for _ = 1, 10 do
-			if not usedNames[name] then
-				break
-			end
-			name = makeName(sim)
-		end
-		place(i, name)
 	end
 	return spawned
 end
@@ -492,9 +358,11 @@ local function maybeRaft(self: BotsState, b: Bot, p: any)
 	local w, h = sim.width, sim.height
 	local dx0, dy0 = dock % w, dock // w
 	local myDensity = p.spores / math.max(1, p.tiles)
+	local rx = self.config.BotRaftRange or 80
+	local ry = rx // 2
 	for _ = 1, 24 do
-		local x = (dx0 + math.floor(sim:random() * 81) - 40) % w
-		local y = dy0 + math.floor(sim:random() * 51) - 25
+		local x = (dx0 + math.floor(sim:random() * (2 * rx + 1)) - rx) % w
+		local y = dy0 + math.floor(sim:random() * (2 * ry + 1)) - ry
 		if y >= 0 and y < h then
 			local i = y * w + x
 			local o = sim:ownerAt(i)

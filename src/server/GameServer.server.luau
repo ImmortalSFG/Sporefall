@@ -56,10 +56,26 @@ local Rafts = Instance.new("RemoteEvent")
 Rafts.Name = "Rafts"
 Rafts.Parent = net
 
+-- Colony names, { [tostring(id)] = name } for every current colony, sent to
+-- everyone whenever a colony joins or leaves (string keys survive remotes).
+local Names = Instance.new("RemoteEvent")
+Names.Name = "Names"
+Names.Parent = net
+
 net.Parent = ReplicatedStorage
 
 ----------------------------------------------------------------------------
--- Player ids
+-- Player ids and names
+
+-- Every current colony's name (players: their Roblox username; wild
+-- colonies: their country), keyed by tostring(id).
+local function namesMap(): { [string]: string }
+	return sim:namesMap()
+end
+
+local function broadcastNames()
+	Names:FireAllClients(namesMap())
+end
 
 local idOf: { [Player]: number } = {}
 local playerOfId: { [number]: Player } = {}
@@ -76,7 +92,8 @@ local function assignId(plr: Player): number?
 		if not playerOfId[id] and not sim.players[id] then -- skip ids held by wild colonies
 			idOf[plr] = id
 			playerOfId[id] = plr
-			sim:addPlayer(id, plr.DisplayName)
+			sim:addPlayer(id, plr.Name) -- the Roblox username (gamer tag)
+			broadcastNames()
 			return id
 		end
 	end
@@ -92,6 +109,7 @@ local function releaseId(plr: Player)
 	idOf[plr] = nil
 	playerOfId[id] = nil
 	sim:removePlayer(id)
+	broadcastNames()
 end
 
 ----------------------------------------------------------------------------
@@ -104,22 +122,33 @@ local queue: { QueuedAction } = {}
 
 local RATE_PER_SECOND = 10
 local BURST = 10
-local buckets: { [Player]: { tokens: number, last: number } } = {}
+-- Rafts also have their own, slower bucket: each one runs a sea path search
+-- (up to RaftMaxSearch A* nodes, tens of ms on the 1000 x 400 map) even when
+-- it fails, so a client must not be able to spam them.
+local RAFT_RATE_PER_SECOND = 1
+local RAFT_BURST = 3
+type Bucket = { tokens: number, last: number }
+local buckets: { [Player]: Bucket } = {}
+local raftBuckets: { [Player]: Bucket } = {}
 
-local function allowAction(plr: Player): boolean
+local function take(store: { [Player]: Bucket }, plr: Player, rate: number, burst: number): boolean
 	local now = os.clock()
-	local b = buckets[plr]
+	local b = store[plr]
 	if not b then
-		b = { tokens = BURST, last = now }
-		buckets[plr] = b
+		b = { tokens = burst, last = now }
+		store[plr] = b
 	end
-	b.tokens = math.min(BURST, b.tokens + (now - b.last) * RATE_PER_SECOND)
+	b.tokens = math.min(burst, b.tokens + (now - b.last) * rate)
 	b.last = now
 	if b.tokens < 1 then
 		return false
 	end
 	b.tokens -= 1
 	return true
+end
+
+local function allowAction(plr: Player): boolean
+	return take(buckets, plr, RATE_PER_SECOND, BURST)
 end
 
 local function isFiniteNumber(v: any): boolean
@@ -169,14 +198,19 @@ Action.OnServerEvent:Connect(function(plr: Player, kind: any, tileIndex: any, sh
 	if not allowAction(plr) then
 		return
 	end
+	if kind == "raft" and not take(raftBuckets, plr, RAFT_RATE_PER_SECOND, RAFT_BURST) then
+		return
+	end
 	table.insert(queue, { id = id, kind = kind, tile = tileIndex, share = s, growth = growth })
 end)
 
 GetSnapshot.OnServerInvoke = function(plr: Player)
 	local id = assignId(plr)
-	-- Extra 5th value: the tick this snapshot belongs to, so the client can
-	-- drop deltas it queued before the snapshot arrived. 6th: every growth.
-	return sim.width, sim.height, sim:snapshot(), id, sim.tickCount, sim:growthsSnapshot()
+	-- 3rd: the owner grid run-length encoded (Sim.snapshotRLE: 5-byte records
+	-- u8 owner, u32 run length; decode with Sim.decodeRLE). 5th: the tick this
+	-- snapshot belongs to, so the client can drop deltas it queued before the
+	-- snapshot arrived. 6th: every growth. 7th: colony names (as the Names remote).
+	return sim.width, sim.height, sim:snapshotRLE(), id, sim.tickCount, sim:growthsSnapshot(), namesMap()
 end
 
 Players.PlayerAdded:Connect(function(plr)
@@ -190,6 +224,7 @@ end
 
 Players.PlayerRemoving:Connect(function(plr)
 	buckets[plr] = nil
+	raftBuckets[plr] = nil
 	releaseId(plr)
 end)
 
@@ -208,6 +243,8 @@ local function sendStats()
 		lastBoardTime = now
 		colonies = sim:topColonies(5)
 	end
+	-- Rates per real second at the current game speed.
+	local perSecond = gameSpeed / Config.TickSeconds
 	for id, plr in playerOfId do
 		local p = sim.players[id]
 		if p then
@@ -222,7 +259,9 @@ local function sendStats()
 				id,
 				math.floor(p.nutrients),
 				colonies,
-				gameSpeed
+				gameSpeed,
+				sim:netRegrowth(p) * perSecond, -- 11: sporesPerSecond
+				sim:income(p) * perSecond -- 12: nutrientsPerSecond (land income; trade comes on top)
 			)
 		end
 	end
@@ -263,20 +302,29 @@ local function flush()
 	sendStats()
 end
 
--- Rafts go out every frame while any is at sea (positions interpolated
--- between ticks, so they glide), then one empty list when the last lands.
+-- Rafts go out at most RAFT_SENDS_PER_SECOND times a second while any is
+-- at sea (positions interpolated between ticks), then one empty list when
+-- the last lands.
+local RAFT_SENDS_PER_SECOND = 10
 local raftsActive = false
+local lastRaftSend = -math.huge
 local function sendRafts(alpha: number)
+	local now = os.clock()
+	if now - lastRaftSend < 1 / RAFT_SENDS_PER_SECOND then
+		return
+	end
 	if #sim.rafts > 0 then
 		raftsActive = true
+		lastRaftSend = now
 		Rafts:FireAllClients(sim:raftsSnapshot(alpha))
 	elseif raftsActive then
 		raftsActive = false
+		lastRaftSend = now
 		Rafts:FireAllClients({})
 	end
 end
 
-local MAX_STEPS_PER_FRAME = 12 -- enough for 5x speed at 60 fps hitches; avoids a death spiral
+local MAX_STEPS_PER_FRAME = 20 -- enough for 5x speed (50 ticks/s) through frame hitches; avoids a death spiral
 local accumulator = 0
 
 RunService.Heartbeat:Connect(function(dt: number)
