@@ -6,10 +6,13 @@
 -- `luau` CLI (see tests/sim_test.luau). It is deterministic: the same seed and
 -- the same actions in the same ticks always give the same world.
 --
--- Tile owner codes: 0 = neutral land, 1..250 = a colony, 255 = water.
+-- Tile owner codes: 0 = neutral land, 1..250 = a colony, 254 = withered
+-- land (blasted by a superweapon; nobody can take or build on it until it
+-- recovers to neutral), 255 = water.
 
 local WATER = 255
 local NEUTRAL = 0
+local WITHERED = 254
 
 export type Player = {
 	id: number,
@@ -33,7 +36,29 @@ export type Growth = {
 	level: number,
 	owner: number,
 	slot: number, -- index in sim.growthList
+	busy: { number }?, -- Blight Pit: the tick each launch slot in use is free again
+	ready: number?, -- Spore Net: the first tick it can fire again
 }
+
+-- A superweapon in flight (phase 4). It flies straight from its Blight Pit
+-- (sx, sy) to the target tile centre (tx, ty) in tile coordinates, without
+-- wrapping east-west; t runs from 0 to 1 by `step` per tick.
+export type Bomb = {
+	id: number,
+	owner: number,
+	kind: string, -- key of config.Weapons
+	dst: number, -- target tile
+	sx: number,
+	sy: number,
+	tx: number,
+	ty: number,
+	t: number,
+	step: number,
+	tried: { [Growth]: boolean }, -- Spore Nets that already fired at it
+}
+
+-- What the Blasts remote sends: one per blast, sub-blast or interception.
+export type BlastEvent = { x: number, y: number, radius: number, kind: string, intercepted: boolean }
 
 -- A spore raft (kind "raft": carries spores to a landing tile) or a Drift
 -- Pod (kind "trade": carries nutrients between two docks). path[1] is the
@@ -78,6 +103,7 @@ local Sim = {}
 Sim.__index = Sim
 Sim.WATER = WATER
 Sim.NEUTRAL = NEUTRAL
+Sim.WITHERED = WITHERED
 
 export type SimState = typeof(setmetatable(
 	{} :: {
@@ -116,6 +142,13 @@ export type SimState = typeof(setmetatable(
 		seasAt: { [number]: { [number]: boolean } }, -- water components touching a tile (cache)
 		pathfindsLeft: number,
 		search: any, -- A* scratch buffers, built lazily
+		-- Phase 4: superweapons
+		bombs: { Bomb },
+		nextBombId: number,
+		blastEvents: { BlastEvent },
+		witherUntil: { [number]: number }, -- withered tile -> tick it recovers
+		witherQueue: { [number]: { number } }, -- tick -> tiles that may recover then
+		graceTicks: number, -- no launches before this tick
 	},
 	Sim
 ))
@@ -250,6 +283,12 @@ function Sim.new(map: any, config: any, seed: number?): SimState
 		seasAt = {},
 		pathfindsLeft = 0,
 		search = nil :: any,
+		bombs = {},
+		nextBombId = 1,
+		blastEvents = {},
+		witherUntil = {},
+		witherQueue = {},
+		graceTicks = math.floor((config.LaunchGraceSeconds or 0) / (config.TickSeconds or 0.1) + 0.5),
 	}, Sim)
 	if self.rngState <= 0 then
 		self.rngState += 2147483646
@@ -478,6 +517,12 @@ function Sim.removePlayer(self: SimState, id: number)
 			table.remove(self.rafts, k)
 		end
 	end
+	-- Their superweapons in flight fizzle.
+	for k = #self.bombs, 1, -1 do
+		if self.bombs[k].owner == id then
+			table.remove(self.bombs, k)
+		end
+	end
 	self.players[id] = nil
 end
 
@@ -652,7 +697,7 @@ function Sim.attack(self: SimState, id: number, i: number, share: number): boole
 		return false
 	end
 	local target = self:ownerAt(i)
-	if target == WATER or target == id then
+	if target == WATER or target == WITHERED or target == id then
 		return false
 	end
 	if share ~= share then
@@ -734,7 +779,7 @@ end
 function Sim.defenseAt(self: SimState, i: number): (number, number)
 	local target = buffer.readu8(self.owner, i)
 	local b = buffer.readu8(self.terrain, i)
-	if target == NEUTRAL or target == WATER then
+	if target == NEUTRAL or target == WATER or target == WITHERED then
 		return self.neutralCostMul[b] or 1, 1
 	end
 	local tm = self.enemyCostMul[b] or 1
@@ -1348,7 +1393,7 @@ function Sim.raft(self: SimState, id: number, target: number, share: number, max
 		return false
 	end
 	local o = self:ownerAt(target)
-	if o == WATER or o == id then
+	if o == WATER or o == WITHERED or o == id then
 		return false
 	end
 	if share ~= share then
@@ -1400,6 +1445,10 @@ local function landRaft(self: SimState, r: Raft)
 		return
 	end
 	if target == WATER then
+		return
+	end
+	if target == WITHERED then
+		p.spores += r.spores -- blasted land: the raft turns back
 		return
 	end
 	local defender = self.players[target]
@@ -1683,11 +1732,404 @@ function Sim.raftsSnapshot(
 	return out
 end
 
+----------------------------------------------------------------------------
+-- Phase 4: superweapons (Blight Pits launch them, Spore Nets intercept them)
+
+local function weaponDef(self: SimState, kind: string): any
+	local defs = self.config.Weapons
+	return if defs then defs[kind] else nil
+end
+
+-- A growth loses one level (gone at level 0), e.g. hit by a Wither Pod.
+local function damageGrowth(self: SimState, g: Growth)
+	if g.level <= 1 then
+		removeGrowth(self, g)
+		return
+	end
+	unlinkGrowth(self, g)
+	g.level -= 1
+	linkGrowth(self, g)
+	self.growthsDirty = true
+end
+
+-- Ticks a launch slot of a Blight Pit of this level stays busy.
+function Sim.pitReloadTicks(self: SimState, level: number): number
+	local def = growthDef(self, "pit") or {}
+	local base = self.config.PitReloadTicks or 200
+	return math.max(1, math.floor(base * (def.reloadMulPerLevel or 1) ^ (math.max(1, level) - 1) + 0.5))
+end
+
+-- Free launch slots of a Blight Pit right now (one slot per level).
+local function freeSlots(self: SimState, g: Growth): number
+	local busy = g.busy
+	if not busy then
+		return g.level
+	end
+	local t = self.tickCount
+	for k = #busy, 1, -1 do
+		if busy[k] <= t then
+			table.remove(busy, k)
+		end
+	end
+	return math.max(0, g.level - #busy)
+end
+
+-- Straight-line (not wrapped: bombs fly across the map, never around it)
+-- squared distance between tile centres.
+local function flatDist2(self: SimState, i: number, j: number): number
+	local w = self.width
+	local dx = i % w - j % w
+	local dy = i // w - j // w
+	return dx * dx + dy * dy
+end
+
+-- Free launch slots over all of player id's Blight Pits, and their total.
+function Sim.launchSlots(self: SimState, id: number): (number, number)
+	local p = self.players[id]
+	if not p then
+		return 0, 0
+	end
+	local free, total = 0, 0
+	for _, g in p.growths do
+		if g.kind == "pit" then
+			free += freeSlots(self, g)
+			total += g.level
+		end
+	end
+	return free, total
+end
+
+-- Can player `id` launch weapon `kind` at tile `target`? Returns ok, a
+-- reason when not ok ("dead", "kind", "tile", "grace", "nopit", "reload",
+-- "nutrients"), the cost, and the Blight Pit it would launch from (the
+-- nearest to the target with a free slot).
+function Sim.canLaunch(self: SimState, id: number, target: number, kind: string): (boolean, string?, number, Growth?)
+	local p = self.players[id]
+	if not p or not p.alive or not p.spawned then
+		return false, "dead", 0, nil
+	end
+	local def = weaponDef(self, kind)
+	if not def then
+		return false, "kind", 0, nil
+	end
+	if type(target) ~= "number" or target % 1 ~= 0 or target < 0 or target >= self.width * self.height then
+		return false, "tile", 0, nil
+	end
+	local cost = def.cost or 0
+	if self.tickCount < self.graceTicks then
+		return false, "grace", cost, nil
+	end
+	local best: Growth? = nil
+	local bd = math.huge
+	local anyPit = false
+	for _, g in p.growths do
+		if g.kind == "pit" then
+			anyPit = true
+			if freeSlots(self, g) > 0 then
+				local d = flatDist2(self, g.tile, target)
+				if d < bd or (d == bd and best and g.tile < best.tile) then
+					best, bd = g, d
+				end
+			end
+		end
+	end
+	if not anyPit then
+		return false, "nopit", cost, nil
+	end
+	if not best then
+		return false, "reload", cost, nil
+	end
+	if p.nutrients < cost then
+		return false, "nutrients", cost, best
+	end
+	return true, nil, cost, best
+end
+
+-- Launch weapon `kind` (a key of config.Weapons) at tile `target` from your
+-- nearest Blight Pit with a free slot. Spends nutrients. Returns true on
+-- success (and the reason from canLaunch when refused).
+function Sim.launch(self: SimState, id: number, target: number, kind: string): (boolean, string?)
+	local ok, why, cost, pit = self:canLaunch(id, target, kind)
+	if not ok or not pit then
+		return false, why
+	end
+	local p = self.players[id]
+	p.nutrients -= cost
+	local busy = pit.busy or {}
+	pit.busy = busy
+	table.insert(busy, self.tickCount + self:pitReloadTicks(pit.level))
+	local w = self.width
+	local def = weaponDef(self, kind)
+	local sx, sy = pit.tile % w + 0.5, pit.tile // w + 0.5
+	local tx, ty = target % w + 0.5, target // w + 0.5
+	local dist = math.sqrt((tx - sx) ^ 2 + (ty - sy) ^ 2)
+	local b: Bomb = {
+		id = self.nextBombId,
+		owner = id,
+		kind = kind,
+		dst = target,
+		sx = sx,
+		sy = sy,
+		tx = tx,
+		ty = ty,
+		t = 0,
+		step = math.min(1, (def.flightSpeed or 3) / math.max(1, dist)),
+		tried = {},
+	}
+	self.nextBombId += 1
+	table.insert(self.bombs, b)
+	return true, nil
+end
+
+local MAX_BLAST_EVENTS = 512 -- the server drains them every frame; tests may not
+
+local function pushBlastEvent(self: SimState, ev: BlastEvent)
+	local list = self.blastEvents
+	if #list >= MAX_BLAST_EVENTS then
+		table.remove(list, 1)
+	end
+	table.insert(list, ev)
+end
+
+-- Wither every land tile within `radius` of tile (cx, cy). Colonies lose the
+-- tiles and spores (in proportion to the tiles lost, plus a flat amount per
+-- tile of theirs in the radius). Growths in the radius are destroyed
+-- (destroyGrowths) or lose a level; a tile whose growth survives does not
+-- wither. Withered tiles recover to neutral land after about WitherTicks,
+-- the edge of the blast first.
+local function blastAt(self: SimState, cx: number, cy: number, radius: number, kind: string, destroyGrowths: boolean)
+	local cfg = self.config
+	local w, h = self.width, self.height
+	local r = math.max(0, math.floor(radius))
+	local r2 = radius * radius + radius -- a rounder disc than r^2
+	local owner = self.owner
+	local base = cfg.WitherTicks or 400
+	local spread = cfg.WitherSpread or 0
+	local jitter = cfg.WitherJitterTicks or 0
+	local before: { [number]: number } = {}
+	local ownedIn: { [number]: number } = {}
+	local lost: { [number]: number } = {}
+	local victims: { number } = {}
+	local now = self.tickCount
+	for dy = -r, r do
+		local y = cy + dy
+		if y < 0 or y >= h then
+			continue
+		end
+		for dx = -r, r do
+			local d2 = dx * dx + dy * dy
+			if d2 > r2 then
+				continue
+			end
+			local i = y * w + (cx + dx) % w
+			local o = buffer.readu8(owner, i)
+			if o == WATER then
+				continue
+			end
+			local victim = if o ~= NEUTRAL and o ~= WITHERED then self.players[o] else nil
+			if victim and before[o] == nil then
+				before[o] = victim.tiles
+				ownedIn[o] = 0
+				lost[o] = 0
+				table.insert(victims, o)
+			end
+			if victim then
+				ownedIn[o] += 1
+			end
+			local g = self.growthByTile[i]
+			if g then
+				if destroyGrowths then
+					removeGrowth(self, g)
+				else
+					damageGrowth(self, g)
+					if self.growthByTile[i] then
+						continue -- the growth held: its tile stands
+					end
+				end
+			end
+			if o ~= WITHERED then
+				self:setOwner(i, WITHERED)
+				if victim then
+					lost[o] += 1
+				end
+			end
+			-- Recovery: the centre takes longest, so the scar heals edge-first.
+			local edge = math.sqrt(d2) / math.max(1, radius)
+			local dur = base * (1 + spread * (1 - 2 * math.min(1, edge)))
+			if jitter > 0 then
+				dur += math.floor(self:random() * (jitter + 1)) - jitter // 2
+			end
+			local at = now + math.max(1, math.floor(dur))
+			local cur = self.witherUntil[i]
+			if cur == nil or at > cur then
+				self.witherUntil[i] = at
+				local q = self.witherQueue[at]
+				if not q then
+					q = {}
+					self.witherQueue[at] = q
+				end
+				table.insert(q, i)
+			end
+		end
+	end
+	local share = cfg.WitherSporeLossMul or 1
+	local flat = cfg.WitherFlatSporesPerTile or 0
+	for _, o in victims do
+		local p = self.players[o]
+		local loss = flat * ownedIn[o]
+		if before[o] > 0 then
+			loss += p.spores * math.min(1, lost[o] / before[o] * share)
+		end
+		p.spores = math.max(0, p.spores - loss)
+	end
+	pushBlastEvent(self, { x = cx + 0.5, y = cy + 0.5, radius = radius, kind = kind, intercepted = false })
+end
+
+-- A bomb reached its target.
+local function explode(self: SimState, b: Bomb)
+	local def = weaponDef(self, b.kind) or {}
+	local w, h = self.width, self.height
+	local cx, cy = b.dst % w, b.dst // w
+	local count = def.count or 0
+	if count > 0 then
+		-- Spore Burst: sub-blasts scattered over a wide disc around the target.
+		local scatter = def.scatter or 0
+		for _ = 1, count do
+			local ang = self:random() * 2 * math.pi
+			local dist = scatter * math.sqrt(self:random())
+			local x = math.floor(cx + 0.5 + math.cos(ang) * dist) % w
+			local y = math.clamp(math.floor(cy + 0.5 + math.sin(ang) * dist), 0, h - 1)
+			blastAt(self, x, y, def.radius or 1, b.kind, def.destroysGrowths == true)
+		end
+	else
+		blastAt(self, cx, cy, def.radius or 1, b.kind, def.destroysGrowths == true)
+	end
+end
+
+-- Bombs fly on; an enemy Spore Net in range fires once at each bomb (then
+-- reloads) and may knock it down; the rest explode on arrival.
+local function stepBombs(self: SimState)
+	local bombs = self.bombs
+	if #bombs == 0 then
+		return
+	end
+	local netDef = growthDef(self, "net") or {}
+	local nr2 = (netDef.radius or 0) ^ 2
+	local chances = netDef.interceptChance or {}
+	local reload = self.config.NetReloadTicks or 50
+	local w = self.width
+	local now = self.tickCount
+	local keep: { Bomb } = {}
+	local arrived: { Bomb } = {}
+	for _, b in bombs do
+		b.t = math.min(1, b.t + b.step)
+		local x = b.sx + (b.tx - b.sx) * b.t
+		local y = b.sy + (b.ty - b.sy) * b.t
+		local hit = false
+		if nr2 > 0 then
+			for _, g in self.growthList do
+				if g.kind ~= "net" or g.owner == b.owner or b.tried[g] or (g.ready or 0) > now then
+					continue
+				end
+				local dx = math.abs(g.tile % w + 0.5 - x)
+				if w - dx < dx then
+					dx = w - dx
+				end
+				local dy = g.tile // w + 0.5 - y
+				if dx * dx + dy * dy <= nr2 then
+					b.tried[g] = true
+					g.ready = now + reload
+					local chance = chances[math.min(g.level, #chances)] or 0
+					if self:random() < chance then
+						hit = true
+						break
+					end
+				end
+			end
+		end
+		if hit then
+			local def = weaponDef(self, b.kind) or {}
+			pushBlastEvent(self, {
+				x = x % w,
+				y = y,
+				radius = def.radius or 1,
+				kind = b.kind,
+				intercepted = true,
+			})
+		elseif b.t >= 1 then
+			table.insert(arrived, b)
+		else
+			table.insert(keep, b)
+		end
+	end
+	self.bombs = keep
+	for _, b in arrived do
+		explode(self, b)
+	end
+end
+
+-- Withered tiles whose time is up turn back into neutral land.
+local function stepWither(self: SimState)
+	local t = self.tickCount
+	local q = self.witherQueue[t]
+	if not q then
+		return
+	end
+	self.witherQueue[t] = nil
+	local until_ = self.witherUntil
+	for _, i in q do
+		if until_[i] == t then
+			until_[i] = nil
+			if buffer.readu8(self.owner, i) == WITHERED then
+				self:setOwner(i, NEUTRAL)
+			end
+		end
+	end
+end
+
+-- Every bomb in flight as { id, owner, kind, sx, sy, tx, ty, t } (what the
+-- Bombs remote sends): start and target tile-centre coordinates and the
+-- progress t (0..1). alpha (0..1, optional) moves each that share of a tick
+-- ahead, for smooth drawing between ticks.
+function Sim.bombsSnapshot(
+	self: SimState,
+	alpha: number?
+): { { id: number, owner: number, kind: string, sx: number, sy: number, tx: number, ty: number, t: number } }
+	local out = {}
+	for k, b in self.bombs do
+		out[k] = {
+			id = b.id,
+			owner = b.owner,
+			kind = b.kind,
+			sx = b.sx,
+			sy = b.sy,
+			tx = b.tx,
+			ty = b.ty,
+			t = math.min(1, b.t + b.step * (alpha or 0)),
+		}
+	end
+	return out
+end
+
+-- Blasts and interceptions since the last call (what the Blasts remote sends,
+-- one event each).
+function Sim.takeBlasts(self: SimState): { BlastEvent }
+	local list = self.blastEvents
+	self.blastEvents = {}
+	return list
+end
+
 function Sim.tick(self: SimState)
 	self.tickCount += 1
 
+	-- Blasted land whose time is up recovers.
+	stepWither(self)
+
 	-- Rafts and pods move first, so a landing spreads this tick.
 	stepRafts(self)
+
+	-- Superweapons fly, get intercepted or explode.
+	stepBombs(self)
 
 	-- Spreading
 	for k = #self.attacks, 1, -1 do

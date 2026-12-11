@@ -213,3 +213,11 @@ interpolate between updates):
 already has that kind), `("raft", tile, share)`, and
 `("speed", value)` where `value` must be one of `SpeedOptions` (any player may
 change it for now; phase 5 multiplayer should make it host-only or a vote).
+
+## Phase 4: superweapons
+
+- **Blight Pit** (build key R): launch site, one launch slot per level. **Spore Net** (T): fires once at each enemy bomb passing within its radius (50/70/85% by level), then reloads.
+- Weapons (bottom-right panel, keys Z / X / C, nutrients): **Wither Pod** (small blast), **Great Wither** (large blast, destroys growths), **Spore Burst** (splits into 8 scattered blasts). Locked for the first `LaunchGraceSeconds` (90 s) of a match.
+- Blasts turn land into **withered land** (owner code 254): nobody can spread into or build on it; it recovers to neutral after about `WitherTicks`, edges first.
+- `Action("launch", tile, weaponIndex)`; remotes `Bombs` (list of `{id, owner, kind, sx, sy, tx, ty, t}`, ≤10/s) and `Blasts` (`{x, y, radius, kind, intercepted}` per blast).
+- Tests: `luau tests/weapons_test.luau`. Bots don't use weapons yet.

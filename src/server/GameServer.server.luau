@@ -57,6 +57,14 @@ Growths.Name = "Growths"
 Growths.Parent = net
 
 -- Phase 3: rafts and Drift Pods in flight, { id, owner, x, y, kind, spores? }.
+local Bombs = Instance.new("RemoteEvent")
+Bombs.Name = "Bombs"
+Bombs.Parent = net
+
+local Blasts = Instance.new("RemoteEvent")
+Blasts.Name = "Blasts"
+Blasts.Parent = net
+
 local Rafts = Instance.new("RemoteEvent")
 Rafts.Name = "Rafts"
 Rafts.Parent = net
@@ -181,7 +189,7 @@ Action.OnServerEvent:Connect(function(plr: Player, kind: any, tileIndex: any, sh
 		end
 		return
 	end
-	if kind ~= "spawn" and kind ~= "attack" and kind ~= "build" and kind ~= "raft" then
+	if kind ~= "spawn" and kind ~= "attack" and kind ~= "build" and kind ~= "raft" and kind ~= "launch" then
 		return
 	end
 	if not isFiniteNumber(tileIndex) or tileIndex % 1 ~= 0 or tileIndex < 0 or tileIndex >= TILE_COUNT then
@@ -200,6 +208,15 @@ Action.OnServerEvent:Connect(function(plr: Player, kind: any, tileIndex: any, sh
 			return
 		end
 		growth = Config.GrowthOrder[share]
+		if not growth then
+			return
+		end
+	elseif kind == "launch" then
+		-- Action("launch", tile, weaponIndex): the third argument indexes WeaponOrder.
+		if not isFiniteNumber(share) or share % 1 ~= 0 then
+			return
+		end
+		growth = Config.WeaponOrder and Config.WeaponOrder[share]
 		if not growth then
 			return
 		end
@@ -288,6 +305,8 @@ local function step()
 				if p and p.spawned and not p.isBot then
 					started = true
 				end
+			elseif a.kind == "launch" then
+				sim:launch(a.id, a.tile, a.growth :: string)
 			elseif a.kind == "build" then
 				sim:build(a.id, a.tile, a.growth :: string)
 			elseif a.kind == "raft" then
@@ -312,6 +331,9 @@ local function flush()
 	local changes = sim:takeChanges()
 	if changes then
 		TileDelta:FireAllClients(changes, sim.tickCount)
+	end
+	for _, ev in sim:takeBlasts() do
+		Blasts:FireAllClients(ev)
 	end
 	if sim:takeGrowthsChanged() then
 		Growths:FireAllClients(sim:growthsSnapshot())
@@ -338,6 +360,26 @@ local function sendRafts(alpha: number)
 		raftsActive = false
 		lastRaftSend = now
 		Rafts:FireAllClients({})
+	end
+end
+
+-- Bombs in flight at most 10 times a second, then one empty list.
+local bombsActive = false
+local lastBombSend = -math.huge
+local function sendBombs(alpha: number)
+	local now = os.clock()
+	if now - lastBombSend < 0.1 then
+		return
+	end
+	local list = sim:bombsSnapshot(alpha)
+	if #list > 0 then
+		bombsActive = true
+		lastBombSend = now
+		Bombs:FireAllClients(list)
+	elseif bombsActive then
+		bombsActive = false
+		lastBombSend = now
+		Bombs:FireAllClients({})
 	end
 end
 
@@ -373,4 +415,5 @@ RunService.Heartbeat:Connect(function(dt: number)
 	end
 	sendRafts(math.clamp(accumulator / tickLen, 0, 1))
 	sendLabels()
+	sendBombs(math.clamp(accumulator / tickLen, 0, 1))
 end)

@@ -65,7 +65,7 @@ local Config = {
 
 	-- Phase 3: growths (buildings), rafts and trade. Costs are in nutrients;
 	-- see GrowthCost below (each level of a kind you own makes the next dearer).
-	GrowthOrder = { "fruiting", "wall", "dock" }, -- kindIndex for Action("build", tile, kindIndex)
+	GrowthOrder = { "fruiting", "wall", "dock", "pit", "net" }, -- kindIndex for Action("build", tile, kindIndex)
 	Growths = {
 		fruiting = {
 			name = "Fruiting Body",
@@ -90,7 +90,35 @@ local Config = {
 			keepOnCapture = true, -- taking the tile takes the dock (level - 1, but at least 1)
 			tradePerLevel = 0.5, -- trade value x (1 + this * (level - 1))
 		},
+		pit = {
+			name = "Blight Pit",
+			baseCost = 4000,
+			maxLevel = 3, -- one launch slot per level
+			reloadMulPerLevel = 0.85, -- higher levels reload a little faster
+		},
+		net = {
+			name = "Spore Net",
+			baseCost = 2500,
+			maxLevel = 3,
+			radius = 40, -- tiles; fires once at each enemy bomb passing within this range
+			interceptChance = { 0.5, 0.7, 0.85 }, -- by level
+		},
 	},
+	-- Phase 4: superweapons. Launched from a Blight Pit; any tile is a target.
+	WeaponOrder = { "wither", "great", "burst" },
+	Weapons = {
+		wither = { name = "Wither Pod", cost = 3000, radius = 12, flightSpeed = 4 },
+		great = { name = "Great Wither", cost = 12000, radius = 30, flightSpeed = 3, destroysGrowths = true },
+		burst = { name = "Spore Burst", cost = 20000, radius = 9, flightSpeed = 3, count = 8, scatter = 45 },
+	},
+	PitReloadTicks = 300, -- a launch slot is busy this long after a launch (30 s at 1x)
+	NetReloadTicks = 60, -- a Spore Net reloads this long after firing
+	LaunchGraceSeconds = 90, -- no launches in the first 90 s of a match
+	WitherTicks = 600, -- withered land recovers to neutral after about 60 s
+	WitherJitterTicks = 150, -- edge tiles recover first, by up to this much
+	WitherSpread = 0, -- extra ragged edge on blasts (tiles)
+	WitherSporeLossMul = 1.0, -- victim loses this share of spores per share of tiles lost
+	WitherFlatSporesPerTile = 2, -- plus this many spores per own tile in the blast
 	GrowthCostGrowth = 1.6, -- cost = baseCost * this ^ (levels of that kind you own)
 	GrowthMinSpacing = 4, -- no two of your growths within this many tiles (Chebyshev)
 	MaxDefenseMul = 5, -- cap on terrain defense x wall defense for enemy tile cost

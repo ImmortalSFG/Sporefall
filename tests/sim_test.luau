@@ -656,7 +656,7 @@ local function coastalNear(sim, lat: number, lon: number): number
 end
 
 do
-	check("growth order", #Config.GrowthOrder == 3 and Config.GrowthOrder[1] == "fruiting"
+	check("growth order", #Config.GrowthOrder == 5 and Config.GrowthOrder[1] == "fruiting"
 		and Config.GrowthOrder[2] == "wall" and Config.GrowthOrder[3] == "dock")
 	local fb = Config.Growths.fruiting.baseCost
 	check("growth cost formula", Config.GrowthCost("fruiting", 0) == fb

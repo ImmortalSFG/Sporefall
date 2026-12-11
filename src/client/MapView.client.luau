@@ -1222,7 +1222,17 @@ local function makeShape(kind: string, parent: Instance, color: Color3): (Frame,
 	shape.BorderSizePixel = 0
 	shape.Active = false
 	local corner = Instance.new("UICorner")
-	if kind == "dock" then
+	if kind == "pit" then
+		-- blight pit: a dark pit with a heavy rim
+		shape.Size = UDim2.fromScale(0.85, 0.85)
+		shape.BackgroundColor3 = Color3.fromRGB(30, 10, 30)
+		corner.CornerRadius = UDim.new(0.3, 0)
+	elseif kind == "net" then
+		-- spore net: an open ring
+		shape.Size = UDim2.fromScale(0.95, 0.95)
+		shape.BackgroundTransparency = 1
+		corner.CornerRadius = UDim.new(0.5, 0)
+	elseif kind == "dock" then
 		shape.Size = UDim2.fromScale(0.72, 0.72)
 		shape.Rotation = 45
 		corner.CornerRadius = UDim.new(0.15, 0)
@@ -1234,7 +1244,7 @@ local function makeShape(kind: string, parent: Instance, color: Color3): (Frame,
 		corner.CornerRadius = UDim.new(0.5, 0)
 	end
 	corner.Parent = shape
-	local stroke = addStroke(shape, color, if kind == "wall" then 2.5 else 2)
+	local stroke = addStroke(shape, color, if kind == "wall" or kind == "pit" then 2.5 else 2)
 	shape.Parent = parent
 	return shape, stroke
 end
@@ -1306,7 +1316,7 @@ end
 for k, kind in GROWTH_ORDER do
 	local b = Instance.new("TextButton")
 	b.Name = "Build_" .. kind
-	b.Size = UDim2.fromOffset(176, 46)
+	b.Size = UDim2.fromOffset(if #GROWTH_ORDER > 3 then 140 else 176, 46)
 	b.LayoutOrder = k
 	b.AutoButtonColor = false
 	b.BorderSizePixel = 0
@@ -1431,6 +1441,8 @@ local function growthAdvice(fill: number): (Color3, string)
 	return GOOD, "Optimal growth"
 end
 
+local startedClock: number? = nil -- when this client first saw the match running
+
 -- Big banner while the match waits for the first colony to be planted.
 local startBanner = Instance.new("TextLabel")
 startBanner.Name = "StartBanner"
@@ -1517,6 +1529,9 @@ StatsEvent.OnClientEvent:Connect(
 			updateBoard(colonies)
 		end
 		startBanner.Visible = startedArg == false and not spawned
+		if startedArg == true and startedClock == nil then
+			startedClock = os.clock()
+		end
 		if not myId then
 			return
 		elseif spawned and not alive then
@@ -2080,12 +2095,18 @@ local function placeAt(i: number, kind: string)
 	end
 end
 
+-- Set by the weapons section below: handles a map click while aiming a weapon.
+local weaponClickHook: ((number) -> boolean)? = nil
+
 local function onClick()
 	if not myId or (spawned and not alive) then
 		return
 	end
 	local i = tileUnderMouse()
 	if not i then
+		return
+	end
+	if weaponClickHook and weaponClickHook(i) then
 		return
 	end
 	if placingKind then
@@ -2326,3 +2347,341 @@ RunService.RenderStepped:Connect(function(dt: number)
 		end
 	end
 end)
+
+
+----------------------------------------------------------------------------
+-- Phase 4: superweapons. WEAPONS panel (bottom-right, Z / X / C), aiming
+-- mode with a blast-radius circle, bombs flying in arcs, blast flashes.
+
+-- Wrapped in a function: the script's top level is out of local slots.
+;(function()
+local TweenService = game:GetService("TweenService")
+local WEAPON_ORDER: { string } = if type(CFG.WeaponOrder) == "table" then CFG.WeaponOrder else { "wither", "great", "burst" }
+local WEAPON_KEYS = { Enum.KeyCode.Z, Enum.KeyCode.X, Enum.KeyCode.C }
+local WEAPON_KEY_NAMES = { "Z", "X", "C" }
+local BLIGHT = Color3.fromRGB(190, 90, 255)
+local WARN_RING = Color3.fromRGB(255, 120, 60)
+
+local function weaponDef(kind: string): any
+	local ws = CFG.Weapons
+	return if type(ws) == "table" then ws[kind] else nil
+end
+local function weaponName(kind: string): string
+	local d = weaponDef(kind)
+	return if d and type(d.name) == "string" then d.name else kind
+end
+local function weaponCost(kind: string): number
+	local d = weaponDef(kind)
+	return if d and type(d.cost) == "number" then d.cost else math.huge
+end
+local function weaponRadius(kind: string): number
+	local d = weaponDef(kind)
+	return if d and type(d.radius) == "number" then d.radius else 5
+end
+local function hasPit(): boolean
+	return myId ~= nil and (myLevels.pit or 0) > 0
+end
+local function graceLeft(): number
+	local g = if type(CFG.LaunchGraceSeconds) == "number" then CFG.LaunchGraceSeconds else 0
+	if not startedClock then
+		return g
+	end
+	return math.max(0, g - (os.clock() - startedClock) * speed)
+end
+
+local aiming: string? = nil
+
+local weaponPanel = Instance.new("Frame")
+weaponPanel.Name = "Weapons"
+weaponPanel.AnchorPoint = Vector2.new(1, 1)
+weaponPanel.Position = UDim2.new(1, -MARGIN, 1, -MARGIN)
+weaponPanel.Size = UDim2.fromOffset(0, 0)
+weaponPanel.AutomaticSize = Enum.AutomaticSize.XY
+stylePanel(weaponPanel)
+weaponPanel.Active = true
+weaponPanel.Parent = gui
+scaled(weaponPanel)
+padding(weaponPanel, 10, 8)
+listLayout(weaponPanel, Enum.FillDirection.Vertical, 6)
+do
+	local cap = makeLabel("Caption", weaponPanel)
+	cap.Size = UDim2.fromOffset(170, 16)
+	cap.TextSize = 12
+	cap.TextColor3 = MUTED
+	cap.TextXAlignment = Enum.TextXAlignment.Left
+	cap.Text = "WEAPONS  (NEEDS A BLIGHT PIT)"
+	cap.LayoutOrder = 0
+end
+
+type WeaponButton = { button: TextButton, stroke: UIStroke, name: TextLabel, cost: TextLabel }
+local weaponButtons: { WeaponButton } = {}
+
+local function refreshWeaponButtons()
+	local pit = hasPit()
+	local grace = graceLeft()
+	for k, wb in weaponButtons do
+		local kind = WEAPON_ORDER[k]
+		local cost = weaponCost(kind)
+		local ok = pit and nutrients >= cost and grace <= 0
+		local selected = aiming == kind
+		local fg = if selected then PANEL elseif ok then BLIGHT else DISABLED
+		wb.button.BackgroundColor3 = if selected then BLIGHT else PANEL
+		wb.button.BackgroundTransparency = if selected then 0 else 0.2
+		wb.stroke.Color = if ok or selected then BLIGHT else DISABLED
+		wb.name.TextColor3 = fg
+		wb.cost.Text = if not pit then "NO BLIGHT PIT"
+			elseif grace > 0 then string.format("UNLOCKS IN %ds", math.ceil(grace))
+			else fmtInt(math.ceil(cost)) .. " N"
+		wb.cost.TextColor3 = if selected then PANEL elseif ok then GOLD else DANGER
+	end
+end
+
+local aimRing = Instance.new("Frame")
+aimRing.Name = "AimRing"
+aimRing.AnchorPoint = Vector2.new(0.5, 0.5)
+aimRing.BackgroundColor3 = WARN_RING
+aimRing.BackgroundTransparency = 0.85
+aimRing.Active = false
+aimRing.Visible = false
+aimRing.ZIndex = 3
+aimRing.Parent = mapFrame
+do
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0.5, 0)
+	c.Parent = aimRing
+	addStroke(aimRing, WARN_RING, 2)
+end
+
+local function setAiming(kind: string?)
+	aiming = kind
+	if kind then
+		setPlacing(nil)
+		showToast("AIM " .. string.upper(weaponName(kind)) .. "  -  CLICK TO LAUNCH  RIGHT CLICK / ESC: CANCEL", BLIGHT)
+	end
+	aimRing.Visible = kind ~= nil
+	refreshWeaponButtons()
+end
+
+for k, kind in WEAPON_ORDER do
+	local b = Instance.new("TextButton")
+	b.Name = "Weapon_" .. kind
+	b.Size = UDim2.fromOffset(170, 42)
+	b.LayoutOrder = k
+	b.AutoButtonColor = false
+	b.BorderSizePixel = 0
+	b.Text = ""
+	b.Parent = weaponPanel
+	addCorner(b, 4)
+	local stroke = addStroke(b, BLIGHT, 1)
+	local nameL = makeLabel("Name", b)
+	nameL.Size = UDim2.new(1, -16, 0, 18)
+	nameL.Position = UDim2.fromOffset(8, 3)
+	nameL.TextSize = 14
+	nameL.TextXAlignment = Enum.TextXAlignment.Left
+	nameL.Text = "[" .. (WEAPON_KEY_NAMES[k] or "?") .. "] " .. string.upper(weaponName(kind))
+	local costL = makeLabel("Cost", b)
+	costL.Size = UDim2.new(1, -16, 0, 16)
+	costL.Position = UDim2.fromOffset(8, 22)
+	costL.TextSize = 12
+	costL.TextXAlignment = Enum.TextXAlignment.Left
+	b.MouseButton1Click:Connect(function()
+		setAiming(if aiming == kind then nil else kind)
+	end)
+	weaponButtons[k] = { button = b, stroke = stroke, name = nameL, cost = costL }
+end
+refreshWeaponButtons()
+task.spawn(function()
+	while true do
+		task.wait(0.5)
+		refreshWeaponButtons()
+	end
+end)
+
+weaponClickHook = function(i: number): boolean
+	local kind = aiming
+	if not kind then
+		return false
+	end
+	if not hasPit() then
+		showToast("BUILD A BLIGHT PIT FIRST  [R]", DANGER)
+	elseif graceLeft() > 0 then
+		showToast(string.format("WEAPONS UNLOCK IN %ds", math.ceil(graceLeft())), DANGER)
+	elseif nutrients < weaponCost(kind) then
+		showToast("NOT ENOUGH NUTRIENTS", DANGER)
+	else
+		local idx = table.find(WEAPON_ORDER, kind) or 1
+		Action:FireServer("launch", i, idx)
+		showToast(string.upper(weaponName(kind)) .. " LAUNCHED", BLIGHT)
+	end
+	if not (UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) or UserInputService:IsKeyDown(Enum.KeyCode.RightShift)) then
+		setAiming(nil)
+	end
+	return true
+end
+
+UserInputService.InputBegan:Connect(function(input: InputObject, processed: boolean)
+	if input.KeyCode == Enum.KeyCode.Escape and aiming then
+		setAiming(nil)
+		return
+	end
+	if input.UserInputType == Enum.UserInputType.MouseButton2 and aiming then
+		setAiming(nil)
+		return
+	end
+	if processed or input.UserInputType ~= Enum.UserInputType.Keyboard then
+		return
+	end
+	local k = table.find(WEAPON_KEYS, input.KeyCode)
+	if k and WEAPON_ORDER[k] then
+		local kind = WEAPON_ORDER[k]
+		setAiming(if aiming == kind then nil else kind)
+	end
+end)
+
+-- Bombs in flight: a glowing dot on an arc, a short trail, a ring on the target.
+type BombView = { dot: Frame, trail: { Frame }, ring: Frame, t: number, tt: number, b: any }
+local bombViews: { [number]: BombView } = {}
+local TRAIL = 6
+
+local function circleFrame(parent: Instance, color: Color3, transparency: number, z: number): Frame
+	local f = Instance.new("Frame")
+	f.AnchorPoint = Vector2.new(0.5, 0.5)
+	f.BackgroundColor3 = color
+	f.BackgroundTransparency = transparency
+	f.BorderSizePixel = 0
+	f.Active = false
+	f.ZIndex = z
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0.5, 0)
+	c.Parent = f
+	f.Parent = parent
+	return f
+end
+
+local function onBombs(list: any)
+	if type(list) ~= "table" then
+		return
+	end
+	local seen: { [number]: boolean } = {}
+	for _, b in list do
+		if type(b) == "table" and type(b.id) == "number" then
+			seen[b.id] = true
+			local v = bombViews[b.id]
+			if not v then
+				local col = ownerColor(if type(b.owner) == "number" then b.owner else 0)
+				local trail = {}
+				for k = 1, TRAIL do
+					trail[k] = circleFrame(overlay, col, 0.3 + k * 0.1, 3)
+				end
+				local ring = circleFrame(overlay, WARN_RING, 0.9, 2)
+				addStroke(ring, WARN_RING, 1.5)
+				v = { dot = circleFrame(overlay, Color3.new(1, 1, 1), 0, 4), trail = trail, ring = ring, t = b.t or 0, tt = b.t or 0, b = b }
+				addStroke(v.dot, col, 2)
+				bombViews[b.id] = v
+			end
+			v.b = b
+			v.tt = if type(b.t) == "number" then b.t else v.tt
+		end
+	end
+	for id, v in bombViews do
+		if not seen[id] then
+			v.dot:Destroy()
+			v.ring:Destroy()
+			for _, f in v.trail do
+				f:Destroy()
+			end
+			bombViews[id] = nil
+		end
+	end
+end
+
+local function hookRemote(name: string, fn: (any) -> ())
+	local r = net:FindFirstChild(name) :: RemoteEvent?
+	if r then
+		r.OnClientEvent:Connect(fn)
+	else
+		task.spawn(function()
+			local r2 = net:WaitForChild(name, 30) :: RemoteEvent?
+			if r2 then
+				r2.OnClientEvent:Connect(fn)
+			else
+				warn("[Sporefall] " .. name .. " remote missing")
+			end
+		end)
+	end
+end
+hookRemote("Bombs", onBombs)
+
+-- Blast flash: an expanding ring that fades out.
+hookRemote("Blasts", function(ev: any)
+	if type(ev) ~= "table" or type(ev.x) ~= "number" or type(ev.y) ~= "number" then
+		return
+	end
+	local size = imgSize()
+	local px = size.X / w
+	local p = offset + Vector2.new(ev.x / w, ev.y / h) * size
+	local r = (if type(ev.radius) == "number" then ev.radius else 5) * px
+	local col = if ev.intercepted then Color3.new(1, 1, 1) else BLIGHT
+	if ev.intercepted then
+		r = math.max(10, r * 0.3)
+	end
+	local f = circleFrame(overlay, col, 0.3, 4)
+	f.Position = UDim2.fromOffset(p.X, p.Y)
+	f.Size = UDim2.fromOffset(r * 0.3, r * 0.3)
+	local st = addStroke(f, col, 3)
+	TweenService:Create(f, TweenInfo.new(0.9, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+		Size = UDim2.fromOffset(r * 2, r * 2),
+		BackgroundTransparency = 1,
+	}):Play()
+	TweenService:Create(st, TweenInfo.new(0.9), { Transparency = 1 }):Play()
+	task.delay(1, function()
+		f:Destroy()
+	end)
+	if ev.intercepted then
+		showToast("A SPORE NET SHOT DOWN A BOMB", Color3.new(1, 1, 1))
+	end
+end)
+
+RunService.RenderStepped:Connect(function(dt: number)
+	local size = imgSize()
+	local px = size.X / w
+	-- aiming circle follows the mouse
+	if aiming then
+		local i = tileUnderMouse()
+		if i then
+			local p = offset + Vector2.new((i % w + 0.5) / w, (i // w + 0.5) / h) * size
+			local d = weaponRadius(aiming) * 2 * px
+			aimRing.Position = UDim2.fromOffset(p.X, p.Y)
+			aimRing.Size = UDim2.fromOffset(math.max(8, d), math.max(8, d))
+			aimRing.Visible = true
+		else
+			aimRing.Visible = false
+		end
+	end
+	-- bombs
+	local a = 1 - math.exp(-dt * 10)
+	for _, v in bombViews do
+		local b = v.b
+		v.t += (v.tt - v.t) * a
+		local sx, sy, tx, ty = b.sx or 0, b.sy or 0, b.tx or 0, b.ty or 0
+		local dist = math.sqrt((tx - sx) ^ 2 + (ty - sy) ^ 2)
+		local function at(t: number): Vector2
+			local x = sx + (tx - sx) * t
+			local y = sy + (ty - sy) * t - dist * 0.25 * 4 * t * (1 - t) -- arc height ~ a quarter of the distance
+			return offset + Vector2.new(x / w, y / h) * size
+		end
+		local p = at(v.t)
+		v.dot.Position = UDim2.fromOffset(p.X, p.Y)
+		v.dot.Size = UDim2.fromOffset(8, 8)
+		for k, f in v.trail do
+			local q = at(math.max(0, v.t - k * 0.015))
+			f.Position = UDim2.fromOffset(q.X, q.Y)
+			f.Size = UDim2.fromOffset(math.max(2, 6 - k * 0.7), math.max(2, 6 - k * 0.7))
+		end
+		local tp = offset + Vector2.new(tx / w, ty / h) * size
+		local d = weaponRadius(b.kind or "wither") * 2 * px * (1 + 0.08 * math.sin(os.clock() * 8))
+		v.ring.Position = UDim2.fromOffset(tp.X, tp.Y)
+		v.ring.Size = UDim2.fromOffset(math.max(8, d), math.max(8, d))
+	end
+end)
+end)()
