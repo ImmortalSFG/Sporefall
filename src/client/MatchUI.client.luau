@@ -21,6 +21,11 @@ local PactsEvent = net:WaitForChild("Pacts") :: RemoteEvent
 local NoticeEvent = net:WaitForChild("Notice") :: RemoteEvent
 local StatsEvent = net:WaitForChild("Stats") :: RemoteEvent
 
+local FlagArt = require(Shared:WaitForChild("FlagArt"))
+local Flags = FlagArt.Flags
+FlagArt.listen()
+local MarketplaceService = game:GetService("MarketplaceService")
+
 local localPlayer = Players.LocalPlayer
 local playerGui = localPlayer:WaitForChild("PlayerGui")
 
@@ -151,6 +156,21 @@ local allies: { [number]: boolean } = {}
 local incoming: { number } = {}
 local outgoing: { [number]: boolean } = {}
 local parasites: { [number]: number } = {}
+local moods: { [number]: number } = {} -- wild colony id -> mood toward you (-100..100)
+local growthCounts: { [number]: { [string]: number } } = {} -- colony -> growth kind -> count
+
+local function moodWord(m: number): (string, Color3)
+	if m >= (CFG.MoodFriendly or 40) then
+		return "FRIENDLY", GOOD
+	elseif m >= 15 then
+		return "WARM", Color3.fromRGB(160, 240, 150)
+	elseif m > -15 then
+		return "NEUTRAL", MUTED
+	elseif m > -(CFG.MoodHostile or 40) then
+		return "WARY", GOLD
+	end
+	return "HOSTILE", DANGER
+end
 
 local function nameOf(id: number): string
 	return names[id] or ("Colony " .. id)
@@ -170,21 +190,35 @@ end
 ----------------------------------------------------------------------------
 -- Phase banner, top-centre under the title / hint
 
-local banner = panel("PhaseBanner", gui)
-banner.AnchorPoint = Vector2.new(0.5, 0)
-banner.Position = UDim2.new(0.5, 0, 0, 68)
+-- Top-centre stack: phase banner, Parasite warning, colony info, notices.
+local topStack = Instance.new("Frame")
+topStack.Name = "TopStack"
+topStack.BackgroundTransparency = 1
+topStack.AnchorPoint = Vector2.new(0.5, 0)
+topStack.Position = UDim2.new(0.5, 0, 0, 68)
+topStack.Size = UDim2.fromOffset(560, 0)
+topStack.AutomaticSize = Enum.AutomaticSize.Y
+topStack.Parent = gui
+scaled(topStack)
+do
+	local l = Instance.new("UIListLayout")
+	l.Padding = UDim.new(0, 6)
+	l.HorizontalAlignment = Enum.HorizontalAlignment.Center
+	l.SortOrder = Enum.SortOrder.LayoutOrder
+	l.Parent = topStack
+end
+
+local banner = panel("PhaseBanner", topStack)
 banner.Size = UDim2.fromOffset(460, 30)
-scaled(banner)
+banner.LayoutOrder = 1
 local bannerText = label("Text", banner, 15, TEXT)
 bannerText.Size = UDim2.fromScale(1, 1)
 
-local parasiteTag = panel("ParasiteTag", gui)
-parasiteTag.AnchorPoint = Vector2.new(0.5, 0)
-parasiteTag.Position = UDim2.new(0.5, 0, 0, 104)
+local parasiteTag = panel("ParasiteTag", topStack)
 parasiteTag.Size = UDim2.fromOffset(460, 24)
 parasiteTag.Visible = false
+parasiteTag.LayoutOrder = 2
 ;(parasiteTag:FindFirstChildOfClass("UIStroke") :: UIStroke).Color = DANGER
-scaled(parasiteTag)
 local parasiteText = label("Text", parasiteTag, 13, DANGER)
 parasiteText.Size = UDim2.fromScale(1, 1)
 
@@ -231,11 +265,10 @@ end
 local noticeHolder = Instance.new("Frame")
 noticeHolder.Name = "Notices"
 noticeHolder.BackgroundTransparency = 1
-noticeHolder.AnchorPoint = Vector2.new(0.5, 0)
-noticeHolder.Position = UDim2.new(0.5, 0, 0, 134)
-noticeHolder.Size = UDim2.fromOffset(460, 300)
-noticeHolder.Parent = gui
-scaled(noticeHolder)
+noticeHolder.Size = UDim2.fromOffset(460, 0)
+noticeHolder.AutomaticSize = Enum.AutomaticSize.Y
+noticeHolder.LayoutOrder = 10
+noticeHolder.Parent = topStack
 do
 	local l = Instance.new("UIListLayout")
 	l.Padding = UDim.new(0, 6)
@@ -327,16 +360,23 @@ end
 ----------------------------------------------------------------------------
 -- Symbiosis panel (P or the button): every colony with its size and a pact button
 
-local toggle = button("SymbiosisToggle", gui, "SYMBIOSIS [P]", ACCENT)
-toggle.AnchorPoint = Vector2.new(0, 0.5)
-toggle.Position = UDim2.new(0, 12, 0.5, 0)
-toggle.Size = UDim2.fromOffset(150, 28)
-scaled(toggle)
+-- Left buttons, just under the map HUD's colony panel: SYMBIOSIS and FLAG.
+local leftBar = Instance.new("Frame")
+leftBar.Name = "LeftButtons"
+leftBar.BackgroundTransparency = 1
+leftBar.Position = UDim2.fromOffset(12, 300)
+leftBar.Size = UDim2.fromOffset(330, 28)
+leftBar.Parent = gui
+scaled(leftBar)
+local toggle = button("SymbiosisToggle", leftBar, "SYMBIOSIS [P]", ACCENT)
+toggle.Size = UDim2.fromOffset(160, 28)
+local flagToggle = button("FlagToggle", leftBar, "FLAG [F]", GOLD)
+flagToggle.Position = UDim2.fromOffset(168, 0)
+flagToggle.Size = UDim2.fromOffset(110, 28)
 
 local pactPanel = panel("SymbiosisPanel", gui)
-pactPanel.AnchorPoint = Vector2.new(0, 0.5)
-pactPanel.Position = UDim2.new(0, 170, 0.5, 0)
-pactPanel.Size = UDim2.fromOffset(340, 420)
+pactPanel.Position = UDim2.fromOffset(12, 340)
+pactPanel.Size = UDim2.fromOffset(360, 420)
 pactPanel.Visible = false
 pactPanel.Active = true
 scaled(pactPanel)
@@ -399,8 +439,12 @@ for k = 1, MAX_ROWS do
 	f.LayoutOrder = k
 	f.Visible = false
 	f.Parent = list
+	local fl = FlagArt.new(f)
+	fl.Size = UDim2.fromOffset(20, 15)
+	fl.Position = UDim2.fromOffset(0, 5)
 	local n = label("Name", f, 13, TEXT)
-	n.Size = UDim2.new(1, -170, 1, 0)
+	n.Position = UDim2.fromOffset(26, 0)
+	n.Size = UDim2.new(1, -196, 1, 0)
 	n.TextXAlignment = Enum.TextXAlignment.Left
 	n.TextTruncate = Enum.TextTruncate.AtEnd
 	local t = label("Tiles", f, 12, MUTED)
@@ -467,7 +511,12 @@ local function rebuildPanel()
 		else
 			row.frame.Visible = true
 			row.id = c.id
+			FlagArt.apply(row.frame:FindFirstChild("Flag") :: ImageLabel, FlagArt.codeFor(c.id))
 			local tag = if parasites[c.id] then string.format(' <font color="#%s">PARASITE</font>', DANGER:ToHex()) else ""
+			if moods[c.id] or (c :: any).bot then
+				local word, col = moodWord(moods[c.id] or 0)
+				tag ..= string.format(' <font color="#%s" size="10">%s</font>', col:ToHex(), word)
+			end
 			row.name.Text = string.format('<font color="#%s">%s</font>%s', colorOf(c.id):ToHex(), string.upper(c.name), tag)
 			row.tiles.Text = tostring(c.tiles)
 			local btn = row.btn
@@ -646,6 +695,20 @@ PactsEvent.OnClientEvent:Connect(function(msg: any)
 		table.insert(incoming, id)
 		incomingSet[id] = true
 	end
+	moods = {}
+	for k, v in msg.moods or {} do
+		local id = tonumber(k)
+		if id and type(v) == "number" then
+			moods[id] = v
+		end
+	end
+	do
+		local ids = {}
+		for id in allies do
+			table.insert(ids, tostring(id))
+		end
+		localPlayer:SetAttribute("SporefallAllies", table.concat(ids, ","))
+	end
 	parasites = {}
 	for k, v in msg.parasites or {} do
 		local id = tonumber(k)
@@ -679,6 +742,395 @@ if namesRemote and namesRemote:IsA("RemoteEvent") then
 	end)
 end
 
+----------------------------------------------------------------------------
+-- Left buttons follow the bottom of the map HUD's colony panel.
+
+local colonyPanel: GuiObject? = nil
+local function placeLeft()
+	if not colonyPanel then
+		local g = playerGui:FindFirstChild("SporefallGui")
+		local c = g and g:FindFirstChild("ColonyPanel")
+		if c and c:IsA("GuiObject") then
+			colonyPanel = c
+		end
+	end
+	local cp = colonyPanel
+	local bottom = if cp then cp.AbsolutePosition.Y + cp.AbsoluteSize.Y else 300
+	local k = if #scales > 0 then scales[1].Scale else 1
+	leftBar.Position = UDim2.fromOffset(12, bottom + math.floor(8 * k))
+	pactPanel.Position = UDim2.fromOffset(12, bottom + math.floor(44 * k))
+end
+
+----------------------------------------------------------------------------
+-- Colony info (top centre): click any colony on the map. Name and flag,
+-- land share, spores, nutrients, buildings, mood toward you, pact buttons.
+
+local infoPanel = panel("ColonyInfo", topStack)
+infoPanel.Size = UDim2.fromOffset(560, 0)
+infoPanel.AutomaticSize = Enum.AutomaticSize.Y
+infoPanel.LayoutOrder = 3
+infoPanel.Visible = false
+infoPanel.Active = true
+do
+	local pad = Instance.new("UIPadding")
+	pad.PaddingLeft = UDim.new(0, 12)
+	pad.PaddingRight = UDim.new(0, 12)
+	pad.PaddingTop = UDim.new(0, 8)
+	pad.PaddingBottom = UDim.new(0, 8)
+	pad.Parent = infoPanel
+	local l = Instance.new("UIListLayout")
+	l.Padding = UDim.new(0, 4)
+	l.SortOrder = Enum.SortOrder.LayoutOrder
+	l.Parent = infoPanel
+end
+local infoHead = Instance.new("Frame")
+infoHead.BackgroundTransparency = 1
+infoHead.Size = UDim2.new(1, 0, 0, 26)
+infoHead.LayoutOrder = 1
+infoHead.Parent = infoPanel
+local infoFlag = FlagArt.new(infoHead)
+infoFlag.Size = UDim2.fromOffset(32, 24)
+infoFlag.Position = UDim2.fromOffset(0, 1)
+local infoName = label("Name", infoHead, 20, TEXT)
+infoName.Position = UDim2.fromOffset(40, 0)
+infoName.Size = UDim2.new(1, -80, 1, 0)
+infoName.TextXAlignment = Enum.TextXAlignment.Left
+infoName.TextTruncate = Enum.TextTruncate.AtEnd
+local infoClose = button("Close", infoHead, "X", MUTED)
+infoClose.AnchorPoint = Vector2.new(1, 0)
+infoClose.Position = UDim2.new(1, 0, 0, 1)
+infoClose.Size = UDim2.fromOffset(24, 24)
+local function infoLine(name: string, order: number): TextLabel
+	local l = label(name, infoPanel, 13, TEXT)
+	l.Size = UDim2.new(1, 0, 0, 18)
+	l.TextXAlignment = Enum.TextXAlignment.Left
+	l.LayoutOrder = order
+	return l
+end
+local infoStats = infoLine("Stats", 2)
+local infoMood = infoLine("Mood", 3)
+local infoBuild = infoLine("Buildings", 4)
+local infoButtons = Instance.new("Frame")
+infoButtons.BackgroundTransparency = 1
+infoButtons.Size = UDim2.new(1, 0, 0, 26)
+infoButtons.LayoutOrder = 5
+infoButtons.Parent = infoPanel
+local infoPact = button("Pact", infoButtons, "ASK PACT", ACCENT)
+infoPact.Size = UDim2.fromOffset(150, 24)
+local infoDecline = button("Decline", infoButtons, "DECLINE", DANGER)
+infoDecline.Position = UDim2.fromOffset(158, 0)
+infoDecline.Size = UDim2.fromOffset(110, 24)
+
+local selected = -1
+infoClose.Activated:Connect(function()
+	selected = -1
+	infoPanel.Visible = false
+end)
+
+local GROWTH_SHORT: { [string]: string } = { fruiting = "FRUITING", wall = "WALL", dock = "DOCK", pit = "PIT", net = "NET" }
+
+local function fmtK(n: number): string
+	if n >= 1e6 then
+		return string.format("%.1fM", n / 1e6)
+	elseif n >= 1e3 then
+		return string.format("%.1fK", n / 1e3)
+	end
+	return tostring(math.floor(n))
+end
+
+local function refreshInfo()
+	if selected < 0 then
+		infoPanel.Visible = false
+		return
+	end
+	local c: any = nil
+	for _, e in colonies do
+		if e.id == selected then
+			c = e
+			break
+		end
+	end
+	if not c then
+		infoPanel.Visible = false -- gone (wiped out or left)
+		return
+	end
+	infoPanel.Visible = true
+	local me = myId ~= nil and selected == myId
+	FlagArt.apply(infoFlag, FlagArt.codeFor(selected))
+	local tag = if me then "YOU"
+		elseif allies[selected] then "ALLY"
+		elseif c.bot then "WILD " .. string.upper(tostring(c.personality or "COLONY"))
+		else "PLAYER"
+	infoName.Text = string.format(
+		'<font color="#%s">%s</font>  <font size="13" color="#%s">%s</font>%s',
+		colorOf(selected):ToHex(),
+		string.upper(tostring(c.name)),
+		(if allies[selected] then GOOD else MUTED):ToHex(),
+		tag,
+		if parasites[selected] then string.format('  <font size="13" color="#%s">PARASITE</font>', DANGER:ToHex()) else ""
+	)
+	local land = matchState.landTiles or 1
+	infoStats.Text = string.format(
+		'LAND <font color="#%s">%.2f%%</font>   SPORES <font color="#%s">%s</font>   NUTRIENTS <font color="#%s">%s</font>   TILES %s',
+		ACCENT:ToHex(),
+		(c.tiles or 0) / math.max(1, land) * 100,
+		ACCENT:ToHex(),
+		fmtK(c.spores or 0),
+		GOLD:ToHex(),
+		fmtK(c.nutrients or 0),
+		fmtK(c.tiles or 0)
+	)
+	if c.bot and not me then
+		local m = moods[selected] or 0
+		local word, col = moodWord(m)
+		infoMood.Text = string.format(
+			'MOOD TOWARD YOU <font color="#%s">%s (%+d)</font>  <font color="#%s" size="11">attacking it angers it, pacts and peace warm it up</font>',
+			col:ToHex(),
+			word,
+			math.floor(m + 0.5),
+			MUTED:ToHex()
+		)
+		infoMood.Visible = true
+	else
+		infoMood.Visible = false
+	end
+	local counts = growthCounts[selected]
+	local parts = {}
+	for _, kind in (CFG.GrowthOrder or {}) do
+		local n = counts and counts[kind] or 0
+		if n > 0 then
+			table.insert(parts, string.format("%s %d", GROWTH_SHORT[kind] or string.upper(kind), n))
+		end
+	end
+	infoBuild.Text = "BUILDINGS  " .. (if #parts > 0 then table.concat(parts, "   ") else "NONE")
+	-- Pact buttons (not on yourself)
+	local playing = matchState.phase == "playing"
+	infoButtons.Visible = not me and playing
+	local text, col
+	if allies[selected] then
+		text, col = "BREAK PACT", DANGER
+	elseif incomingSet[selected] then
+		text, col = "ACCEPT PACT", GOOD
+	elseif outgoing[selected] then
+		text, col = "PACT ASKED...", MUTED
+	else
+		text, col = "ASK FOR PACT", ACCENT
+	end
+	infoPact.Text = text
+	infoPact.TextColor3 = col
+	;(infoPact:FindFirstChildOfClass("UIStroke") :: UIStroke).Color = col
+	infoDecline.Visible = incomingSet[selected] == true
+end
+
+infoPact.Activated:Connect(function()
+	if selected < 0 or matchState.phase ~= "playing" then
+		return
+	end
+	if allies[selected] then
+		sendPact(selected, 3)
+	elseif not outgoing[selected] then
+		sendPact(selected, 1)
+	end
+end)
+infoDecline.Activated:Connect(function()
+	if selected >= 0 then
+		sendPact(selected, 2)
+	end
+end)
+
+local function onSelect()
+	local id = localPlayer:GetAttribute("SporefallSelected")
+	if type(id) == "number" then
+		selected = id
+		refreshInfo()
+	end
+end
+localPlayer:GetAttributeChangedSignal("SporefallSelectedAt"):Connect(onSelect)
+
+-- Buildings per colony, from the Growths remote ({ {tile, kind, level, owner} }).
+local growthsRemote = net:FindFirstChild("Growths")
+if growthsRemote and growthsRemote:IsA("RemoteEvent") then
+	growthsRemote.OnClientEvent:Connect(function(list: any)
+		if type(list) ~= "table" then
+			return
+		end
+		growthCounts = {}
+		for _, g in list do
+			if type(g) == "table" and type(g.owner) == "number" and type(g.kind) == "string" then
+				local t = growthCounts[g.owner] or {}
+				growthCounts[g.owner] = t
+				t[g.kind] = (t[g.kind] or 0) + 1
+			end
+		end
+	end)
+end
+
+----------------------------------------------------------------------------
+-- Flag picker (F or the FLAG button). Free Sporefall flags for everyone;
+-- country flags with the World Flags pass (cosmetic only).
+
+local flagPanel = panel("FlagPicker", gui)
+flagPanel.AnchorPoint = Vector2.new(0.5, 0.5)
+flagPanel.Position = UDim2.fromScale(0.5, 0.5)
+flagPanel.Size = UDim2.fromOffset(560, 460)
+flagPanel.Visible = false
+flagPanel.Active = true
+flagPanel.ZIndex = 40
+scaled(flagPanel)
+local fTitle = label("Title", flagPanel, 18, GOLD)
+fTitle.Position = UDim2.fromOffset(14, 8)
+fTitle.Size = UDim2.new(1, -60, 0, 24)
+fTitle.TextXAlignment = Enum.TextXAlignment.Left
+fTitle.Text = "CHOOSE YOUR FLAG"
+local fClose = button("Close", flagPanel, "X", MUTED)
+fClose.AnchorPoint = Vector2.new(1, 0)
+fClose.Position = UDim2.new(1, -10, 0, 8)
+fClose.Size = UDim2.fromOffset(24, 24)
+local fPass = button("Pass", flagPanel, "", GOLD)
+fPass.Position = UDim2.fromOffset(14, 38)
+fPass.Size = UDim2.new(1, -28, 0, 28)
+local fSearch = search:Clone()
+fSearch.Text = ""
+fSearch.PlaceholderText = "SEARCH FLAGS"
+fSearch.Position = UDim2.fromOffset(14, 74)
+fSearch.Size = UDim2.new(1, -28, 0, 24)
+fSearch.Parent = flagPanel
+local fGrid = Instance.new("ScrollingFrame")
+fGrid.Position = UDim2.fromOffset(14, 106)
+fGrid.Size = UDim2.new(1, -28, 1, -118)
+fGrid.BackgroundTransparency = 1
+fGrid.BorderSizePixel = 0
+fGrid.ScrollBarThickness = 4
+fGrid.ScrollBarImageColor3 = GOLD
+fGrid.AutomaticCanvasSize = Enum.AutomaticSize.Y
+fGrid.CanvasSize = UDim2.new()
+fGrid.Parent = flagPanel
+do
+	local g = Instance.new("UIGridLayout")
+	g.CellSize = UDim2.fromOffset(122, 40)
+	g.CellPadding = UDim2.fromOffset(6, 6)
+	g.SortOrder = Enum.SortOrder.LayoutOrder
+	g.Parent = fGrid
+end
+
+local function hasPass(): boolean
+	return localPlayer:GetAttribute("SporefallFlagPass") == true
+end
+local function passId(): number
+	return if type(CFG.FlagPassId) == "number" then CFG.FlagPassId else 0
+end
+
+local flagCells: { { code: string, frame: TextButton, lock: TextLabel } } = {}
+local function buildFlagGrid()
+	if #flagCells > 0 then
+		return
+	end
+	for k, code in Flags.Order do
+		local b = Instance.new("TextButton")
+		b.Name = "Flag_" .. code
+		b.LayoutOrder = k
+		b.Text = ""
+		b.AutoButtonColor = true
+		b.BackgroundColor3 = PANEL
+		b.BackgroundTransparency = 0.2
+		b.BorderSizePixel = 0
+		corner(b, 6)
+		local st = stroke(b, MUTED, 1)
+		st.Transparency = 0.5
+		local img = FlagArt.new(b)
+		img.Size = UDim2.fromOffset(32, 24)
+		img.Position = UDim2.fromOffset(6, 8)
+		FlagArt.apply(img, code)
+		local n = label("Name", b, 11, TEXT)
+		n.RichText = false
+		n.Position = UDim2.fromOffset(44, 2)
+		n.Size = UDim2.new(1, -48, 1, -4)
+		n.TextXAlignment = Enum.TextXAlignment.Left
+		n.TextWrapped = true
+		n.TextStrokeTransparency = 1
+		n.Text = string.upper(Flags.Names[code] or code)
+		local lock = label("Lock", b, 10, GOLD)
+		lock.RichText = false
+		lock.AnchorPoint = Vector2.new(1, 1)
+		lock.Position = UDim2.new(1, -4, 1, -2)
+		lock.Size = UDim2.fromOffset(40, 12)
+		lock.TextXAlignment = Enum.TextXAlignment.Right
+		lock.Text = "PASS"
+		b.Parent = fGrid
+		b.Activated:Connect(function()
+			if Flags.isFree(code) or hasPass() then
+				Action:FireServer("flag", k, 0)
+			elseif passId() > 0 then
+				MarketplaceService:PromptGamePassPurchase(localPlayer, passId())
+			else
+				showNotice("The World Flags pass is not set up yet", "bad")
+			end
+		end)
+		table.insert(flagCells, { code = code, frame = b, lock = lock })
+	end
+end
+
+local function refreshFlagGrid()
+	local q = string.lower(fSearch.Text)
+	local owned = hasPass()
+	local mine = if myId then FlagArt.codeFor(myId) else nil
+	for _, c in flagCells do
+		local nm = string.lower(Flags.Names[c.code] or c.code)
+		c.frame.Visible = q == "" or string.find(nm, q, 1, true) ~= nil
+		c.lock.Visible = not owned and not Flags.isFree(c.code)
+		local st = c.frame:FindFirstChildOfClass("UIStroke") :: UIStroke
+		st.Color = if c.code == mine then GOLD else MUTED
+		st.Transparency = if c.code == mine then 0 else 0.5
+		st.Thickness = if c.code == mine then 2 else 1
+	end
+	fPass.Text = if owned
+		then "WORLD FLAGS PASS: OWNED - EVERY FLAG UNLOCKED"
+		else "WORLD FLAGS PASS: UNLOCK EVERY COUNTRY FLAG (COSMETIC ONLY)"
+end
+fPass.Activated:Connect(function()
+	if hasPass() then
+		return
+	end
+	if passId() > 0 then
+		MarketplaceService:PromptGamePassPurchase(localPlayer, passId())
+	else
+		showNotice("The World Flags pass is not set up yet", "bad")
+	end
+end)
+
+local function setFlagPanel(on: boolean)
+	if on then
+		buildFlagGrid()
+		refreshFlagGrid()
+	end
+	flagPanel.Visible = on
+end
+flagToggle.Activated:Connect(function()
+	setFlagPanel(not flagPanel.Visible)
+end)
+fClose.Activated:Connect(function()
+	setFlagPanel(false)
+end)
+fSearch:GetPropertyChangedSignal("Text"):Connect(refreshFlagGrid)
+FlagArt.Changed:Connect(function()
+	if flagPanel.Visible then
+		refreshFlagGrid()
+	end
+end)
+localPlayer:GetAttributeChangedSignal("SporefallFlagPass"):Connect(function()
+	if flagPanel.Visible then
+		refreshFlagGrid()
+	end
+end)
+UserInputService.InputBegan:Connect(function(input: InputObject, processed: boolean)
+	if processed or UserInputService:GetFocusedTextBox() then
+		return
+	end
+	if input.KeyCode == Enum.KeyCode.F then
+		setFlagPanel(not flagPanel.Visible)
+	end
+end)
+
 -- Parasite timers count down between updates; the banner clock ticks.
 local acc = 0
 RunService.RenderStepped:Connect(function(dt: number)
@@ -694,6 +1146,8 @@ RunService.RenderStepped:Connect(function(dt: number)
 	end
 	acc = 0
 	updateBanner()
+	placeLeft()
+	refreshInfo()
 	if winScreen.Visible then
 		local left = math.max(0, (matchState.timeLeft or 0) - (os.clock() - matchStamp))
 		winNext.Text = string.format("NEXT MATCH IN %d", math.ceil(left))

@@ -97,6 +97,7 @@ export type Attack = {
 	fBkt: { [number]: number }, -- live tile -> the bucket holding its valid entry
 	fSeed: { [number]: number }, -- live tile -> seed tile
 	fOff: { [number]: number }, -- live tile -> start level + terrain delays so far
+	mark: number, -- a front tile near where it was aimed, for the floating spore count (-1 = none)
 }
 
 local Sim = {}
@@ -782,6 +783,7 @@ local function newAttack(attacker: number, target: number, spores: number): Atta
 		fBkt = {},
 		fSeed = {},
 		fOff = {},
+		mark = -1,
 	}
 end
 
@@ -926,12 +928,14 @@ function Sim.attack(self: SimState, id: number, i: number, share: number): boole
 		if a.attacker == id and a.target == target then
 			p.spores -= send
 			a.spores += send
+			a.mark = i
 			buildFront(self, a, i)
 			return true
 		end
 	end
 
 	local atk = newAttack(id, target, send)
+	atk.mark = i
 	buildFront(self, atk, i)
 	if atk.size == 0 then
 		return false -- no shared border
@@ -996,7 +1000,9 @@ end
 
 -- Your attacks in progress, for the battle indicator: { target, spores,
 -- enemy } where enemy is the defender's spores at home (0 for neutral land).
-function Sim.attacksOf(self: SimState, id: number): { { target: number, spores: number, enemy: number } }
+-- tile: a front tile near where the attack was aimed (-1 before the first
+-- tile is taken), where the client floats the spore count.
+function Sim.attacksOf(self: SimState, id: number): { { target: number, spores: number, enemy: number, tile: number } }
 	local out = {}
 	for _, a in self.attacks do
 		if a.attacker == id then
@@ -1005,6 +1011,7 @@ function Sim.attacksOf(self: SimState, id: number): { { target: number, spores: 
 				target = a.target,
 				spores = math.floor(a.spores),
 				enemy = if d then math.floor(d.spores) else 0,
+				tile = a.mark,
 			})
 		end
 	end
@@ -1134,6 +1141,9 @@ local function stepAttack(self: SimState, atk: Attack): boolean -- returns false
 	local fBkt, fSeed, fOff = atk.fBkt, atk.fSeed, atk.fOff
 	local taken, reads = 0, 0
 	local skipped: { number }? = nil -- live tiles we cannot afford right now
+	local mark = atk.mark
+	local markX, markY = mark % self.width, mark // self.width
+	local bestMark, bestD = -1, math.huge
 	local w = self.width
 	local h = self.height
 
@@ -1190,6 +1200,17 @@ local function stepAttack(self: SimState, atk: Attack): boolean -- returns false
 		self:setOwner(i, atk.attacker)
 		-- Neighbours join the front: key = delays so far + distance from the seed.
 		local x = i % w
+		if mark >= 0 then
+			local mdx = math.abs(x - markX)
+			if w - mdx < mdx then
+				mdx = w - mdx
+			end
+			local mdy = i // w - markY
+			local md = mdx * mdx + mdy * mdy
+			if md < bestD then
+				bestMark, bestD = i, md
+			end
+		end
 		local sx, sy = seed % w, seed // w
 		for k = 1, 4 do
 			local n
@@ -1212,6 +1233,10 @@ local function stepAttack(self: SimState, atk: Attack): boolean -- returns false
 				setFront(atk, n, noff + math.sqrt(dx * dx + dy * dy), seed, noff)
 			end
 		end
+	end
+
+	if bestMark >= 0 then
+		atk.mark = bestMark -- the floating count follows the front near where it was aimed
 	end
 
 	-- Tiles we could not afford stay on the front, at the end of their layer.
@@ -1764,6 +1789,7 @@ local function landRaft(self: SimState, r: Raft)
 	end
 	local fresh = atk == nil
 	local a: Attack = atk or newAttack(r.owner, target, 0)
+	a.mark = i
 	local base = math.max(0, a.limit - 1)
 	local n1, n2, n3, n4 = self:neighbors(i)
 	for _, n in { n1, n2, n3, n4 } do
@@ -2505,7 +2531,10 @@ function Sim.randomTileOf(self: SimState, id: number): number
 end
 
 -- The n biggest living colonies, as { id, name, tiles }, ties broken by id.
-function Sim.topColonies(self: SimState, n: number): { { id: number, name: string, tiles: number } }
+function Sim.topColonies(
+	self: SimState,
+	n: number
+): { { id: number, name: string, tiles: number, spores: number, nutrients: number, bot: boolean } }
 	local all: { Player } = {}
 	for _, p in self.players do
 		if p.alive and p.spawned and p.tiles > 0 then
@@ -2521,7 +2550,14 @@ function Sim.topColonies(self: SimState, n: number): { { id: number, name: strin
 	local out = {}
 	for k = 1, math.min(n, #all) do
 		local p = all[k]
-		out[k] = { id = p.id, name = p.name, tiles = p.tiles }
+		out[k] = {
+			id = p.id,
+			name = p.name,
+			tiles = p.tiles,
+			spores = math.floor(p.spores),
+			nutrients = math.floor(p.nutrients),
+			bot = p.isBot == true,
+		}
 	end
 	return out
 end

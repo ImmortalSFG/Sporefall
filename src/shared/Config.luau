@@ -69,6 +69,7 @@ local Config = {
 	Growths = {
 		fruiting = {
 			name = "Fruiting Body",
+			desc = "Raises your spore cap by 3,000 and adds +30 spores/s per level. Build several to grow a bigger army.",
 			baseCost = 1200,
 			maxLevel = 5,
 			capPerLevel = 3000, -- + spore cap per level
@@ -76,6 +77,7 @@ local Config = {
 		},
 		wall = {
 			name = "Chitin Wall",
+			desc = "Your land within 10 tiles costs attackers more spores and slows their front. Put it on borders you need to hold.",
 			baseCost = 800,
 			maxLevel = 5,
 			radius = 10, -- own tiles within this many tiles are defended
@@ -84,6 +86,7 @@ local Config = {
 		},
 		dock = {
 			name = "Spore Dock",
+			desc = "Coast only. Lets you send rafts across water and launches Drift Pods that trade for nutrients with other docks.",
 			baseCost = 1000,
 			maxLevel = 3,
 			coastal = true, -- land tile touching water (4 neighbours)
@@ -92,12 +95,14 @@ local Config = {
 		},
 		pit = {
 			name = "Blight Pit",
+			desc = "Launch site for weapons (Z / X / C). Each level adds a launch slot and reloads a little faster.",
 			baseCost = 4000,
 			maxLevel = 3, -- one launch slot per level
 			reloadMulPerLevel = 0.85, -- higher levels reload a little faster
 		},
 		net = {
 			name = "Spore Net",
+			desc = "Shoots down enemy weapons flying within 40 tiles: 50% / 70% / 85% chance by level, then reloads.",
 			baseCost = 2500,
 			maxLevel = 3,
 			radius = 40, -- tiles; fires once at each enemy bomb passing within this range
@@ -107,9 +112,30 @@ local Config = {
 	-- Phase 4: superweapons. Launched from a Blight Pit; any tile is a target.
 	WeaponOrder = { "wither", "great", "burst" },
 	Weapons = {
-		wither = { name = "Wither Pod", cost = 3000, radius = 12, flightSpeed = 4 },
-		great = { name = "Great Wither", cost = 12000, radius = 30, flightSpeed = 3, destroysGrowths = true },
-		burst = { name = "Spore Burst", cost = 20000, radius = 9, flightSpeed = 3, count = 8, scatter = 45 },
+		wither = {
+			name = "Wither Pod",
+			cost = 3000,
+			radius = 12,
+			flightSpeed = 4,
+			desc = "A small blast that withers land for about a minute. Nobody can take or build on withered land.",
+		},
+		great = {
+			name = "Great Wither",
+			cost = 12000,
+			radius = 30,
+			flightSpeed = 3,
+			destroysGrowths = true,
+			desc = "A huge blast that withers land and destroys every building it hits.",
+		},
+		burst = {
+			name = "Spore Burst",
+			cost = 20000,
+			radius = 9,
+			flightSpeed = 3,
+			count = 8,
+			scatter = 45,
+			desc = "Splits into 8 smaller blasts scattered around the target. Hard for Spore Nets to stop.",
+		},
 	},
 	PitReloadTicks = 300, -- a launch slot is busy this long after a launch (30 s at 1x)
 	NetReloadTicks = 60, -- a Spore Net reloads this long after firing
@@ -147,7 +173,22 @@ local Config = {
 	PactRequestSeconds = 30, -- a Symbiosis request runs out after this long
 	ParasiteSeconds = 120, -- breaking a pact marks you a Parasite this long
 	ParasiteCostMul = 0.7, -- ... and everyone pays this share of the usual cost for your land
-	HostOnlySpeed = true, -- only the host (longest in the server) may change the game speed
+	-- Wild colonies' mood toward each player (-100 hostile .. 100 friendly)
+	MoodFriendly = 40, -- at or above: never attacks you, almost always accepts a pact
+	MoodHostile = 40, -- at or below minus this: attacks you first, refuses pacts
+	MoodAskPact = 25, -- at or above: may ask you for a pact (once a minute at most)
+	MoodAttackedPerSecond = 4, -- lost each second you are attacking it
+	MoodAlliedPerSecond = 1, -- gained each second in a pact with it
+	MoodPactBonus = 30, -- gained when a pact forms
+	MoodBetrayalOthers = 15, -- lost by every other wild colony when you break a pact
+	MoodDecayPerSecond = 0.5, -- drift back toward 0 otherwise
+	BotPactAskSeconds = 60,
+	HostOnlySpeed = true,
+	-- Flags (cosmetic only, no gameplay effect). Wild colonies fly their country's
+	-- flag; players pick a free Sporefall flag, or any country flag with the
+	-- World Flags game pass. Set this to the pass id once the game is published
+	-- (0 = not set up: only unlocked when testing in Studio).
+	FlagPassId = 0, -- only the host (longest in the server) may change the game speed
 
 	-- Map colours (R, G, B in 0..255). The map uses WorldMap.Palette (natural
 	-- terrain colours); WaterColor / NeutralColor are only the fallback if the

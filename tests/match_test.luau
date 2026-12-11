@@ -237,6 +237,91 @@ do
 	check("auto-spawn plants", sim:spawn(1, t))
 end
 
+
+-- 7. Floating count: each attack reports a front tile near where it was aimed
+do
+	local sim = Sim.new(WorldMap, Config, 7)
+	sim:addPlayer(1, "Alice")
+	assert(sim:spawn(1, tileAt(sim, 48.0, 2.5)))
+	local aim = neutralNeighbor(sim, 1)
+	sim:attack(1, aim, 0.5)
+	local before = sim:attacksOf(1)[1]
+	check("mark starts at the click", before ~= nil and before.tile == aim)
+	for _ = 1, 5 do
+		sim:tick()
+	end
+	local a = sim:attacksOf(1)[1]
+	check(
+		"mark rides the front",
+		a ~= nil and a.tile >= 0 and sim:ownerAt(a.tile) == 1,
+		if a then string.format("tile %d owner %d aim %d", a.tile, sim:ownerAt(a.tile), aim) else "no attack"
+	)
+end
+
+-- 8. Moods
+do
+	local sim = Sim.new(WorldMap, Config, 5)
+	local bots = Bots.new(sim, Config)
+	bots:spawnAll(30)
+	sim:addPlayer(1, "Alice")
+	assert(sim:spawn(1, tileAt(sim, 48.0, 2.5)))
+	local bot = bots.list[1].id
+	check("mood starts neutral", bots:mood(bot, 1) == 0)
+	bots:adjustMood(bot, 1, -60)
+	check("hostile bot refuses a pact", not bots:answerPact(bot, 1))
+	bots:adjustMood(bot, 1, 200)
+	check("mood clamps at 100", bots:mood(bot, 1) == 100)
+	local yes = 0
+	for _ = 1, 20 do
+		if bots:answerPact(bot, 1) then
+			yes += 1
+		end
+	end
+	check("friendly bot accepts", yes >= 15, tostring(yes))
+	bots:onBetrayal(1, bot)
+	check("betrayed bot is hostile", bots:mood(bot, 1) <= -40)
+	check("others grow wary", bots:mood(bots.list[2].id, 1) < 0)
+	check("moodsFor lists them", bots:moodsFor(1)[tostring(bot)] ~= nil)
+	-- moods drift back toward 0 over time
+	local other = bots.list[3].id
+	bots:adjustMood(other, 1, -10)
+	local otherBefore = bots:mood(other, 1)
+	for _ = 1, 10 * TPS do
+		bots:tick()
+		sim:tick()
+	end
+	check("moods drift back", bots:mood(other, 1) > otherBefore, tostring(bots:mood(other, 1)))
+	-- attacking a bot angers it
+	local target = -1
+	local sim2 = Sim.new(WorldMap, Config, 5)
+	local bots2 = Bots.new(sim2, Config)
+	bots2:spawnAll(30)
+	sim2:addPlayer(1, "Alice")
+	local victim = bots2.list[1]
+	local vt = sim2.players[victim.id].tileList[1]
+	-- plant Alice right next to the bot
+	for _, i in sim2.players[victim.id].tileList do
+		local l, r, u, d = sim2:neighbors(i)
+		for _, n in { l, r, u, d } do
+			if n >= 0 and sim2:ownerAt(n) == Sim.NEUTRAL and sim2:spawn(1, n) then
+				target = i
+				break
+			end
+		end
+		if target >= 0 then
+			break
+		end
+	end
+	check("planted next to a bot", target >= 0 and vt ~= nil)
+	sim2.players[1].spores = 1e6
+	sim2:attack(1, target, 1.0)
+	for _ = 1, 2 * TPS do
+		bots2:tick()
+		sim2:tick()
+	end
+	check("attacking a bot angers it", bots2:mood(victim.id, 1) < 0, tostring(bots2:mood(victim.id, 1)))
+end
+
 print(string.format("\n%d passed, %d failed", passed, failed))
 if failed > 0 then
 	error("tests failed")

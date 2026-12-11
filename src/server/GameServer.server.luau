@@ -13,6 +13,9 @@ local Sim = require(Shared:WaitForChild("Sim"))
 local Bots = require(Shared:WaitForChild("Bots"))
 local Labels = require(Shared:WaitForChild("Labels"))
 local Match = require(Shared:WaitForChild("Match"))
+local Flags = require(Shared:WaitForChild("Flags"))
+local MarketplaceService = game:GetService("MarketplaceService")
+local DataStoreService = game:GetService("DataStoreService")
 
 -- The game is a 2D map; nobody needs a character walking around.
 Players.CharacterAutoLoads = false
@@ -108,6 +111,11 @@ local Pacts = Instance.new("RemoteEvent")
 Pacts.Name = "Pacts"
 Pacts.Parent = net
 
+-- Every colony's flag code, { [tostring(id)] = code } (see Flags.luau), on any change.
+local FlagsEvent = Instance.new("RemoteEvent")
+FlagsEvent.Name = "Flags"
+FlagsEvent.Parent = net
+
 -- Short messages for one player: (text, kind) with kind "info" | "good" | "bad".
 local Notice = Instance.new("RemoteEvent")
 Notice.Name = "Notice"
@@ -124,12 +132,87 @@ local function namesMap(): { [string]: string }
 	return sim:namesMap()
 end
 
+----------------------------------------------------------------------------
+-- Flags (cosmetic only). Wild colonies fly their country's flag. Players
+-- fly a free Sporefall flag, or any country flag once they own the World
+-- Flags game pass (Config.FlagPassId; in Studio with id 0 everything is
+-- unlocked for testing). A player's pick is saved per Roblox account.
+
+local flagStore = (function()
+	local ok, store = pcall(function()
+		return DataStoreService:GetDataStore("SporefallFlags")
+	end)
+	return if ok then store else nil
+end)()
+local chosenFlag: { [number]: string } = {} -- userId -> flag code
+local passOwned: { [number]: boolean } = {} -- userId -> owns the World Flags pass
+
+local function flagPassId(): number
+	local id = Config.FlagPassId
+	return if type(id) == "number" then id else 0
+end
+
+local function ownsPass(plr: Player): boolean
+	if passOwned[plr.UserId] ~= nil then
+		return passOwned[plr.UserId]
+	end
+	local owned = false
+	if flagPassId() > 0 then
+		local ok, res = pcall(function()
+			return MarketplaceService:UserOwnsGamePassAsync(plr.UserId, flagPassId())
+		end)
+		owned = ok and res == true
+	else
+		owned = RunService:IsStudio() -- no pass set up yet: unlocked only for testing in Studio
+	end
+	passOwned[plr.UserId] = owned
+	plr:SetAttribute("SporefallFlagPass", owned)
+	return owned
+end
+
+local function canFly(plr: Player, code: string): boolean
+	return Flags.Data[code] ~= nil and (Flags.isFree(code) or ownsPass(plr))
+end
+
+local playerOfIdRef: { [number]: Player } = {} -- set below (playerOfId)
+
+local function flagsMap(): { [string]: string }
+	local out: { [string]: string } = {}
+	for id, p in sim.players do
+		local code: string? = nil
+		if p.isBot then
+			code = Flags.Country[p.name]
+		else
+			local plr = playerOfIdRef[id]
+			code = if plr then chosenFlag[plr.UserId] else nil
+			code = code or Flags.Default
+		end
+		if code then
+			out[tostring(id)] = code
+		end
+	end
+	return out
+end
+
+local function loadFlag(plr: Player)
+	if chosenFlag[plr.UserId] or not flagStore then
+		return
+	end
+	local ok, code = pcall(function()
+		return (flagStore :: DataStore):GetAsync(tostring(plr.UserId))
+	end)
+	if ok and type(code) == "string" and canFly(plr, code) then
+		chosenFlag[plr.UserId] = code
+	end
+end
+
 local function broadcastNames()
 	Names:FireAllClients(namesMap())
+	FlagsEvent:FireAllClients(flagsMap())
 end
 
 local idOf: { [Player]: number } = {}
-local playerOfId: { [number]: Player } = {}
+local playerOfId: { [number]: Player } = playerOfIdRef
 
 -- The host is whoever has been in the server longest; only they may change the speed.
 local joinOrder: { Player } = {}
@@ -248,6 +331,26 @@ Action.OnServerEvent:Connect(function(plr: Player, kind: any, tileIndex: any, sh
 		end
 		return
 	end
+	if kind == "flag" then
+		-- Action("flag", orderIndex): fly Flags.Order[orderIndex] (free, or with the pass).
+		local code = if op_ok(tileIndex) then Flags.Order[tileIndex] else nil
+		if code and allowAction(plr) then
+			task.spawn(function()
+				if canFly(plr, code) then
+					chosenFlag[plr.UserId] = code
+					broadcastNames()
+					if flagStore then
+						pcall(function()
+							(flagStore :: DataStore):SetAsync(tostring(plr.UserId), code)
+						end)
+					end
+				else
+					Notice:FireClient(plr, "That flag needs the World Flags pass", "bad")
+				end
+			end)
+		end
+		return
+	end
 	if kind == "pact" then
 		-- Action("pact", colonyId, op): op 1 = request / accept, 2 = decline, 3 = break.
 		if (op_ok(tileIndex) and op_ok(share)) and allowAction(plr) then
@@ -318,8 +421,14 @@ local function onJoin(plr: Player)
 	if not table.find(joinOrder, plr) then
 		table.insert(joinOrder, plr)
 	end
+	task.spawn(function()
+		ownsPass(plr)
+		loadFlag(plr)
+		broadcastNames()
+	end)
 	assignId(plr)
 	Growths:FireClient(plr, sim:growthsSnapshot())
+	FlagsEvent:FireClient(plr, flagsMap())
 	if phase == "waiting" then
 		phase = "germination"
 		phaseLeft = Config.GerminationSeconds or 30
@@ -336,7 +445,18 @@ Players.PlayerRemoving:Connect(function(plr)
 		table.remove(joinOrder, k)
 	end
 	releaseId(plr)
+	chosenFlag[plr.UserId] = nil
+	passOwned[plr.UserId] = nil
 	sendMatch(nil)
+end)
+
+-- Buying the World Flags pass in game unlocks every flag at once.
+MarketplaceService.PromptGamePassPurchaseFinished:Connect(function(plr: Player, passId: number, bought: boolean)
+	if bought and passId == flagPassId() then
+		passOwned[plr.UserId] = true
+		plr:SetAttribute("SporefallFlagPass", true)
+		Notice:FireClient(plr, "World Flags unlocked! Pick one in the FLAG menu", "good")
+	end
 end)
 
 ----------------------------------------------------------------------------
@@ -347,12 +467,12 @@ local lastBoardTime = -math.huge
 -- Sent once per frame that advanced the sim (not per tick, so 5x speed does
 -- not multiply network traffic).
 local function sendStats()
-	-- Leaderboard: top 5 colonies by tiles, about once per real second (nil otherwise).
+	-- Leaderboard: top 8 colonies by tiles, about once per real second (nil otherwise).
 	local now = os.clock()
 	local colonies = nil
 	if now - lastBoardTime >= 1 then
 		lastBoardTime = now
-		colonies = sim:topColonies(5)
+		colonies = sim:topColonies(8)
 	end
 	-- Rates per real second at the current game speed.
 	local perSecond = gameSpeed / Config.TickSeconds
@@ -418,6 +538,7 @@ handlePact = function(id: number, other: number, op: number)
 	if op == 1 then
 		local res, why = sim:requestPact(id, other)
 		if res == "formed" then
+			bots:adjustMood(other, id, Config.MoodPactBonus or 30)
 			notify(id, "Symbiosis with " .. colonyName(other), "good")
 			notify(other, "Symbiosis with " .. colonyName(id), "good")
 		elseif res == "sent" then
@@ -425,6 +546,7 @@ handlePact = function(id: number, other: number, op: number)
 			if target and target.isBot then
 				if bots:answerPact(other, id) then
 					sim:requestPact(other, id)
+					bots:adjustMood(other, id, Config.MoodPactBonus or 30)
 					notify(id, colonyName(other) .. " accepted Symbiosis", "good")
 				else
 					sim:declinePact(other, id)
@@ -443,6 +565,7 @@ handlePact = function(id: number, other: number, op: number)
 		end
 	elseif op == 3 then
 		if sim:breakPact(id, other) then
+			bots:onBetrayal(id, other)
 			notify(id, "You broke the pact: you are a PARASITE", "bad")
 			notify(other, colonyName(id) .. " betrayed you!", "bad")
 		end
@@ -584,7 +707,18 @@ sendMatch = function(plr: Player?)
 		hostName = if host then host.Name else nil,
 		elapsed = math.floor(matchClock),
 		hostOnlySpeed = Config.HostOnlySpeed ~= false,
-		colonies = sim:topColonies(Config.MaxPlayers), -- every living colony { id, name, tiles }, biggest first
+		colonies = (function()
+			-- every living colony { id, name, tiles, spores, nutrients, bot, personality? }, biggest first
+			local list: { any } = sim:topColonies(Config.MaxPlayers)
+			for _, c in list do
+				local b = bots.byId[c.id]
+				if b then
+					c.personality = b.personality
+				end
+			end
+			return list
+		end)(),
+		landTiles = LAND_TILES,
 	}
 	if phase == "ended" and result then
 		msg.result = {
@@ -620,6 +754,7 @@ sendPacts = function()
 			incoming = mine.incoming,
 			outgoing = mine.outgoing,
 			parasites = parasites,
+			moods = bots:moodsFor(id), -- { [tostring(botId)] = -100..100 }
 		})
 	end
 end
@@ -792,6 +927,9 @@ local function updateMatch(dt: number)
 	end
 	if os.clock() - lastMatchSend >= 1 then
 		sendMatch(nil)
+		if phase == "playing" then
+			sendPacts() -- moods drift every second
+		end
 	end
 end
 

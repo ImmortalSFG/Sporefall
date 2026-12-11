@@ -869,7 +869,7 @@ local spreadingValue = statRow("Spreading", 11, TEXT)
 ----------------------------------------------------------------------------
 -- Right column, top-right: speed buttons, then the leaderboard.
 
-local RIGHT_W = 280
+local RIGHT_W = 380
 local rightCol = blank("RightColumn", gui)
 rightCol.AnchorPoint = Vector2.new(1, 0)
 rightCol.Position = UDim2.new(1, -MARGIN, 0, MARGIN)
@@ -978,8 +978,9 @@ local function ownerName(o: number): string
 	return nameOf[o] or boardNameOf[o] or ("Colony #" .. o)
 end
 
--- Leaderboard. Hidden until the server sends colony data.
-local LEADER_ROWS = 5
+-- Leaderboard: flag, name, land share, spores, nutrients. The top 8 from the
+-- server, plus your own row when you are not in it. Hidden until data arrives.
+local LEADER_ROWS = 9
 local board = Instance.new("Frame")
 board.Name = "Leaderboard"
 board.Size = UDim2.fromScale(1, 0)
@@ -995,6 +996,19 @@ listLayout(board, Enum.FillDirection.Vertical, 2)
 local boardTitle = text("Title", board, 14, ACCENT, 20)
 boardTitle.Text = "TOP COLONIES"
 boardTitle.LayoutOrder = 0
+do
+	local head = blank("Head", board)
+	head.Size = UDim2.new(1, 0, 0, 14)
+	head.LayoutOrder = 0
+	for k, cap in { "LAND", "SPORES", "NUTRIENTS" } do
+		local l = text("H" .. k, head, 11, MUTED, 14)
+		l.AnchorPoint = Vector2.new(1, 0)
+		l.Position = UDim2.new(1, -({ 136, 64, 0 })[k], 0, 0)
+		l.Size = UDim2.fromOffset(({ 50, 70, 64 })[k], 14)
+		l.TextXAlignment = Enum.TextXAlignment.Right
+		l.Text = cap
+	end
+end
 
 local boardNames: { TextLabel } = {}
 local boardTiles: { TextLabel } = {}
@@ -1003,45 +1017,104 @@ for r = 1, LEADER_ROWS do
 	local row = blank("Row" .. r, board)
 	row.Size = UDim2.new(1, 0, 0, 22)
 	row.LayoutOrder = r
-	local nameL = text("Name", row, 14, TEXT, 22)
-	nameL.Size = UDim2.new(1, -72, 0, 22)
+	local flag = (require(Shared:WaitForChild("FlagArt")) :: any).new(row)
+	flag.Size = UDim2.fromOffset(16, 12)
+	flag.Position = UDim2.fromOffset(0, 5)
+	local nameL = text("Name", row, 13, TEXT, 22)
+	nameL.Position = UDim2.fromOffset(21, 0)
+	nameL.Size = UDim2.new(1, -21 - 190, 0, 22)
 	nameL.TextTruncate = Enum.TextTruncate.AtEnd
-	local tilesL = text("Tiles", row, 14, TEXT, 22)
+	-- "Tiles" shows the land share; spores and nutrients sit to its right.
+	local tilesL = text("Tiles", row, 13, TEXT, 22)
 	tilesL.AnchorPoint = Vector2.new(1, 0)
-	tilesL.Position = UDim2.fromScale(1, 0)
-	tilesL.Size = UDim2.fromOffset(68, 22)
+	tilesL.Position = UDim2.new(1, -136, 0, 0)
+	tilesL.Size = UDim2.fromOffset(50, 22)
 	tilesL.TextXAlignment = Enum.TextXAlignment.Right
+	for k, nm in { "Spores", "Nutrients" } do
+		local l = text(nm, row, 13, TEXT, 22)
+		l.AnchorPoint = Vector2.new(1, 0)
+		l.Position = UDim2.new(1, -({ 64, 0 })[k], 0, 0)
+		l.Size = UDim2.fromOffset(({ 70, 64 })[k], 22)
+		l.TextXAlignment = Enum.TextXAlignment.Right
+	end
 	boardRows[r] = row
 	boardNames[r] = nameL
 	boardTiles[r] = tilesL
 end
 
-local function updateBoard(colonies: any)
+local function updateBoard(colonies: any, mine: any)
 	table.clear(boardNameOf)
 	if type(colonies) ~= "table" then
 		board.Visible = false
 		return
 	end
-	for _, c in colonies do
-		if type(c) == "table" and type(c.id) == "number" and c.name ~= nil then
-			boardNameOf[c.id] = tostring(c.name)
+	-- Land tiles on the map, counted once (for the land share column).
+	local land = board:GetAttribute("LandTiles")
+	if type(land) ~= "number" then
+		local n = 0
+		for i = 0, tileCount - 1 do
+			if buffer.readu8(owner, i) ~= WATER then
+				n += 1
+			end
 		end
+		land = math.max(1, n)
+		board:SetAttribute("LandTiles", land)
+	end
+	local list = {}
+	local meIn = false
+	for k, c in colonies do
+		if type(c) == "table" and type(c.id) == "number" then
+			if c.name ~= nil then
+				boardNameOf[c.id] = tostring(c.name)
+			end
+			if k <= LEADER_ROWS - 1 then
+				table.insert(list, { c = c, place = k })
+				meIn = meIn or c.id == myId
+			end
+		end
+	end
+	if not meIn and myId and type(mine) == "table" and (mine.tiles or 0) > 0 then
+		table.insert(list, { c = { id = myId, tiles = mine.tiles, spores = mine.spores, nutrients = mine.nutrients }, place = nil })
+	end
+	local function short(v: any): string
+		local n = if type(v) == "number" then v else 0
+		if n >= 1e6 then
+			return string.format("%.1fM", n / 1e6)
+		elseif n >= 1e3 then
+			return string.format("%.1fK", n / 1e3)
+		end
+		return tostring(math.floor(n))
 	end
 	local shown = 0
 	for r = 1, LEADER_ROWS do
-		local c = colonies[r]
-		if type(c) == "table" then
+		local e = list[r]
+		local row = boardRows[r]
+		if e then
 			shown = r
+			local c = e.c
 			local id = if type(c.id) == "number" then c.id else 0
 			local col = if id >= 1 and id <= 254 then rgb(colorForId(id)) else TEXT
 			local nm = if id >= 1 then ownerName(id) else tostring(c.name or "?")
-			boardNames[r].Text = string.format("%d. %s", r, nm)
-			boardTiles[r].Text = fmtInt(if type(c.tiles) == "number" then c.tiles else 0)
+			local tiles = if type(c.tiles) == "number" then c.tiles else 0
+			boardNames[r].Text = if e.place then string.format("%d. %s", e.place, nm) else "- " .. nm
+			boardTiles[r].Text = string.format("%.1f%%", tiles / (land :: number) * 100)
 			boardNames[r].TextColor3 = col
 			boardTiles[r].TextColor3 = col
-			boardRows[r].Visible = true
+			local sp = row:FindFirstChild("Spores") :: TextLabel
+			local nu = row:FindFirstChild("Nutrients") :: TextLabel
+			sp.Text = short(c.spores)
+			nu.Text = short(c.nutrients)
+			sp.TextColor3 = col
+			nu.TextColor3 = GOLD
+			do
+				local art = require(Shared:WaitForChild("FlagArt")) :: any
+				art.apply(row:FindFirstChild("Flag") :: ImageLabel, art.codeFor(id))
+			end
+			row.BackgroundTransparency = if id == myId then 0.75 else 1
+			row.BackgroundColor3 = ACCENT
+			row.Visible = true
 		else
-			boardRows[r].Visible = false
+			row.Visible = false
 		end
 	end
 	board.Visible = shown > 0
@@ -1548,7 +1621,7 @@ StatsEvent.OnClientEvent:Connect(
 		setNutrients(n)
 
 		if colonies ~= nil then -- the server sends the board about once a second; keep the last one between
-			updateBoard(colonies)
+			updateBoard(colonies, { tiles = num(tilesArg), spores = spores, nutrients = n })
 		end
 		startBanner.Visible = startedArg == false and not spawned
 		if startedArg == true and startedClock == nil then
@@ -2139,6 +2212,11 @@ local function onClick()
 	end
 	local me = myId :: number
 	local o = ownerAt(i)
+	if o ~= WATER and o ~= NEUTRAL and o ~= WITHERED then
+		-- The match UI shows this colony's info panel.
+		localPlayer:SetAttribute("SporefallSelected", o)
+		localPlayer:SetAttribute("SporefallSelectedAt", os.clock())
+	end
 	if not spawned or (startedClock == nil and o == NEUTRAL) then
 		-- Before the match starts (germination) a click on open land moves your colony.
 		if o == NEUTRAL then
@@ -2339,13 +2417,72 @@ else
 	end)
 end
 
+-- Flags beside the names (FlagArt: one atlas image for every flag).
+local FlagArt = require(Shared:WaitForChild("FlagArt"))
+FlagArt.listen()
+local function labelFlagHook(root: Frame, id: number, textPx: number, _nameText: string)
+	local flag = root:FindFirstChild("Flag") :: ImageLabel?
+	if not flag then
+		flag = FlagArt.new(root)
+	end
+	local f = flag :: ImageLabel
+	FlagArt.apply(f, FlagArt.codeFor(id))
+	local nameL = root:FindFirstChild("Name") :: TextLabel?
+	if f.Visible and nameL then
+		local fh = math.floor(textPx * 0.9 + 0.5)
+		local fw = math.floor(fh * 4 / 3 + 0.5)
+		local half = nameL.TextBounds.X / 2
+		f.AnchorPoint = Vector2.new(1, 0.5)
+		f.Size = UDim2.fromOffset(fw, fh)
+		f.Position = UDim2.new(0.5, -half - math.max(3, textPx * 0.25), 0.3, 0)
+		f.ZIndex = 2
+	end
+end
+
 local MY_LABEL_COLOR = Color3.fromRGB(150, 245, 255)
+local ALLY_LABEL_COLOR = Color3.fromRGB(120, 255, 160)
+-- Allies come from the match UI script (a "SporefallAllies" attribute on the
+-- local player: comma-separated colony ids).
+local allySet: { [number]: boolean } = {}
+local function readAllies()
+	table.clear(allySet)
+	local a = localPlayer:GetAttribute("SporefallAllies")
+	if type(a) == "string" then
+		for part in string.gmatch(a, "%d+") do
+			allySet[tonumber(part) :: number] = true
+		end
+	end
+end
+readAllies()
+localPlayer:GetAttributeChangedSignal("SporefallAllies"):Connect(readAllies)
+
+-- Labels never overlap: biggest first (yours always), a smaller label whose
+-- box would touch one already placed is hidden until there is room.
+type Placed = { x0: number, y0: number, x1: number, y1: number }
+local order: { number } = {}
 RunService.RenderStepped:Connect(function(dt: number)
 	local size = imgSize()
 	local pxPerTile = size.X / w
 	local screen = mapFrame.AbsoluteSize
 	local a = 1 - math.exp(-dt * 6)
-	for id, v in labelViews do
+	table.clear(order)
+	for id in labelViews do
+		table.insert(order, id)
+	end
+	table.sort(order, function(x: number, y: number): boolean
+		local mx, my = myId ~= nil and x == myId, myId ~= nil and y == myId
+		if mx ~= my then
+			return mx
+		end
+		local rx, ry = labelViews[x].r, labelViews[y].r
+		if rx ~= ry then
+			return rx > ry
+		end
+		return x < y
+	end)
+	local placed: { Placed } = {}
+	for _, id in order do
+		local v = labelViews[id]
 		v.x += (v.tx - v.x) * a
 		v.y += (v.ty - v.y) * a
 		if v.x < 0 then
@@ -2364,15 +2501,32 @@ RunService.RenderStepped:Connect(function(dt: number)
 		if visible and (p.X < -200 or p.Y < -60 or p.X > screen.X + 200 or p.Y > screen.Y + 60) then
 			visible = false
 		end
+		local nameText = if mine then localPlayer.Name else (nameOf[id] or boardNameOf[id] or ("Colony #" .. id))
+		if visible then
+			-- Estimated text box (Gotham bold ~0.62 em per character), plus room for the flag.
+			local bw = (#nameText * 0.62 + 1.6) * textPx
+			local bh = textPx * 1.8
+			local box = { x0 = p.X - bw / 2, y0 = p.Y - bh / 2, x1 = p.X + bw / 2, y1 = p.Y + bh / 2 }
+			for _, q in placed do
+				if box.x0 < q.x1 and box.x1 > q.x0 and box.y0 < q.y1 and box.y1 > q.y0 then
+					visible = mine -- yours always shows
+					break
+				end
+			end
+			if visible then
+				table.insert(placed, box)
+			end
+		end
 		v.root.Visible = visible
 		if visible then
 			v.root.Position = UDim2.fromOffset(math.floor(p.X + 0.5), math.floor(p.Y + 0.5))
 			v.root.Size = UDim2.fromOffset(math.max(120, textPx * 14), textPx * 1.9)
 			v.name.TextSize = textPx
 			v.spores.TextSize = math.max(8, textPx * 0.7)
-			v.name.Text = if mine then localPlayer.Name else (nameOf[id] or boardNameOf[id] or ("Colony #" .. id))
-			v.name.TextColor3 = if mine then MY_LABEL_COLOR else Color3.new(1, 1, 1)
-			v.spores.Text = compact(v.shown)
+			v.name.Text = nameText
+			v.name.TextColor3 = if mine then MY_LABEL_COLOR elseif allySet[id] then ALLY_LABEL_COLOR else Color3.new(1, 1, 1)
+			v.spores.Text = if allySet[id] then compact(v.shown) .. "  ALLY" else compact(v.shown)
+			labelFlagHook(v.root, id, textPx, nameText)
 		end
 	end
 end)
@@ -2726,8 +2880,13 @@ end)()
 	end
 	local panel = Instance.new("Frame")
 	panel.Name = "Debug"
-	panel.AnchorPoint = Vector2.new(0, 1)
-	panel.Position = UDim2.new(0, MARGIN, 1, -MARGIN)
+	panel.AnchorPoint = Vector2.new(0, 0)
+	-- Under the colony panel and the SYMBIOSIS / FLAG buttons, clear of the HUD.
+	RunService.RenderStepped:Connect(function()
+		local bottom = colonyPanel.AbsolutePosition.Y + colonyPanel.AbsoluteSize.Y
+		local k = colonyPanel.AbsoluteSize.X / PANEL_W
+		panel.Position = UDim2.fromOffset(MARGIN, bottom + math.floor(52 * k))
+	end)
 	panel.Size = UDim2.fromOffset(0, 0)
 	panel.AutomaticSize = Enum.AutomaticSize.XY
 	stylePanel(panel)
@@ -2763,7 +2922,7 @@ end)()
 -- the fight vs the enemy's spores. Green: you're stronger. Red: they are.
 -- Also: WASD / arrow keys move the camera.
 ;(function()
-	type Badge = { frame: Frame, label: TextLabel, tile: number, seen: number }
+	type Badge = { frame: Frame, label: TextLabel, tile: number, seen: number, px: number, py: number, placed: boolean }
 	local badges: { [number]: Badge } = {} -- by target owner code
 	local GOODC = Color3.fromRGB(40, 170, 90)
 	local BADC = Color3.fromRGB(200, 50, 70)
@@ -2781,7 +2940,8 @@ end)()
 	local function makeBadge(tile: number): Badge
 		local f = Instance.new("Frame")
 		f.AnchorPoint = Vector2.new(0.5, 1)
-		f.Size = UDim2.fromOffset(150, 26)
+		f.Size = UDim2.fromOffset(0, 24)
+		f.AutomaticSize = Enum.AutomaticSize.X
 		f.BackgroundColor3 = GOODC
 		f.BackgroundTransparency = 0.15
 		f.BorderSizePixel = 0
@@ -2797,7 +2957,12 @@ end)()
 		st.Parent = f
 		local l = Instance.new("TextLabel")
 		l.BackgroundTransparency = 1
-		l.Size = UDim2.fromScale(1, 1)
+		l.Size = UDim2.new(0, 0, 1, 0)
+		l.AutomaticSize = Enum.AutomaticSize.X
+		local lp = Instance.new("UIPadding")
+		lp.PaddingLeft = UDim.new(0, 8)
+		lp.PaddingRight = UDim.new(0, 8)
+		lp.Parent = l
 		l.FontFace = FONT
 		l.TextSize = 14
 		l.TextColor3 = Color3.new(1, 1, 1)
@@ -2806,7 +2971,7 @@ end)()
 		l.ZIndex = 5
 		l.Parent = f
 		f.Parent = mapFrame
-		return { frame = f, label = l, tile = tile, seen = os.clock() }
+		return { frame = f, label = l, tile = tile, seen = os.clock(), px = 0, py = 0, placed = false }
 	end
 
 	noteAttackClick = function(i: number)
@@ -2826,14 +2991,22 @@ end)()
 			for _, a in list do
 				if type(a) == "table" and type(a.target) == "number" then
 					live[a.target] = true
+					local front = if type(a.tile) == "number" and a.tile >= 0 then a.tile else nil
 					local b = badges[a.target]
+					if not b and front then
+						b = makeBadge(front)
+						badges[a.target] = b
+					end
+					if b and front then
+						b.tile = front -- the count rides the front near where you aimed
+					end
 					if b then
 						local mine = if type(a.spores) == "number" then a.spores else 0
 						local enemy = if type(a.enemy) == "number" then a.enemy else 0
 						local winning = mine >= enemy
 						b.frame.BackgroundColor3 = if winning then GOODC else BADC
 						b.label.Text = if a.target == 0
-							then "FIGHTING  " .. compactN(mine)
+							then compactN(mine)
 							else compactN(mine) .. "  VS  " .. compactN(enemy)
 						b.seen = os.clock()
 					end
@@ -2875,12 +3048,186 @@ end)()
 				applyView()
 			end
 		end
-		-- badges follow the map
+		-- Q / E zoom in / out around the screen centre (held keys zoom smoothly)
+		if not UserInputService:GetFocusedTextBox() then
+			local zq = UserInputService:IsKeyDown(Enum.KeyCode.Q)
+			local ze = UserInputService:IsKeyDown(Enum.KeyCode.E)
+			if zq ~= ze then
+				zoomAt(mapFrame.AbsoluteSize / 2, (if zq then 2.2 else 1 / 2.2) ^ dt)
+			end
+		end
+		-- badges glide along with their front (positions in tile coordinates,
+		-- the shortest way round the east-west wrap)
 		local size = imgSize()
+		local glide = 1 - math.exp(-dt * 8)
 		for _, b in badges do
 			local t = b.tile
-			local p = offset + Vector2.new(((t % w) + 0.5) / w, ((t // w) + 0.5) / h) * size
+			local tx, ty = (t % w) + 0.5, (t // w) + 0.5
+			if not b.placed then
+				b.px, b.py, b.placed = tx, ty, true
+			end
+			local dx = tx - b.px
+			if dx > w / 2 then
+				b.px += w
+			elseif dx < -w / 2 then
+				b.px -= w
+			end
+			b.px += (tx - b.px) * glide
+			b.py += (ty - b.py) * glide
+			local p = offset + Vector2.new((b.px % w) / w, b.py / h) * size
 			b.frame.Position = UDim2.fromOffset(math.floor(p.X), math.floor(p.Y) - 6)
+		end
+	end)
+end)()
+
+----------------------------------------------------------------------------
+-- Building / weapon explanations, capture flash and hover glow.
+;(function()
+	-- 1. Explanations: hovering a build or weapon button shows what it does.
+	local info = Instance.new("Frame")
+	info.Name = "InfoTip"
+	info.AnchorPoint = Vector2.new(0.5, 1)
+	info.Size = UDim2.fromOffset(300, 0)
+	info.AutomaticSize = Enum.AutomaticSize.Y
+	info.Visible = false
+	info.ZIndex = 30
+	stylePanel(info)
+	info.Parent = gui
+	scaled(info)
+	padding(info, 10, 8)
+	listLayout(info, Enum.FillDirection.Vertical, 4)
+	local title = makeLabel("Title", info)
+	title.Size = UDim2.new(1, 0, 0, 18)
+	title.TextSize = 15
+	title.TextColor3 = ACCENT
+	title.TextXAlignment = Enum.TextXAlignment.Left
+	title.ZIndex = 31
+	title.LayoutOrder = 1
+	local body = makeLabel("Body", info)
+	body.Size = UDim2.new(1, 0, 0, 0)
+	body.AutomaticSize = Enum.AutomaticSize.Y
+	body.TextSize = 13
+	body.TextWrapped = true
+	body.TextXAlignment = Enum.TextXAlignment.Left
+	body.TextColor3 = TEXT
+	body.ZIndex = 31
+	body.LayoutOrder = 2
+
+	local function hook(button: GuiObject, def: any)
+		if type(def) ~= "table" or type(def.desc) ~= "string" then
+			return
+		end
+		button.MouseEnter:Connect(function()
+			title.Text = string.upper(tostring(def.name or ""))
+			body.Text = def.desc
+			local p = button.AbsolutePosition
+			info.Position = UDim2.fromOffset(
+				math.floor(p.X + button.AbsoluteSize.X / 2),
+				math.floor(p.Y - 8)
+			)
+			info.Visible = true
+		end)
+		button.MouseLeave:Connect(function()
+			info.Visible = false
+		end)
+	end
+	task.defer(function()
+		for _, d in gui:GetDescendants() do
+			if d:IsA("TextButton") then
+				local kind = string.match(d.Name, "^Build_(.+)$")
+				local weapon = string.match(d.Name, "^Weapon_(.+)$")
+				if kind then
+					hook(d, (CFG.Growths or {})[kind])
+				elseif weapon then
+					hook(d, (CFG.Weapons or {})[weapon])
+				end
+			end
+		end
+	end)
+
+	-- 2. Capture flash: land that changes hands lights up and fades into its
+	-- new colour over FLASH seconds, so fronts visibly roll forward.
+	local FLASH = 0.45
+	local MAX_FLASH = 6000
+	local flashAt: { [number]: number } = {}
+	local flashCount = 0
+	-- 3. Hover glow: every tile of the colony under the mouse is brightened.
+	local hovered = -1
+
+	local basePaint = paint
+	paint = function(i: number)
+		basePaint(i)
+		local o = buffer.readu8(owner, i)
+		local amt = 0
+		local t = flashAt[i]
+		if t then
+			local age = os.clock() - t
+			if age >= FLASH then
+				flashAt[i] = nil
+				flashCount -= 1
+			else
+				amt = 0.6 * (1 - age / FLASH)
+			end
+		end
+		if hovered >= 0 and o == hovered then
+			amt = math.max(amt, 0.22)
+		end
+		if amt > 0 then
+			local p = i * 4
+			for c = 0, 2 do
+				local v = buffer.readu8(pixels, p + c)
+				buffer.writeu8(pixels, p + c, math.floor(v + (255 - v) * amt + 0.5))
+			end
+		end
+	end
+
+	local baseApply = applyDelta
+	applyDelta = function(buf: buffer)
+		local now = os.clock()
+		for o = 0, buffer.len(buf) - 5, 5 do
+			local i = buffer.readu32(buf, o)
+			local to = buffer.readu8(buf, o + 4)
+			if i < tileCount and to ~= WATER and to ~= NEUTRAL and flashCount < MAX_FLASH and not flashAt[i] then
+				flashAt[i] = now
+				flashCount += 1
+			end
+		end
+		baseApply(buf)
+	end
+
+	local function markOwner(o: number)
+		if o < 0 then
+			return
+		end
+		for i = 0, tileCount - 1 do
+			if buffer.readu8(owner, i) == o then
+				markDirty(i)
+			end
+		end
+	end
+
+	local lastHoverChange = 0
+	RunService.RenderStepped:Connect(function()
+		-- keep flashing tiles repainting until they settle
+		for i in flashAt do
+			markDirty(i)
+		end
+		-- hover glow (at most 4 changes a second: each repaints the colony)
+		local now = os.clock()
+		if now - lastHoverChange < 0.25 then
+			return
+		end
+		local i = tileUnderMouse()
+		local o = if i then buffer.readu8(owner, i) else -1
+		if o == WATER or o == NEUTRAL or o == WITHERED then
+			o = -1
+		end
+		if o ~= hovered then
+			lastHoverChange = now
+			local old = hovered
+			hovered = o
+			markOwner(old)
+			markOwner(o)
 		end
 	end)
 end)()
