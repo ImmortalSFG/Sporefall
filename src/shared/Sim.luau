@@ -17,6 +17,9 @@ export type Player = {
 	tiles: number,
 	alive: boolean,
 	spawned: boolean,
+	nutrients: number, -- gold; spent in phase 3
+	tileList: { number }, -- every tile this colony owns (unordered)
+	isBot: boolean,
 }
 
 export type Attack = {
@@ -37,6 +40,7 @@ export type SimState = typeof(setmetatable(
 		width: number,
 		height: number,
 		owner: buffer,
+		tilePos: buffer, -- u32 per tile: its slot in its owner's tileList
 		config: any,
 		players: { [number]: Player },
 		attacks: { Attack },
@@ -74,6 +78,7 @@ function Sim.new(map: any, config: any, seed: number?): SimState
 		width = w,
 		height = h,
 		owner = owner,
+		tilePos = buffer.create(w * h * 4),
 		config = config,
 		players = {},
 		attacks = {},
@@ -123,13 +128,30 @@ function Sim.setOwner(self: SimState, i: number, newOwner: number)
 		return
 	end
 	buffer.writeu8(self.owner, i, newOwner)
+	local tilePos = self.tilePos
 	local oldP = self.players[old]
+	local newP = self.players[newOwner]
 	if oldP then
 		oldP.tiles -= 1
+		-- Swap-remove i from the old owner's tile list.
+		local list = oldP.tileList
+		local slot = buffer.readu32(tilePos, i * 4)
+		local last = list[#list]
+		list[slot] = last
+		buffer.writeu32(tilePos, last * 4, slot)
+		list[#list] = nil
+		if oldP.tiles == 0 and newP and oldP.spawned then
+			-- Whoever takes the last tile takes the colony's nutrients.
+			newP.nutrients += oldP.nutrients
+			oldP.nutrients = 0
+		end
 	end
-	local newP = self.players[newOwner]
 	if newP then
 		newP.tiles += 1
+		local list = newP.tileList
+		local slot = #list + 1
+		list[slot] = i
+		buffer.writeu32(tilePos, i * 4, slot)
 	end
 	if not self.changed[i] then
 		self.changed[i] = true
@@ -144,8 +166,9 @@ end
 ----------------------------------------------------------------------------
 -- Players and actions
 
-function Sim.addPlayer(self: SimState, id: number, name: string): Player
+function Sim.addPlayer(self: SimState, id: number, name: string, isBot: boolean?): Player
 	assert(id >= 1 and id <= self.config.MaxPlayers, "player id out of range")
+	assert(self.players[id] == nil, "player id already in use")
 	local p: Player = {
 		id = id,
 		name = name,
@@ -153,6 +176,9 @@ function Sim.addPlayer(self: SimState, id: number, name: string): Player
 		tiles = 0,
 		alive = true,
 		spawned = false,
+		nutrients = self.config.StartNutrients or 0,
+		tileList = {},
+		isBot = isBot == true,
 	}
 	self.players[id] = p
 	return p
@@ -160,9 +186,11 @@ end
 
 function Sim.removePlayer(self: SimState, id: number)
 	-- Their land goes back to neutral.
-	for i = 0, self.width * self.height - 1 do
-		if buffer.readu8(self.owner, i) == id then
-			self:setOwner(i, NEUTRAL)
+	local p = self.players[id]
+	if p then
+		local list = p.tileList
+		while #list > 0 do
+			self:setOwner(list[#list], NEUTRAL)
 		end
 	end
 	for k = #self.attacks, 1, -1 do
@@ -222,13 +250,30 @@ local function pushFront(atk: Attack, i: number)
 	end
 end
 
--- Build the list of target tiles that touch the attacker's land.
+-- Build the list of target tiles that touch the attacker's land. Walks only
+-- the attacker's own tiles, not the whole grid.
 local function buildFront(self: SimState, atk: Attack)
 	atk.front = {}
 	atk.inFront = {}
-	for i = 0, self.width * self.height - 1 do
-		if buffer.readu8(self.owner, i) == atk.target and isAdjacentTo(self, i, atk.attacker) then
-			pushFront(atk, i)
+	local p = self.players[atk.attacker]
+	if not p then
+		return
+	end
+	local owner = self.owner
+	local target = atk.target
+	for _, i in p.tileList do
+		local a, b, c, d = self:neighbors(i)
+		if buffer.readu8(owner, a) == target then
+			pushFront(atk, a)
+		end
+		if buffer.readu8(owner, b) == target then
+			pushFront(atk, b)
+		end
+		if c >= 0 and buffer.readu8(owner, c) == target then
+			pushFront(atk, c)
+		end
+		if d >= 0 and buffer.readu8(owner, d) == target then
+			pushFront(atk, d)
 		end
 	end
 end
@@ -279,7 +324,8 @@ end
 ----------------------------------------------------------------------------
 -- Tick
 
-local function tileCost(self: SimState, target: number): number
+-- Spores it costs to take one tile owned by `target` (0 = neutral).
+function Sim.tileCost(self: SimState, target: number): number
 	if target == NEUTRAL then
 		return self.config.NeutralTileCost
 	end
@@ -288,7 +334,9 @@ local function tileCost(self: SimState, target: number): number
 		return self.config.NeutralTileCost
 	end
 	local density = d.spores / d.tiles
-	return math.max(self.config.NeutralTileCost, density * self.config.EnemyCostPerDensity)
+	-- Enemy land always costs more than neutral land.
+	local floor = self.config.NeutralTileCost * (self.config.EnemyMinCostFactor or 1)
+	return math.max(floor, density * self.config.EnemyCostPerDensity)
 end
 
 local function stepAttack(self: SimState, atk: Attack): boolean -- returns false when finished
@@ -302,9 +350,17 @@ local function stepAttack(self: SimState, atk: Attack): boolean -- returns false
 		return false
 	end
 
-	local cost = tileCost(self, atk.target)
+	local cost = self:tileCost(atk.target)
 	local cfg = self.config
-	local budget = math.max(cfg.MinTilesPerTick, math.floor(#atk.front * cfg.BorderShareTakenPerTick))
+	-- Tiles per tick: a share of the front, capped by sqrt(spores in the attack)
+	-- so a thin trickle of spores cannot sweep a whole continent's border.
+	local budget = math.max(
+		cfg.MinTilesPerTick,
+		math.min(
+			math.floor(#atk.front * cfg.BorderShareTakenPerTick),
+			math.floor(math.sqrt(atk.spores) * cfg.TilesPerSqrtSpore)
+		)
+	)
 	local taken = 0
 	local front = atk.front
 	local nextFront: { number } = {}
@@ -361,7 +417,7 @@ function Sim.tick(self: SimState)
 		end
 	end
 
-	-- Regrowth and elimination
+	-- Regrowth, income and elimination
 	local cfg = self.config
 	for _, p in self.players do
 		if p.spawned and p.alive and p.tiles == 0 then
@@ -369,13 +425,59 @@ function Sim.tick(self: SimState)
 			p.spores = 0
 		end
 		if p.alive and p.spawned then
-			local cap = self:sporeCap(p)
-			if p.spores < cap then
-				local grow = math.max(cfg.MinRegrowth, (cap - p.spores) * cfg.RegrowthRate)
-				p.spores = math.min(cap, p.spores + grow)
-			end
+			p.spores = math.min(self:sporeCap(p), p.spores + self:regrowth(p))
+			p.nutrients += cfg.BaseNutrients + cfg.NutrientsPerTile * p.tiles
 		end
 	end
+end
+
+-- Spores regrown this tick. Logistic-ish: fastest with a half-full pool, slow
+-- near empty (but never below RegrowthFloor of the peak) and near the cap, so
+-- neither hoarding at max nor dumping everything pays.
+function Sim.regrowth(self: SimState, p: Player): number
+	local cfg = self.config
+	local cap = self:sporeCap(p)
+	if p.spores >= cap then
+		return 0
+	end
+	local x = math.max(0, p.spores / cap)
+	local shape = 4 * x * (1 - x) -- 0 at empty and full, 1 at half
+	if x < 0.5 then
+		shape = math.max(cfg.RegrowthFloor, shape)
+	end
+	return math.max(cfg.MinRegrowth, cfg.RegrowthRate * cap * shape)
+end
+
+-- A random tile owned by `id` (or -1). Deterministic via sim:random().
+function Sim.randomTileOf(self: SimState, id: number): number
+	local p = self.players[id]
+	if not p or #p.tileList == 0 then
+		return -1
+	end
+	local list = p.tileList
+	return list[math.floor(self:random() * #list) + 1]
+end
+
+-- The n biggest living colonies, as { id, name, tiles }, ties broken by id.
+function Sim.topColonies(self: SimState, n: number): { { id: number, name: string, tiles: number } }
+	local all: { Player } = {}
+	for _, p in self.players do
+		if p.alive and p.spawned and p.tiles > 0 then
+			table.insert(all, p)
+		end
+	end
+	table.sort(all, function(a: Player, b: Player)
+		if a.tiles ~= b.tiles then
+			return a.tiles > b.tiles
+		end
+		return a.id < b.id
+	end)
+	local out = {}
+	for k = 1, math.min(n, #all) do
+		local p = all[k]
+		out[k] = { id = p.id, name = p.name, tiles = p.tiles }
+	end
+	return out
 end
 
 -- Spores currently out spreading for a player (shown on the HUD).

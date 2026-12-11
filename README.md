@@ -5,7 +5,21 @@ Plant your colony on any land tile, then send a share of your spores into
 neutral land or a neighbouring colony to take it over. Spores regrow faster
 the more land you hold.
 
-**Phase 1** (this code): single shared grid, land grab, spreading, elimination.
+**Phase 1**: single shared grid, land grab, spreading, elimination.
+
+**Phase 2** (this code):
+- **Nutrients** (gold): every colony earns `BaseNutrients + NutrientsPerTile * tiles`
+  per tick (100 tiles ~ 5/s). Taking a colony's last tile takes all its nutrients.
+  Nothing to spend them on yet (phase 3).
+- **Regrowth curve**: spores regrow fastest with a half-full pool and slowly
+  near empty or near the cap, so neither hoarding nor dumping everything pays.
+- **Slower spread**: an attack takes at most `TilesPerSqrtSpore * sqrt(spores)`
+  tiles per tick; tiles cost more (a lone colony covers ~600 tiles in 2 minutes).
+  Enemy tiles always cost more than neutral ones.
+- **Wild colonies**: `BotCount` AI colonies with fungal names spawn at match
+  start (ids 250 downward), each with a personality (aggressive / greedy / turtle).
+  They grab neutral land first, then pick on the weakest neighbour.
+- **Leaderboard**: the top 5 colonies by tiles are sent to clients once per second.
 
 ## Layout
 
@@ -13,6 +27,7 @@ the more land you hold.
 default.project.json            Rojo project
 src/shared/Config.luau          tuning knobs + colours       -> ReplicatedStorage.Shared.Config
 src/shared/Sim.luau             pure deterministic simulation -> ReplicatedStorage.Shared.Sim
+src/shared/Bots.luau            wild colony AI (pure, uses Sim) -> ReplicatedStorage.Shared.Bots
 src/shared/WorldMap.luau        generated land/water grid (500x200) -> ReplicatedStorage.Shared.WorldMap
 src/server/GameServer.server.luau   authoritative server loop  -> ServerScriptService.Server.GameServer
 src/client/MapView.client.luau      map rendering, input, HUD  -> StarterPlayerScripts.Client.MapView
@@ -39,7 +54,7 @@ tests/sim_test.luau             headless Sim test
 
 Create these by hand and paste in each file's contents (names must match):
 
-- `ReplicatedStorage` > Folder `Shared` > ModuleScripts `Config`, `Sim`, `WorldMap`
+- `ReplicatedStorage` > Folder `Shared` > ModuleScripts `Config`, `Sim`, `Bots`, `WorldMap`
 - `ServerScriptService` > Folder `Server` > Script `GameServer`
 - `StarterPlayer > StarterPlayerScripts` > Folder `Client` > LocalScript `MapView`
 
@@ -59,7 +74,9 @@ python tools/make_worldmap.py 600 240    # custom size (EditableImage max is 102
 luau tests/sim_test.luau
 ```
 
-`Sim.luau` uses no Roblox APIs, so it runs in the standalone `luau` CLI.
+`Sim.luau` and `Bots.luau` use no Roblox APIs, so they run in the standalone
+`luau` CLI. The test also runs 40 wild colonies for 2 minutes and prints a
+balance summary and the average tick time.
 
 ## Controls
 
@@ -75,10 +92,12 @@ luau tests/sim_test.luau
 - `TickSeconds` – sim step (0.2 = 5 ticks/s)
 - `StartSpores`, `SpawnRadius` – starting state
 - `BaseSporeCap`, `SporeCapPerTile` – max spores; more land, bigger cap
-- `RegrowthRate`, `MinRegrowth` – how fast spores regrow toward the cap
+- `RegrowthRate`, `RegrowthFloor`, `MinRegrowth` – peak regrowth per tick (share of the cap, at a half-full pool), the floor near empty, and the minimum
 - `NeutralTileCost` – spores per neutral tile
-- `EnemyCostPerDensity`, `DefenderLossShare` – cost of taking enemy land and how much it hurts the defender
-- `BorderShareTakenPerTick`, `MinTilesPerTick` – spread speed
+- `EnemyCostPerDensity`, `EnemyMinCostFactor`, `DefenderLossShare` – cost of taking enemy land (at least `EnemyMinCostFactor` x neutral) and how much it hurts the defender
+- `BorderShareTakenPerTick`, `TilesPerSqrtSpore`, `MinTilesPerTick` – spread speed (share of the front, capped by sqrt of the attack's spores)
+- `StartNutrients`, `BaseNutrients`, `NutrientsPerTile` – nutrient income per tick
+- `BotCount`, `BotMinSpawnDistance`, `BotThinkTicks`, `BotBorderSamples` – wild colonies: how many, spawn spacing, how often each decides, how many owned tiles it samples to find neighbours
 - `SendPresets`, `DefaultSend` – the % buttons
 - `MaxPlayers` – colony ids 1..250
 - `WaterColor`, `NeutralColor`, `PlayerColors`, `InteriorDim` – look
@@ -88,3 +107,7 @@ luau tests/sim_test.luau
 All in `ReplicatedStorage.SporefallNet`: `GetSnapshot` (full grid on join),
 `TileDelta` (changed tiles each tick, 5 bytes per tile), `Stats` (your
 numbers), `Action` (your clicks; validated and rate-limited to 10/s).
+
+`Stats` args: `spores, cap, tiles, sporesInFlight, spawned, alive, id,
+nutrients, colonies`. `colonies` is the top 5 as `{ {id, name, tiles} }`, sent
+once per second and `nil` on other ticks.

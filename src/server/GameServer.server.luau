@@ -10,12 +10,18 @@ local Shared = ReplicatedStorage:WaitForChild("Shared")
 local Config = require(Shared:WaitForChild("Config"))
 local WorldMap = require(Shared:WaitForChild("WorldMap"))
 local Sim = require(Shared:WaitForChild("Sim"))
+local Bots = require(Shared:WaitForChild("Bots"))
 
 -- The game is a 2D map; nobody needs a character walking around.
 Players.CharacterAutoLoads = false
 
 local sim = Sim.new(WorldMap, Config, Config.Seed)
 local TILE_COUNT = sim.width * sim.height
+
+-- Wild colonies take ids from MaxPlayers downward; players take free ids from 1 up.
+local bots = Bots.new(sim, Config)
+local botCount = bots:spawnAll(Config.BotCount or 0)
+print(string.format("[Sporefall] spawned %d wild colonies", botCount))
 
 ----------------------------------------------------------------------------
 -- Remotes
@@ -56,10 +62,10 @@ local function assignId(plr: Player): number?
 		return nil -- already left
 	end
 	for id = 1, Config.MaxPlayers do
-		if not playerOfId[id] then
+		if not playerOfId[id] and not sim.players[id] then -- skip ids held by wild colonies
 			idOf[plr] = id
 			playerOfId[id] = plr
-			sim:addPlayer(id, plr.Name)
+			sim:addPlayer(id, plr.DisplayName)
 			return id
 		end
 	end
@@ -155,7 +161,11 @@ end)
 ----------------------------------------------------------------------------
 -- Fixed-step loop
 
+local TICKS_PER_SECOND = math.max(1, math.round(1 / Config.TickSeconds))
+
 local function sendStats()
+	-- Leaderboard: top 5 colonies by tiles, once per second (nil on other ticks).
+	local colonies = if sim.tickCount % TICKS_PER_SECOND == 0 then sim:topColonies(5) else nil
 	for id, plr in playerOfId do
 		local p = sim.players[id]
 		if p then
@@ -167,7 +177,9 @@ local function sendStats()
 				math.floor(sim:sporesInFlight(id)),
 				p.spawned,
 				p.alive,
-				id
+				id,
+				math.floor(p.nutrients),
+				colonies
 			)
 		end
 	end
@@ -186,6 +198,7 @@ local function step()
 		end
 	end
 
+	bots:tick()
 	sim:tick()
 
 	local changes = sim:takeChanges()
