@@ -149,6 +149,11 @@ export type SimState = typeof(setmetatable(
 		witherUntil: { [number]: number }, -- withered tile -> tick it recovers
 		witherQueue: { [number]: { number } }, -- tick -> tiles that may recover then
 		graceTicks: number, -- no launches before this tick
+		-- Phase 5: Symbiosis pacts
+		pacts: { [number]: { [number]: boolean } }, -- id -> set of allies (symmetric)
+		pactRequests: { [number]: { [number]: number } }, -- from -> to -> tick it expires
+		parasiteUntil: { [number]: number }, -- pact breaker -> tick the mark wears off
+		pactsDirty: boolean,
 	},
 	Sim
 ))
@@ -289,6 +294,10 @@ function Sim.new(map: any, config: any, seed: number?): SimState
 		witherUntil = {},
 		witherQueue = {},
 		graceTicks = math.floor((config.LaunchGraceSeconds or 0) / (config.TickSeconds or 0.1) + 0.5),
+		pacts = {},
+		pactRequests = {},
+		parasiteUntil = {},
+		pactsDirty = false,
 	}, Sim)
 	if self.rngState <= 0 then
 		self.rngState += 2147483646
@@ -464,6 +473,198 @@ function Sim.sporeCap(self: SimState, p: Player): number
 end
 
 ----------------------------------------------------------------------------
+-- Phase 5: Symbiosis pacts
+--
+-- Two colonies in a pact cannot attack, raft into or launch at each other.
+-- A pact forms when one colony requests it and the other requests it back
+-- (accepting = requesting back) before the request runs out after
+-- PactRequestSeconds. Breaking a pact marks the breaker a Parasite for
+-- ParasiteSeconds: everyone pays ParasiteCostMul of the usual price for its land.
+
+local function pactTicks(self: SimState, seconds: number?): number
+	return math.floor((seconds or 0) / (self.config.TickSeconds or 0.1) + 0.5)
+end
+
+local function canPact(self: SimState, id: number): boolean
+	local p = self.players[id]
+	return p ~= nil and p.alive and p.spawned
+end
+
+function Sim.isAllied(self: SimState, a: number, b: number): boolean
+	local set = self.pacts[a]
+	return set ~= nil and set[b] == true
+end
+
+function Sim.isParasite(self: SimState, id: number): boolean
+	local u = self.parasiteUntil[id]
+	return u ~= nil and self.tickCount < u
+end
+
+-- Ticks left on a Parasite mark (0 = none).
+function Sim.parasiteTicksLeft(self: SimState, id: number): number
+	local u = self.parasiteUntil[id]
+	return if u then math.max(0, u - self.tickCount) else 0
+end
+
+local function formPact(self: SimState, a: number, b: number)
+	self.pacts[a] = self.pacts[a] or {}
+	self.pacts[b] = self.pacts[b] or {}
+	self.pacts[a][b] = true
+	self.pacts[b][a] = true
+	if self.pactRequests[a] then
+		self.pactRequests[a][b] = nil
+	end
+	if self.pactRequests[b] then
+		self.pactRequests[b][a] = nil
+	end
+	-- Attacks between them stop; the spores go home.
+	for k = #self.attacks, 1, -1 do
+		local atk = self.attacks[k]
+		if (atk.attacker == a and atk.target == b) or (atk.attacker == b and atk.target == a) then
+			local p = self.players[atk.attacker]
+			if p then
+				p.spores = math.min(self:sporeCap(p), p.spores + atk.spores)
+			end
+			table.remove(self.attacks, k)
+		end
+	end
+	self.pactsDirty = true
+end
+
+-- Ask `to` for a pact (or accept its request). Returns "formed", "sent", or
+-- nil and a reason ("self", "dead", "allied").
+function Sim.requestPact(self: SimState, from: number, to: number): (string?, string?)
+	if from == to then
+		return nil, "self"
+	end
+	if not canPact(self, from) or not canPact(self, to) then
+		return nil, "dead"
+	end
+	if self:isAllied(from, to) then
+		return nil, "allied"
+	end
+	local back = self.pactRequests[to]
+	if back and back[from] and back[from] > self.tickCount then
+		formPact(self, from, to)
+		return "formed", nil
+	end
+	self.pactRequests[from] = self.pactRequests[from] or {}
+	self.pactRequests[from][to] = self.tickCount + math.max(1, pactTicks(self, self.config.PactRequestSeconds or 30))
+	self.pactsDirty = true
+	return "sent", nil
+end
+
+-- `id` turns down `from`'s request. Returns true if there was one.
+function Sim.declinePact(self: SimState, id: number, from: number): boolean
+	local reqs = self.pactRequests[from]
+	if reqs and reqs[id] then
+		reqs[id] = nil
+		self.pactsDirty = true
+		return true
+	end
+	return false
+end
+
+-- `id` breaks its pact with `other` and becomes a Parasite for a while.
+function Sim.breakPact(self: SimState, id: number, other: number): boolean
+	if not self:isAllied(id, other) then
+		return false
+	end
+	self.pacts[id][other] = nil
+	self.pacts[other][id] = nil
+	self.parasiteUntil[id] = self.tickCount + pactTicks(self, self.config.ParasiteSeconds or 120)
+	self.pactsDirty = true
+	return true
+end
+
+-- Forget every pact and request of a colony that left or died.
+function Sim.dropPacts(self: SimState, id: number)
+	local set = self.pacts[id]
+	if set then
+		for other in set do
+			if self.pacts[other] then
+				self.pacts[other][id] = nil
+			end
+		end
+		self.pacts[id] = nil
+	end
+	self.pactRequests[id] = nil
+	for _, reqs in self.pactRequests do
+		reqs[id] = nil
+	end
+	self.parasiteUntil[id] = nil
+	self.pactsDirty = true
+end
+
+local function stepPacts(self: SimState)
+	local now = self.tickCount
+	for _, reqs in self.pactRequests do
+		for to, untilTick in reqs do
+			if untilTick <= now then
+				reqs[to] = nil
+				self.pactsDirty = true
+			end
+		end
+	end
+	for id, untilTick in self.parasiteUntil do
+		if untilTick <= now then
+			self.parasiteUntil[id] = nil
+			self.pactsDirty = true
+		end
+	end
+end
+
+-- One colony's diplomacy, as the Pacts remote sends it: allies, requests
+-- it got (incoming) and sent (outgoing), each a list of ids, sorted.
+function Sim.pactsOf(self: SimState, id: number): { allies: { number }, incoming: { number }, outgoing: { number } }
+	local allies, incoming, outgoing = {}, {}, {}
+	local set = self.pacts[id]
+	if set then
+		for other in set do
+			table.insert(allies, other)
+		end
+	end
+	local now = self.tickCount
+	local mine = self.pactRequests[id]
+	if mine then
+		for to, untilTick in mine do
+			if untilTick > now then
+				table.insert(outgoing, to)
+			end
+		end
+	end
+	for from, reqs in self.pactRequests do
+		local untilTick = reqs[id]
+		if untilTick and untilTick > now then
+			table.insert(incoming, from)
+		end
+	end
+	table.sort(allies)
+	table.sort(incoming)
+	table.sort(outgoing)
+	return { allies = allies, incoming = incoming, outgoing = outgoing }
+end
+
+-- Every current Parasite with the seconds (at 1x) its mark has left, keyed by tostring(id).
+function Sim.parasites(self: SimState): { [string]: number }
+	local out = {}
+	local tps = 1 / (self.config.TickSeconds or 0.1)
+	for id, untilTick in self.parasiteUntil do
+		if untilTick > self.tickCount then
+			out[tostring(id)] = math.ceil((untilTick - self.tickCount) / tps)
+		end
+	end
+	return out
+end
+
+-- True once after any pact, request or Parasite mark changed.
+function Sim.takePactsChanged(self: SimState): boolean
+	local d = self.pactsDirty
+	self.pactsDirty = false
+	return d
+end
+
+----------------------------------------------------------------------------
 -- Players and actions
 
 function Sim.addPlayer(self: SimState, id: number, name: string, isBot: boolean?): Player
@@ -523,6 +724,7 @@ function Sim.removePlayer(self: SimState, id: number)
 			table.remove(self.bombs, k)
 		end
 	end
+	self:dropPacts(id)
 	self.players[id] = nil
 end
 
@@ -700,6 +902,9 @@ function Sim.attack(self: SimState, id: number, i: number, share: number): boole
 	if target == WATER or target == WITHERED or target == id then
 		return false
 	end
+	if self:isAllied(id, target) then
+		return false -- Symbiosis: allies cannot attack each other
+	end
 	if share ~= share then
 		return false -- NaN
 	end
@@ -876,6 +1081,9 @@ function Sim.tileCostAt(self: SimState, i: number, target: number): number
 	local d = self.players[target]
 	if d and buffer.readu8(self.owner, i) == target then
 		mul = wallCostMul(self, mul, wallLevelAt(self, i, d))
+	end
+	if self:isParasite(target) then
+		mul *= self.config.ParasiteCostMul or 1 -- pact breakers are easier to take
 	end
 	return self:tileCost(target) * mul
 end
@@ -1469,7 +1677,7 @@ function Sim.raft(self: SimState, id: number, target: number, share: number, max
 		return false
 	end
 	local o = self:ownerAt(target)
-	if o == WATER or o == WITHERED or o == id then
+	if o == WATER or o == WITHERED or o == id or self:isAllied(id, o) then
 		return false
 	end
 	if share ~= share then
@@ -1523,8 +1731,8 @@ local function landRaft(self: SimState, r: Raft)
 	if target == WATER then
 		return
 	end
-	if target == WITHERED then
-		p.spores += r.spores -- blasted land: the raft turns back
+	if target == WITHERED or self:isAllied(r.owner, target) then
+		p.spores += r.spores -- blasted or allied land: the raft turns back
 		return
 	end
 	local defender = self.players[target]
@@ -1892,6 +2100,9 @@ function Sim.canLaunch(self: SimState, id: number, target: number, kind: string)
 		return false, "tile", 0, nil
 	end
 	local cost = def.cost or 0
+	if self:isAllied(id, self:ownerAt(target)) then
+		return false, "ally", cost, nil
+	end
 	if self.tickCount < self.graceTicks then
 		return false, "grace", cost, nil
 	end
@@ -2219,6 +2430,7 @@ function Sim.tick(self: SimState)
 		if p.spawned and p.alive and p.tiles == 0 then
 			p.alive = false
 			p.spores = 0
+			self:dropPacts(p.id)
 		end
 		if p.alive and p.spawned then
 			p.spores = math.min(self:sporeCap(p), p.spores + self:regrowth(p))
@@ -2228,6 +2440,9 @@ function Sim.tick(self: SimState)
 
 	-- Docks launch Drift Pods.
 	stepTrade(self)
+
+	-- Symbiosis requests and Parasite marks run out.
+	stepPacts(self)
 end
 
 -- Spores regrown per tick for a pool of `spores` out of `cap`, plus a flat

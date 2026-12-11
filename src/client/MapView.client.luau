@@ -1553,6 +1553,8 @@ StatsEvent.OnClientEvent:Connect(
 		startBanner.Visible = startedArg == false and not spawned
 		if startedArg == true and startedClock == nil then
 			startedClock = os.clock()
+		elseif startedArg == false and spawned == false then
+			startedClock = nil -- a new match (phase 5): the launch grace starts over
 		end
 		if not myId then
 			return
@@ -2137,7 +2139,8 @@ local function onClick()
 	end
 	local me = myId :: number
 	local o = ownerAt(i)
-	if not spawned then
+	if not spawned or (startedClock == nil and o == NEUTRAL) then
+		-- Before the match starts (germination) a click on open land moves your colony.
 		if o == NEUTRAL then
 			Action:FireServer("spawn", i, share)
 		end

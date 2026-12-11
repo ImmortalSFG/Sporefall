@@ -1,0 +1,243 @@
+-- Headless test for phase 5: Symbiosis pacts, Parasites and the win rules.
+-- Run from the sporefall folder:  luau tests/match_test.luau
+
+local Config = require("../src/shared/Config")
+local WorldMap = require("../src/shared/WorldMap")
+local Sim = require("../src/shared/Sim")
+local Bots = require("../src/shared/Bots")
+local Match = require("../src/shared/Match")
+
+local passed, failed = 0, 0
+local TPS = math.floor(1 / Config.TickSeconds + 0.5)
+local function check(name: string, ok: boolean, detail: string?)
+	if ok then
+		passed += 1
+		print("PASS " .. name)
+	else
+		failed += 1
+		print("FAIL " .. name .. (if detail then ": " .. detail else ""))
+	end
+end
+
+local function tileAt(sim, lat: number, lon: number): number
+	local x = math.floor((lon + 180) / 360 * sim.width)
+	local y = math.floor((WorldMap.LatTop - lat) / (WorldMap.LatTop - WorldMap.LatBottom) * sim.height)
+	return sim:index(x, y)
+end
+
+local function neutralNeighbor(sim, id: number): number
+	for _, i in sim.players[id].tileList do
+		local l, r, u, d = sim:neighbors(i)
+		for _, n in { l, r, u, d } do
+			if n >= 0 and sim:ownerAt(n) == Sim.NEUTRAL then
+				return n
+			end
+		end
+	end
+	return -1
+end
+
+local function tileTouching(sim, id: number, other: number): number
+	for _, i in sim.players[id].tileList do
+		local l, r, u, d = sim:neighbors(i)
+		for _, n in { l, r, u, d } do
+			if n >= 0 and sim:ownerAt(n) == other then
+				return n
+			end
+		end
+	end
+	return -1
+end
+
+-- Two colonies grown until they share a border (France and Belgium-ish, close together).
+local function neighbours()
+	local sim = Sim.new(WorldMap, Config, 7)
+	sim:addPlayer(1, "Alice")
+	sim:addPlayer(2, "Bob")
+	assert(sim:spawn(1, tileAt(sim, 48.0, 2.5)))
+	assert(sim:spawn(2, tileAt(sim, 48.0, 5.5)))
+	for t = 1, 60 * TPS do
+		if t % TPS == 1 and tileTouching(sim, 1, 2) < 0 then
+			sim:attack(1, neutralNeighbor(sim, 1), 0.5)
+			sim:attack(2, neutralNeighbor(sim, 2), 0.5)
+		end
+		sim:tick()
+		sim:takeChanges()
+	end
+	return sim
+end
+
+-- 1. Requests and pacts
+do
+	local sim = neighbours()
+	check("colonies touch", tileTouching(sim, 1, 2) >= 0)
+	local res = sim:requestPact(1, 2)
+	check("request sent", res == "sent")
+	local p2 = sim:pactsOf(2)
+	check("Bob sees the request", #p2.incoming == 1 and p2.incoming[1] == 1)
+	check("Alice sees it as outgoing", sim:pactsOf(1).outgoing[1] == 2)
+	check("not allied yet", not sim:isAllied(1, 2))
+
+	-- Bob attacks Alice before accepting; the pact calls the attack off.
+	local before = sim.players[2].spores
+	check("Bob can attack before the pact", sim:attack(2, tileTouching(sim, 2, 1), 0.5))
+	local sent = before - sim.players[2].spores
+	res = sim:requestPact(2, 1)
+	check("accepting forms the pact", res == "formed" and sim:isAllied(1, 2) and sim:isAllied(2, 1))
+	local back = sim.players[2].spores
+	check("attack between allies cancelled", #sim:attacksOf(2) == 0)
+	check("spores came home", back >= before - 1 or back >= sim:sporeCap(sim.players[2]) - 1, string.format("%d of %d sent", back, sent))
+	check("requests cleared", #sim:pactsOf(1).outgoing == 0 and #sim:pactsOf(2).incoming == 0)
+
+	-- Allies cannot attack each other.
+	local t = tileTouching(sim, 1, 2)
+	check("ally attack refused", not sim:attack(1, t, 0.5))
+	check("ally launch refused", select(2, sim:canLaunch(1, t, "wither")) == "ally")
+
+	-- Breaking it: Bob becomes a Parasite; his land costs less.
+	local costBefore = sim:tileCostAt(t, 2)
+	check("break pact", sim:breakPact(2, 1))
+	check("no longer allied", not sim:isAllied(1, 2))
+	check("Bob is a Parasite", sim:isParasite(2) and not sim:isParasite(1))
+	local costAfter = sim:tileCostAt(t, 2)
+	check(
+		"Parasite land is cheaper",
+		math.abs(costAfter - costBefore * Config.ParasiteCostMul) < 1e-6,
+		string.format("%.2f -> %.2f", costBefore, costAfter)
+	)
+	check("Parasite listed", sim:parasites()["2"] ~= nil)
+	check("attack allowed again", sim:attack(1, t, 0.3))
+	for _ = 1, Config.ParasiteSeconds * TPS + 1 do
+		sim:tick()
+	end
+	check("Parasite mark wears off", not sim:isParasite(2) and sim:parasites()["2"] == nil)
+end
+
+-- 2. Requests expire; declining; dead colonies drop pacts
+do
+	local sim = neighbours()
+	sim:requestPact(1, 2)
+	for _ = 1, Config.PactRequestSeconds * TPS + 1 do
+		sim:tick()
+	end
+	check("request expires", #sim:pactsOf(2).incoming == 0)
+	check("late accept is a new request", sim:requestPact(2, 1) == "sent")
+	check("decline", sim:declinePact(1, 2) and #sim:pactsOf(1).incoming == 0)
+	check("self pact refused", sim:requestPact(1, 1) == nil)
+	sim:requestPact(1, 2)
+	sim:requestPact(2, 1)
+	check("allied again", sim:isAllied(1, 2))
+	sim:removePlayer(2)
+	check("leaving drops the pact", not sim:isAllied(1, 2) and #sim:pactsOf(1).allies == 0)
+end
+
+-- 3. Rafts turn back from allied land
+do
+	local sim = Sim.new(WorldMap, Config, 3)
+	sim:addPlayer(1, "Alice")
+	sim:addPlayer(2, "Bob")
+	assert(sim:spawn(1, tileAt(sim, 48.0, 2.5)))
+	assert(sim:spawn(2, tileAt(sim, 40.7, -74.0) + 2) or sim:spawn(2, tileAt(sim, 40.0, -76.0)))
+	sim:requestPact(1, 2)
+	sim:requestPact(2, 1)
+	check("raft at an ally refused", not sim:raft(1, sim.players[2].tileList[1], 0.5))
+end
+
+-- 4. Bots answer requests deterministically, and leave allies alone
+do
+	local function answers(seed: number)
+		local sim = Sim.new(WorldMap, Config, seed)
+		local bots = Bots.new(sim, Config)
+		bots:spawnAll(20)
+		sim:addPlayer(1, "Alice")
+		assert(sim:spawn(1, tileAt(sim, 48.0, 2.5)))
+		local out = {}
+		for _, b in bots.list do
+			table.insert(out, if bots:answerPact(b.id, 1) then "y" else "n")
+		end
+		return table.concat(out)
+	end
+	local a, b = answers(11), answers(11)
+	check("bot answers deterministic", a == b, a .. " vs " .. b)
+	check("some bots accept", string.find(a, "y") ~= nil, a)
+
+	local sim = Sim.new(WorldMap, Config, 5)
+	local bots = Bots.new(sim, Config)
+	bots:spawnAll(30)
+	sim:addPlayer(1, "Alice")
+	assert(sim:spawn(1, tileAt(sim, 48.0, 2.5)))
+	for _, b in bots.list do
+		sim:requestPact(1, b.id)
+		sim:requestPact(b.id, 1)
+	end
+	local alliedBots = 0
+	for _, b in bots.list do
+		if sim:isAllied(1, b.id) then
+			alliedBots += 1
+		end
+	end
+	check("allied with every bot", alliedBots == #bots.list)
+	local tilesBefore = sim.players[1].tiles
+	for _ = 1, 60 * TPS do
+		bots:tick()
+		sim:tick()
+		sim:takeChanges()
+	end
+	check("allied bots never took Alice's land", sim.players[1].tiles >= tilesBefore, tostring(sim.players[1].tiles))
+end
+
+-- 5. Win rules
+do
+	local sim = neighbours()
+	local land = Match.landTiles(sim)
+	check("land tiles counted", land > 100000, tostring(land))
+	check("no winner mid-game", Match.check(sim, Config, land, 10, true) == nil)
+	check("time limit", (Match.check(sim, Config, land, Config.MatchMaxMinutes * 60, true) or {}).reason == "time")
+	local r = Match.check(sim, Config, math.max(sim.players[1].tiles, sim.players[2].tiles), 10, true)
+	check(
+		"land share wins",
+		r ~= nil and r.reason == "land" and r.winner == (if sim.players[1].tiles >= sim.players[2].tiles then 1 else 2)
+	)
+	sim:requestPact(1, 2)
+	sim:requestPact(2, 1)
+	r = Match.check(sim, Config, land, 10, true)
+	check("last two allied win together", r ~= nil and r.reason == "alliance" and #r.winners == 2)
+	sim:breakPact(1, 2)
+	-- Wipe Bob: Alice is the last colony.
+	local list = sim.players[2].tileList
+	while #list > 0 do
+		sim:setOwner(list[#list], 1)
+	end
+	sim:tick()
+	r = Match.check(sim, Config, land, 10, true)
+	check("last colony standing", r ~= nil and r.reason == "last" and r.winner == 1)
+	local st = Match.standings(sim)
+	check("standings: winner first, dead last", st[1].id == 1 and st[#st].id == 2 and not st[#st].alive)
+
+	-- Only bots left: the match ends so a new one can start.
+	local sim2 = Sim.new(WorldMap, Config, 9)
+	local bots = Bots.new(sim2, Config)
+	bots:spawnAll(5)
+	sim2:addPlayer(1, "Alice")
+	r = Match.check(sim2, Config, land, 10, true)
+	check("every human gone ends the match", r ~= nil and r.reason == "wiped")
+	check("no human ever planted: keeps going", Match.check(sim2, Config, land, 10, false) == nil)
+	local summary = Match.summary(Match.standings(sim2), 3)
+	check("summary keeps top 3", #summary == 3)
+end
+
+-- 6. Auto-spawn
+do
+	local sim = Sim.new(WorldMap, Config, 21)
+	local bots = Bots.new(sim, Config)
+	bots:spawnAll(40)
+	sim:addPlayer(1, "Late")
+	local t = Match.autoSpawnTile(sim, Config.AutoSpawnDistance)
+	check("auto-spawn finds neutral land", t >= 0 and sim:ownerAt(t) == Sim.NEUTRAL)
+	check("auto-spawn plants", sim:spawn(1, t))
+end
+
+print(string.format("\n%d passed, %d failed", passed, failed))
+if failed > 0 then
+	error("tests failed")
+end

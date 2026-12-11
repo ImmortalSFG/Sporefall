@@ -137,6 +137,18 @@ local Config = {
 
 	MaxPlayers = 250, -- ids 1..250; 0 = neutral land, 255 = water
 
+	-- Phase 5: match flow and Symbiosis pacts
+	GerminationSeconds = 30, -- spawn-picking phase at the start of each match (the map is frozen)
+	GerminationReadySeconds = 3, -- once every player has planted, start this soon instead
+	AutoSpawnDistance = 12, -- players who did not pick get a random spot at least this far from others
+	WinLandShare = 0.8, -- a colony holding this share of all land wins
+	MatchMaxMinutes = 60, -- after this long the biggest colony wins (0 = no limit)
+	EndScreenSeconds = 15, -- the win screen stays this long, then a new match starts
+	PactRequestSeconds = 30, -- a Symbiosis request runs out after this long
+	ParasiteSeconds = 120, -- breaking a pact marks you a Parasite this long
+	ParasiteCostMul = 0.7, -- ... and everyone pays this share of the usual cost for your land
+	HostOnlySpeed = true, -- only the host (longest in the server) may change the game speed
+
 	-- Map colours (R, G, B in 0..255). The map uses WorldMap.Palette (natural
 	-- terrain colours); WaterColor / NeutralColor are only the fallback if the
 	-- generated map has no palette. WaterColor also fills the area around the map.

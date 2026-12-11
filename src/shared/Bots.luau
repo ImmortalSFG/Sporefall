@@ -403,7 +403,7 @@ local function think(self: BotsState, b: Bot)
 	local myDensity = p.spores / p.tiles
 	local weakest, weakestDensity = -1, math.huge
 	for _, o in owners do
-		if o ~= NEUTRAL then
+		if o ~= NEUTRAL and not sim:isAllied(b.id, o) then
 			local d = sim.players[o]
 			if d and d.alive and d.tiles > 0 then
 				local density = d.spores / d.tiles
@@ -425,6 +425,40 @@ local function think(self: BotsState, b: Bot)
 end
 
 -- Call once per tick, before sim:tick().
+-- A colony asked wild colony `botId` for a Symbiosis pact: does it say yes?
+-- Turtles like company, greedy colonies side with anyone at least half their
+-- size, aggressive ones only with someone clearly bigger. Nobody trusts a
+-- Parasite. Deterministic (uses sim:random()).
+function Bots.answerPact(self: BotsState, botId: number, fromId: number): boolean
+	local sim = self.sim
+	local me, them = sim.players[botId], sim.players[fromId]
+	if not me or not them or not me.alive or not them.alive then
+		return false
+	end
+	if sim:isParasite(fromId) then
+		return false
+	end
+	local bot: Bot? = nil
+	for _, b in self.list do
+		if b.id == botId then
+			bot = b
+			break
+		end
+	end
+	if not bot then
+		return false
+	end
+	local ratio = them.tiles / math.max(1, me.tiles)
+	local roll = sim:random()
+	if bot.personality == "turtle" then
+		return roll < 0.85
+	elseif bot.personality == "greedy" then
+		return ratio >= 0.5 and roll < 0.7
+	else
+		return ratio >= 1.5 and roll < 0.6
+	end
+end
+
 function Bots.tick(self: BotsState)
 	local sim = self.sim
 	local t = sim.tickCount

@@ -146,7 +146,8 @@ trade for determinism and tick time.
 | 6 / 7 / 8 / 9 or the bottom buttons | Pick how many of your spores to send (10 / 25 / 50 / 100 %) |
 | Z / X / C | Aim Wither Pod / Great Wither / Spore Burst |
 | W A S D or arrow keys | Move the camera |
-| , / . | Game speed down / up |
+| , / . | Game speed down / up (host only on live servers) |
+| P or the SYMBIOSIS button | Open the Symbiosis panel (pacts) |
 | Mouse wheel | Zoom around the cursor |
 | Right drag | Pan |
 
@@ -215,8 +216,11 @@ interpolate between updates):
 `Action` kinds: `("spawn", tile)`, `("attack", tile, share)`,
 `("build", tile, kindIndex)` (index into `GrowthOrder`; upgrades if the tile
 already has that kind), `("raft", tile, share)`, and
-`("speed", value)` where `value` must be one of `SpeedOptions` (any player may
-change it for now; phase 5 multiplayer should make it host-only or a vote).
+`("speed", value)` where `value` must be one of `SpeedOptions` (only the host,
+the player longest in the server, unless `HostOnlySpeed = false`; anyone in Studio),
+and `("pact", colonyId, op)` with op 1 = request / accept, 2 = decline, 3 = break.
+During germination only `spawn` is accepted (a second spawn moves your colony);
+on the win screen nothing is.
 
 ## Phase 4: superweapons
 
@@ -225,3 +229,41 @@ change it for now; phase 5 multiplayer should make it host-only or a vote).
 - Blasts turn land into **withered land** (owner code 254): nobody can spread into or build on it; it recovers to neutral after about `WitherTicks`, edges first.
 - `Action("launch", tile, weaponIndex)`; remotes `Bombs` (list of `{id, owner, kind, sx, sy, tx, ty, t}`, ≤10/s) and `Blasts` (`{x, y, radius, kind, intercepted}` per blast).
 - Tests: `luau tests/weapons_test.luau`. Bots don't use weapons yet.
+
+## Phase 5: multiplayer match flow and Symbiosis
+
+- **Rounds** (`GameServer`): `waiting` (empty server) -> `germination` (`GerminationSeconds`,
+  30 s: the map is frozen and everyone picks a spot; clicking open land again moves your
+  colony; ends `GerminationReadySeconds` after every player has planted; anyone who did
+  not pick is planted at a random spot, `Match.autoSpawnTile`) -> `playing` -> `ended`
+  (win screen for `EndScreenSeconds`) -> a fresh world and wild colonies, same players.
+  Players who join mid-match can still plant a colony.
+- **Winning** (`src/shared/Match.luau`, checked once a second): a colony holds
+  `WinLandShare` (80%) of all land; or it is the last colony alive; or every colony
+  left is in Symbiosis with every other (they win together); or every player colony
+  was wiped out (the biggest colony wins); or `MatchMaxMinutes` ran out (biggest wins).
+  The win screen shows the top 10 and every player.
+- **Symbiosis** (`Sim.requestPact` / `declinePact` / `breakPact`): ask a colony for a pact;
+  it forms when they ask you back (Accept) within `PactRequestSeconds`. Allies cannot
+  attack, raft into or launch at each other; attacks between them stop and the spores
+  go home. Breaking a pact makes you a **Parasite** for `ParasiteSeconds`: everyone pays
+  `ParasiteCostMul` (70%) of the usual cost to take your land. Wild colonies answer at
+  once by personality (`Bots.answerPact`: turtles usually yes, greedy ones if you are
+  at least half their size, aggressive ones only if you are 1.5x bigger, nobody trusts
+  a Parasite) and never attack allies.
+- **Host**: the player who has been in the server longest; only they change the speed.
+- **UI** (`src/client/MatchUI.client.luau`, separate from MapView): phase banner with the
+  germination countdown / match clock / host, Parasite warning, notices, request cards
+  with Accept / Decline, the Symbiosis panel (P: every colony, search, Ask / Accept /
+  Break), and the win screen.
+- **Remotes**: `Match` (to all, on changes and once a second): `{ phase, timeLeft, match,
+  hostId, hostName, elapsed, hostOnlySpeed, colonies = { {id, name, tiles} }, result? }`,
+  `result = { winner, winners, reason, winnerName, standings }` while `ended`.
+  `Pacts` (to each player on any change): `{ allies, incoming, outgoing, parasites }`
+  (id lists; `parasites = { [tostring(id)] = seconds left }`). `Notice` (to one player):
+  `(text, "info" | "good" | "bad")`. A new match reaches clients as one `TileDelta` with
+  every changed tile plus fresh `Growths` / `Names` / `Rafts` / `Bombs`, so no new snapshot.
+- Not done yet: a separate lobby place that teleports groups into match servers
+  (needs the game published with two places). Each server runs its own rounds instead.
+- Tests: `luau tests/match_test.luau` (pacts, Parasites, rafts and launches at allies,
+  bot answers, allied bots, every win rule, auto-spawn).
