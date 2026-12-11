@@ -2685,3 +2685,45 @@ RunService.RenderStepped:Connect(function(dt: number)
 	end
 end)
 end)()
+
+
+----------------------------------------------------------------------------
+-- Debug panel (Roblox Studio only; the server also ignores it on live
+-- servers): unlimited spores / nutrients for testing.
+;(function()
+	if not RunService:IsStudio() or CFG.DebugTools == false then
+		return
+	end
+	local panel = Instance.new("Frame")
+	panel.Name = "Debug"
+	panel.AnchorPoint = Vector2.new(0, 1)
+	panel.Position = UDim2.new(0, MARGIN, 1, -MARGIN)
+	panel.Size = UDim2.fromOffset(0, 0)
+	panel.AutomaticSize = Enum.AutomaticSize.XY
+	stylePanel(panel)
+	panel.Active = true
+	panel.Parent = gui
+	scaled(panel)
+	padding(panel, 8, 6)
+	listLayout(panel, Enum.FillDirection.Vertical, 4)
+	local cap = makeLabel("Caption", panel)
+	cap.Size = UDim2.fromOffset(150, 14)
+	cap.TextSize = 11
+	cap.TextColor3 = DANGER
+	cap.TextXAlignment = Enum.TextXAlignment.Left
+	cap.Text = "DEBUG (STUDIO ONLY)"
+	cap.LayoutOrder = 0
+	for which, label in { "UNLIMITED SPORES", "UNLIMITED NUTRIENTS" } do
+		local on = false
+		local b = toggleButton("Debug" .. which, panel, Vector2.new(190, 28), label .. ": OFF", nil)
+		b.TextSize = 12
+		b.LayoutOrder = which
+		styleToggle(b, false)
+		b.MouseButton1Click:Connect(function()
+			on = not on
+			Action:FireServer("debug", which, if on then 1 else 0)
+			styleToggle(b, on)
+			b.Text = label .. (if on then ": ON" else ": OFF")
+		end)
+	end
+end)()

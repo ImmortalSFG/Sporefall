@@ -28,6 +28,8 @@ local labels = Labels.new(sim)
 
 -- The match stays frozen (bots placed but idle) until a human plants a colony.
 local started = false
+local debugSpores: { [number]: boolean } = {}
+local debugNutrients: { [number]: boolean } = {}
 
 ----------------------------------------------------------------------------
 -- Remotes
@@ -125,6 +127,8 @@ local function releaseId(plr: Player)
 	end
 	idOf[plr] = nil
 	playerOfId[id] = nil
+	debugSpores[id] = nil
+	debugNutrients[id] = nil
 	sim:removePlayer(id)
 	broadcastNames()
 end
@@ -178,6 +182,14 @@ local gameSpeed = if Sim.isValidSpeed(Config, Config.DefaultSpeed) then Config.D
 Action.OnServerEvent:Connect(function(plr: Player, kind: any, tileIndex: any, share: any)
 	local id = idOf[plr]
 	if not id then
+		return
+	end
+	if kind == "debug" then
+		-- Action("debug", which, on): Studio-only test cheats. Ignored on live servers.
+		if RunService:IsStudio() and Config.DebugTools ~= false and (tileIndex == 1 or tileIndex == 2) then
+			local t = if tileIndex == 1 then debugSpores else debugNutrients
+			t[id] = if share == 1 then true else nil
+		end
 		return
 	end
 	if kind == "speed" then
@@ -294,7 +306,25 @@ local function sendStats()
 	end
 end
 
+-- Studio-only cheats (see Action "debug"): colonies that never run out.
+local DEBUG_AMOUNT = 1e6
+local function applyDebug()
+	for id in debugSpores do
+		local p = sim.players[id]
+		if p then
+			p.spores = math.max(p.spores, DEBUG_AMOUNT)
+		end
+	end
+	for id in debugNutrients do
+		local p = sim.players[id]
+		if p then
+			p.nutrients = math.max(p.nutrients, DEBUG_AMOUNT)
+		end
+	end
+end
+
 local function step()
+	applyDebug()
 	local actions = queue
 	queue = {}
 	for _, a in actions do
