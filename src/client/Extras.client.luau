@@ -5,7 +5,7 @@
 -- through MapBridge and talks to the server through the Ships / Shots /
 -- Hyphae / Alert / Emote / Mode remotes (see src/server/ExtrasServer.luau).
 --
--- Controls: the ACTIONS panel on the right edge. G opens emotes and quick
+-- Controls: the ACTIONS panel on the left edge. G opens emotes and quick
 -- chat. B grows a Sporeship. Click one of your ships, then click water to
 -- send it there (Esc or right click lets go of it).
 
@@ -577,7 +577,7 @@ hook("Emote", function(m: any)
 		Bubbles.add(m.from, line, colonyColor(m.from))
 		if Feed.holder then
 			local l = label(Feed.holder, nameOf(m.from) .. ": " .. line, 13, colonyColor(m.from))
-			l.TextXAlignment = Enum.TextXAlignment.Right
+			l.TextXAlignment = Enum.TextXAlignment.Left
 			l.TextWrapped = true
 			task.delay(8, function()
 				l:Destroy()
@@ -590,7 +590,7 @@ hook("Emote", function(m: any)
 end)
 
 ----------------------------------------------------------------------------
--- ACTIONS panel (right edge)
+-- ACTIONS panel (left edge)
 
 local gui = Instance.new("ScreenGui")
 gui.Name = "SporefallExtrasGui"
@@ -614,17 +614,26 @@ do
 		workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(rescale)
 	end
 
+	-- One scaled holder on the left edge, under the colony panel and its
+	-- SYMBIOSIS / FLAG buttons and above the Studio debug panel (the right
+	-- side holds the leaderboard, pact requests and weapons). The ACTIONS
+	-- panel sits at its left; the chat picker and feed open beside it.
+	local holder = Instance.new("Frame")
+	holder.Name = "ExtrasHolder"
+	holder.BackgroundTransparency = 1
+	holder.Position = UDim2.new(0, 12, 0.47, 0)
+	holder.Size = UDim2.fromOffset(460, 10)
+	holder.Parent = gui
 	local panel = Instance.new("Frame")
 	panel.Name = "Actions"
-	panel.AnchorPoint = Vector2.new(1, 0.5)
-	panel.Position = UDim2.new(1, -12, 0.5, 0)
+	panel.Position = UDim2.fromOffset(0, 0)
 	panel.Size = UDim2.fromOffset(170, 0)
 	panel.AutomaticSize = Enum.AutomaticSize.Y
 	panel.BackgroundColor3 = T.panel
 	panel.BackgroundTransparency = T.panelT
 	corner(panel, 8)
 	stroke(panel, T.accent, 1.5)
-	scale.Parent = panel
+	scale.Parent = holder
 	local pad = Instance.new("UIPadding")
 	for _, k in { "PaddingTop", "PaddingBottom", "PaddingLeft", "PaddingRight" } do
 		(pad :: any)[k] = UDim.new(0, 8)
@@ -634,7 +643,7 @@ do
 	list.Padding = UDim.new(0, 6)
 	list.SortOrder = Enum.SortOrder.LayoutOrder
 	list.Parent = panel
-	panel.Parent = gui
+	panel.Parent = holder
 	UI.panel = panel
 
 	local title = label(panel, "ACTIONS", 16, T.accent)
@@ -701,25 +710,23 @@ do
 		Action:FireServer("mode", S.mode % #modes + 1)
 	end)
 
-	-- Quick chat feed, above the panel
+	-- Quick chat feed
 	local feed = Instance.new("Frame")
 	feed.Name = "ChatFeed"
-	feed.AnchorPoint = Vector2.new(1, 1)
-	feed.Position = UDim2.new(1, -12, 0.5, -170)
+	feed.Position = UDim2.fromOffset(180, 0) -- beside the panel (the picker covers it while open)
 	feed.Size = UDim2.fromOffset(260, 160)
 	feed.BackgroundTransparency = 1
 	local fl = Instance.new("UIListLayout")
-	fl.VerticalAlignment = Enum.VerticalAlignment.Bottom
+	fl.VerticalAlignment = Enum.VerticalAlignment.Top
 	fl.SortOrder = Enum.SortOrder.LayoutOrder
 	fl.Parent = feed
-	feed.Parent = gui
+	feed.Parent = holder
 	Feed.holder = feed
 
 	-- Emote / chat picker
 	local pick = Instance.new("Frame")
 	pick.Name = "ChatPicker"
-	pick.AnchorPoint = Vector2.new(1, 0.5)
-	pick.Position = UDim2.new(1, -200, 0.5, 0)
+	pick.Position = UDim2.fromOffset(180, 0)
 	pick.Size = UDim2.fromOffset(240, 0)
 	pick.AutomaticSize = Enum.AutomaticSize.Y
 	pick.BackgroundColor3 = T.panel
@@ -727,12 +734,6 @@ do
 	pick.Visible = false
 	corner(pick, 8)
 	stroke(pick, T.accent, 1.5)
-	local ps = Instance.new("UIScale")
-	ps.Parent = pick
-	scale:GetPropertyChangedSignal("Scale"):Connect(function()
-		ps.Scale = scale.Scale
-	end)
-	ps.Scale = scale.Scale
 	local pp = Instance.new("UIPadding")
 	for _, k in { "PaddingTop", "PaddingBottom", "PaddingLeft", "PaddingRight" } do
 		(pp :: any)[k] = UDim.new(0, 8)
@@ -742,7 +743,7 @@ do
 	pl.Padding = UDim.new(0, 6)
 	pl.SortOrder = Enum.SortOrder.LayoutOrder
 	pl.Parent = pick
-	pick.Parent = gui
+	pick.Parent = holder
 	UI.pick = pick
 	label(pick, "EMOTES (OVER YOUR COLONY)", 12, T.muted).LayoutOrder = 1
 	local grid = Instance.new("Frame")
