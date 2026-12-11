@@ -83,13 +83,65 @@ local function addStroke(parent: Instance, color: Color3, thickness: number): UI
 	return s
 end
 
--- Dark translucent navy panel with a thin neon cyan outline.
+-- Dark translucent navy-to-violet panel with a cyan-to-magenta neon outline.
+-- Panels fade in whenever they are shown.
 local function stylePanel(f: GuiObject)
-	f.BackgroundColor3 = PANEL
+	f.BackgroundColor3 = Color3.new(1, 1, 1)
 	f.BackgroundTransparency = Config.UiPanelTransparency
 	f.BorderSizePixel = 0
-	addCorner(f, 6)
-	addStroke(f, ACCENT, 1.5)
+	addCorner(f, 8)
+	local bg = Instance.new("UIGradient")
+	bg.Color = ColorSequence.new(rgb(Config.UiPanelColor), Color3.fromRGB(28, 10, 52))
+	bg.Rotation = 90
+	bg.Parent = f
+	local st = addStroke(f, Color3.new(1, 1, 1), 1.5)
+	local sg = Instance.new("UIGradient")
+	sg.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, ACCENT),
+		ColorSequenceKeypoint.new(0.55, Color3.fromRGB(120, 140, 255)),
+		ColorSequenceKeypoint.new(1, Color3.fromRGB(230, 80, 255)),
+	})
+	sg.Rotation = 35
+	sg.Parent = st
+	local base = f.BackgroundTransparency
+	f:GetPropertyChangedSignal("Visible"):Connect(function()
+		if f.Visible then
+			local TweenService = game:GetService("TweenService")
+			local info = TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+			f.BackgroundTransparency = 1
+			st.Transparency = 1
+			TweenService:Create(f, info, { BackgroundTransparency = base }):Play()
+			TweenService:Create(st, info, { Transparency = 0 }):Play()
+		end
+	end)
+end
+
+-- Hover and press feel for any button: brighter outline on hover, a quick
+-- squash on press.
+local function animateButton(b: GuiButton, stroke: UIStroke?)
+	local TweenService = game:GetService("TweenService")
+	local sc = Instance.new("UIScale")
+	sc.Parent = b
+	local fast = TweenInfo.new(0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+	local base = if stroke then stroke.Thickness else 1
+	b.MouseEnter:Connect(function()
+		TweenService:Create(sc, fast, { Scale = 1.06 }):Play()
+		if stroke then
+			TweenService:Create(stroke, fast, { Thickness = base + 1 }):Play()
+		end
+	end)
+	b.MouseLeave:Connect(function()
+		TweenService:Create(sc, fast, { Scale = 1 }):Play()
+		if stroke then
+			TweenService:Create(stroke, fast, { Thickness = base }):Play()
+		end
+	end)
+	b.MouseButton1Down:Connect(function()
+		TweenService:Create(sc, TweenInfo.new(0.06), { Scale = 0.94 }):Play()
+	end)
+	b.MouseButton1Up:Connect(function()
+		TweenService:Create(sc, TweenInfo.new(0.2, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1.06 }):Play()
+	end)
 end
 
 local function makeLabel(name: string, parent: Instance): TextLabel
@@ -689,8 +741,8 @@ local function toggleButton(name: string, parent: Instance, size: Vector2, label
 	b.TextStrokeColor3 = TEXT_STROKE
 	b.Text = label
 	b.Parent = parent
-	addCorner(b, 4)
-	addStroke(b, ACCENT, 1)
+	addCorner(b, 6)
+	animateButton(b, addStroke(b, ACCENT, 1))
 	if key then
 		b.TextYAlignment = Enum.TextYAlignment.Top
 		local p = Instance.new("UIPadding")
@@ -728,8 +780,10 @@ hint.TextSize = 16
 hint.Text = if myId then "CLICK LAND TO PLANT YOUR COLONY" else "SERVER FULL - SPECTATING"
 
 ----------------------------------------------------------------------------
--- Colony panel, top-left: who you are, spores (big), the spore bar with the
--- optimal band, spores per second, then tiles / nutrients / spreading.
+-- Colony panel, top-left (compact): your name, then SPORES and NUTRIENTS side
+-- by side as the two big numbers with their per-second rates, the spore bar
+-- with the optimal band, one advice line and a small tiles / spreading line.
+-- MatchUI's SYMBIOSIS / FLAG buttons stack right under it.
 
 local PANEL_W = 320
 local colonyPanel = Instance.new("Frame")
@@ -741,130 +795,163 @@ stylePanel(colonyPanel)
 colonyPanel.Active = true -- clicks on the HUD do not reach the map
 colonyPanel.Parent = gui
 scaled(colonyPanel)
-padding(colonyPanel, 14, 12)
+padding(colonyPanel, 12, 10)
 listLayout(colonyPanel, Enum.FillDirection.Vertical, 4)
 
-local whoCaption = text("WhoCaption", colonyPanel, 12, MUTED, 14)
-whoCaption.Text = if myId then "YOUR COLONY" else "SPECTATING"
-whoCaption.LayoutOrder = 1
+local sporesBig: TextLabel, capLabel: TextLabel, sporeFill: Frame, fightFill: Frame, marker: Frame
+local rateLabel: TextLabel, rateHint: TextLabel, tilesValue: TextLabel, nutrientsValue: TextLabel
+local spreadingValue: TextLabel, nutrientRateLabel: TextLabel
+do
+	local head = blank("Head", colonyPanel)
+	head.Size = UDim2.new(1, 0, 0, 22)
+	head.LayoutOrder = 1
+	local whoName = text("Who", head, 19, rgb(Config.LocalPlayerColor), 22)
+	whoName.Size = UDim2.new(1, -90, 0, 22)
+	whoName.TextTruncate = Enum.TextTruncate.AtEnd
+	whoName.Text = string.upper(localPlayer.Name)
+	local whoCaption = text("WhoCaption", head, 11, MUTED, 22)
+	whoCaption.TextXAlignment = Enum.TextXAlignment.Right
+	whoCaption.Text = if myId then "YOUR COLONY" else "SPECTATING"
 
-local whoName = text("Who", colonyPanel, 20, rgb(Config.LocalPlayerColor), 22)
-whoName.TextTruncate = Enum.TextTruncate.AtEnd
-whoName.Text = string.upper(localPlayer.Name)
-whoName.LayoutOrder = 2
+	-- The two resources, side by side: spores (white) | nutrients (gold).
+	local res = blank("Resources", colonyPanel)
+	res.Size = UDim2.new(1, 0, 0, 62)
+	res.LayoutOrder = 2
+	local function resource(name: string, caption: string, color: Color3, x: number): (TextLabel, TextLabel)
+		local box = Instance.new("Frame")
+		box.Name = name
+		box.Position = UDim2.new(x, if x > 0 then 4 else 0, 0, 0)
+		box.Size = UDim2.new(0.5, -4, 1, 0)
+		box.BackgroundColor3 = Color3.new(0, 0, 0)
+		box.BackgroundTransparency = 0.55
+		box.BorderSizePixel = 0
+		box.Parent = res
+		addCorner(box, 6)
+		addStroke(box, color, 1).Transparency = 0.55
+		local cap = text("Caption", box, 11, color, 14)
+		cap.Position = UDim2.fromOffset(8, 3)
+		cap.Size = UDim2.new(1, -16, 0, 14)
+		cap.Text = caption
+		local big = text("Value", box, 28, color, 28)
+		big.Position = UDim2.fromOffset(8, 16)
+		big.Size = UDim2.new(1, -16, 0, 28)
+		big.TextScaled = false
+		big.TextTruncate = Enum.TextTruncate.AtEnd
+		big.Text = "-"
+		local rate = text("Rate", box, 13, GOOD, 14)
+		rate.Position = UDim2.fromOffset(8, 44)
+		rate.Size = UDim2.new(1, -16, 0, 14)
+		rate.Text = "+0.0/s"
+		return big, rate
+	end
+	sporesBig, rateLabel = resource("Spores", "SPORES", TEXT, 0)
+	nutrientsValue, nutrientRateLabel = resource("Nutrients", "NUTRIENTS", GOLD, 0.5)
 
-local sporeHead = blank("SporeHead", colonyPanel)
-sporeHead.Size = UDim2.new(1, 0, 0, 16)
-sporeHead.LayoutOrder = 3
-local sporeCaption = text("Caption", sporeHead, 13, MUTED, 16)
-sporeCaption.Text = "SPORES"
-local capLabel = text("Cap", sporeHead, 13, MUTED, 16)
-capLabel.TextXAlignment = Enum.TextXAlignment.Right
-capLabel.Text = "CAP -"
+	-- Spore bar: fill = spores / cap, the optimal band in green, a bright marker at the fill.
+	local barHolder = blank("SporeBar", colonyPanel)
+	barHolder.Size = UDim2.new(1, 0, 0, 26)
+	barHolder.LayoutOrder = 3
+	capLabel = text("Cap", barHolder, 11, MUTED, 12)
+	capLabel.Position = UDim2.fromOffset(0, 14)
+	capLabel.TextXAlignment = Enum.TextXAlignment.Right
+	capLabel.Text = "CAP -"
 
-local sporesBig = text("Spores", colonyPanel, 40, TEXT, 40)
-sporesBig.Text = "-"
-sporesBig.LayoutOrder = 4
+	local sporeBar = Instance.new("Frame")
+	sporeBar.Name = "Bar"
+	sporeBar.Position = UDim2.fromOffset(0, 2)
+	sporeBar.Size = UDim2.new(1, 0, 0, 10)
+	sporeBar.BackgroundColor3 = BAR_BG
+	sporeBar.BorderSizePixel = 0
+	sporeBar.Parent = barHolder
+	addCorner(sporeBar, 3)
+	addStroke(sporeBar, ACCENT, 1).Transparency = 0.5
 
--- Spore bar: fill = spores / cap, the optimal band in green, a bright marker at the fill.
-local barHolder = blank("SporeBar", colonyPanel)
-barHolder.Size = UDim2.new(1, 0, 0, 32)
-barHolder.LayoutOrder = 5
+	sporeFill = Instance.new("Frame")
+	sporeFill.Name = "Fill"
+	sporeFill.Size = UDim2.fromScale(0, 1)
+	sporeFill.BackgroundColor3 = ACCENT
+	sporeFill.BackgroundTransparency = 0.35
+	sporeFill.BorderSizePixel = 0
+	sporeFill.ZIndex = 1
+	sporeFill.Parent = sporeBar
+	addCorner(sporeFill, 3)
 
-local sporeBar = Instance.new("Frame")
-sporeBar.Name = "Bar"
-sporeBar.Position = UDim2.fromOffset(0, 4)
-sporeBar.Size = UDim2.new(1, 0, 0, 14)
-sporeBar.BackgroundColor3 = BAR_BG
-sporeBar.BorderSizePixel = 0
-sporeBar.Parent = barHolder
-addCorner(sporeBar, 3)
-addStroke(sporeBar, ACCENT, 1).Transparency = 0.5
+	-- Spores out fighting: a translucent blue stretch right after your home spores.
+	fightFill = Instance.new("Frame")
+	fightFill.Name = "Fighting"
+	fightFill.Size = UDim2.fromScale(0, 1)
+	fightFill.BackgroundColor3 = Color3.fromRGB(70, 140, 255)
+	fightFill.BackgroundTransparency = 0.6
+	fightFill.BorderSizePixel = 0
+	fightFill.ZIndex = 1
+	fightFill.Parent = sporeBar
 
-local sporeFill = Instance.new("Frame")
-sporeFill.Name = "Fill"
-sporeFill.Size = UDim2.fromScale(0, 1)
-sporeFill.BackgroundColor3 = ACCENT
-sporeFill.BackgroundTransparency = 0.35
-sporeFill.BorderSizePixel = 0
-sporeFill.ZIndex = 1
-sporeFill.Parent = sporeBar
-addCorner(sporeFill, 3)
+	local band = Instance.new("Frame")
+	band.Name = "OptimalBand"
+	band.Position = UDim2.fromScale(OPT_LOW, 0)
+	band.Size = UDim2.fromScale(OPT_HIGH - OPT_LOW, 1)
+	band.BackgroundColor3 = GOOD
+	band.BackgroundTransparency = 0.6
+	band.BorderSizePixel = 0
+	band.ZIndex = 2
+	band.Parent = sporeBar
+	addStroke(band, GOOD, 1).Transparency = 0.2
 
--- Spores out fighting: a translucent blue stretch right after your home spores.
-local fightFill = Instance.new("Frame")
-fightFill.Name = "Fighting"
-fightFill.Position = UDim2.fromScale(0, 0)
-fightFill.Size = UDim2.fromScale(0, 1)
-fightFill.BackgroundColor3 = Color3.fromRGB(70, 140, 255)
-fightFill.BackgroundTransparency = 0.6
-fightFill.BorderSizePixel = 0
-fightFill.ZIndex = 1
-fightFill.Parent = sporeBar
+	marker = Instance.new("Frame")
+	marker.Name = "Marker"
+	marker.AnchorPoint = Vector2.new(0.5, 0.5)
+	marker.Position = UDim2.fromScale(0, 0.5)
+	marker.Size = UDim2.new(0, 3, 1, 6)
+	marker.BackgroundColor3 = TEXT
+	marker.BorderSizePixel = 0
+	marker.ZIndex = 3
+	marker.Parent = sporeBar
 
-local band = Instance.new("Frame")
-band.Name = "OptimalBand"
-band.Position = UDim2.fromScale(OPT_LOW, 0)
-band.Size = UDim2.fromScale(OPT_HIGH - OPT_LOW, 1)
-band.BackgroundColor3 = GOOD
-band.BackgroundTransparency = 0.6
-band.BorderSizePixel = 0
-band.ZIndex = 2
-band.Parent = sporeBar
-addStroke(band, GOOD, 1).Transparency = 0.2
+	local bandLabel = makeLabel("OptimalLabel", barHolder)
+	bandLabel.AnchorPoint = Vector2.new(0.5, 0)
+	bandLabel.Position = UDim2.new((OPT_LOW + OPT_HIGH) / 2, 0, 0, 14)
+	bandLabel.Size = UDim2.fromOffset(80, 11)
+	bandLabel.TextSize = 10
+	bandLabel.TextColor3 = GOOD
+	bandLabel.Text = "OPTIMAL"
 
-local marker = Instance.new("Frame")
-marker.Name = "Marker"
-marker.AnchorPoint = Vector2.new(0.5, 0.5)
-marker.Position = UDim2.fromScale(0, 0.5)
-marker.Size = UDim2.new(0, 3, 1, 8)
-marker.BackgroundColor3 = TEXT
-marker.BorderSizePixel = 0
-marker.ZIndex = 3
-marker.Parent = sporeBar
+	rateHint = text("SporeHint", colonyPanel, 12, MUTED, 14)
+	rateHint.TextTruncate = Enum.TextTruncate.AtEnd
+	rateHint.Text = "Plant your colony to start growing"
+	rateHint.LayoutOrder = 4
 
-local bandLabel = makeLabel("OptimalLabel", barHolder)
-bandLabel.AnchorPoint = Vector2.new(0.5, 0)
-bandLabel.Position = UDim2.new((OPT_LOW + OPT_HIGH) / 2, 0, 0, 20)
-bandLabel.Size = UDim2.fromOffset(80, 11)
-bandLabel.TextSize = 10
-bandLabel.TextColor3 = GOOD
-bandLabel.Text = "OPTIMAL"
+	local stats = blank("Stats", colonyPanel)
+	stats.Size = UDim2.new(1, 0, 0, 16)
+	stats.LayoutOrder = 5
+	tilesValue = text("Tiles", stats, 13, TEXT, 16)
+	tilesValue.Size = UDim2.new(0.5, 0, 0, 16)
+	tilesValue.RichText = true
+	spreadingValue = text("Spreading", stats, 13, TEXT, 16)
+	spreadingValue.Position = UDim2.fromScale(0.5, 0)
+	spreadingValue.Size = UDim2.new(0.5, 0, 0, 16)
+	spreadingValue.TextXAlignment = Enum.TextXAlignment.Right
+	spreadingValue.RichText = true
 
-local rateLabel = text("SporeRate", colonyPanel, 26, GOOD, 28)
-rateLabel.Text = "+0.0 spores/s"
-rateLabel.LayoutOrder = 6
-
-local rateHint = text("SporeHint", colonyPanel, 12, MUTED, 0)
-rateHint.AutomaticSize = Enum.AutomaticSize.Y
-rateHint.TextWrapped = true
-rateHint.Text = "Plant your colony to start growing"
-rateHint.LayoutOrder = 7
-
-local divider = Instance.new("Frame")
-divider.Name = "Divider"
-divider.Size = UDim2.new(1, 0, 0, 1)
-divider.BackgroundColor3 = ACCENT
-divider.BackgroundTransparency = 0.6
-divider.BorderSizePixel = 0
-divider.LayoutOrder = 8
-divider.Parent = colonyPanel
-
-local function statRow(name: string, order: number, color: Color3): TextLabel
-	local row = blank(name, colonyPanel)
-	row.Size = UDim2.new(1, 0, 0, 24)
-	row.LayoutOrder = order
-	local cap = text("Caption", row, 14, MUTED, 24)
-	cap.Text = string.upper(name)
-	local v = text("Value", row, 20, color, 24)
-	v.TextXAlignment = Enum.TextXAlignment.Right
-	v.RichText = true
-	v.Text = "0"
-	return v
+	-- The big numbers count smoothly toward the latest values; nutrients
+	-- flash brighter while they go up.
+	local shownS, shownN = 0, 0
+	local nutrientsLabel = nutrientsValue
+	RunService.RenderStepped:Connect(function(dt)
+		local ts = colonyPanel:GetAttribute("Spores")
+		local tn = colonyPanel:GetAttribute("Nutrients")
+		local k = 1 - math.exp(-dt * 12)
+		if type(ts) == "number" then
+			shownS = if math.abs(ts - shownS) < 1 then ts else shownS + (ts - shownS) * k
+			sporesBig.Text = fmtInt(math.floor(shownS + 0.5))
+		end
+		if type(tn) == "number" then
+			local rising = tn - shownN > math.max(50, math.abs(tn) * 0.02) -- a big jump (trade, capture)
+			shownN = if math.abs(tn - shownN) < 1 then tn else shownN + (tn - shownN) * k
+			nutrientsLabel.Text = fmtInt(math.floor(shownN))
+			nutrientsLabel.TextColor3 = nutrientsLabel.TextColor3:Lerp(if rising then Color3.fromRGB(255, 245, 170) else GOLD, k)
+		end
+	end)
 end
-local tilesValue = statRow("Tiles", 9, TEXT)
-local nutrientsValue = statRow("Nutrients", 10, GOLD)
-local spreadingValue = statRow("Spreading", 11, TEXT)
 
 ----------------------------------------------------------------------------
 -- Right column, top-right: speed buttons, then the leaderboard.
@@ -1171,34 +1258,136 @@ dockSep.BorderSizePixel = 0
 dockSep.LayoutOrder = 2
 dockSep.Parent = dock
 
-local sendRow = dockSection("Send", "SEND SPORES", 3)
+local sendRow = dockSection("Send", "SEND SPORES  (6-9 PRESETS)", 3)
 
 local share = Config.DefaultSend
-local presetButtons: { TextButton } = {}
+-- Send slider: drag (or click) anywhere on the track to pick 1-100%; the
+-- 6-9 keys jump to the presets, marked as ticks on the track.
+local selectPreset: (k: number) -> ()
+do
+	local W, H = 300, 46
+	local holder = blank("SendSlider", sendRow)
+	holder.Size = UDim2.fromOffset(W, H)
+	holder.LayoutOrder = 1
 
-local function refreshButtons()
-	for k, b in presetButtons do
-		styleToggle(b, math.abs(Config.SendPresets[k] - share) < 1e-6)
+	local value = makeLabel("Value", holder)
+	value.Size = UDim2.fromOffset(70, 22)
+	value.TextSize = 22
+	value.TextColor3 = ACCENT
+	value.TextXAlignment = Enum.TextXAlignment.Left
+
+	local amount = makeLabel("Amount", holder)
+	amount.Position = UDim2.fromOffset(70, 2)
+	amount.Size = UDim2.new(1, -70, 0, 20)
+	amount.TextSize = 13
+	amount.TextColor3 = MUTED
+	amount.TextXAlignment = Enum.TextXAlignment.Right
+
+	local track = Instance.new("TextButton")
+	track.Name = "Track"
+	track.Text = ""
+	track.AutoButtonColor = false
+	track.Position = UDim2.fromOffset(0, 28)
+	track.Size = UDim2.new(1, 0, 0, 10)
+	track.BackgroundColor3 = BAR_BG
+	track.BorderSizePixel = 0
+	track.Parent = holder
+	addCorner(track, 5)
+	addStroke(track, ACCENT, 1).Transparency = 0.5
+
+	local fill = Instance.new("Frame")
+	fill.Name = "Fill"
+	fill.Size = UDim2.fromScale(share, 1)
+	fill.BackgroundColor3 = Color3.new(1, 1, 1)
+	fill.BorderSizePixel = 0
+	fill.Parent = track
+	addCorner(fill, 5)
+	local grad = Instance.new("UIGradient")
+	grad.Color = ColorSequence.new(Color3.fromRGB(60, 200, 255), Color3.fromRGB(190, 90, 255))
+	grad.Parent = fill
+
+	for _, v in Config.SendPresets do
+		local t = Instance.new("Frame")
+		t.Name = "Tick"
+		t.AnchorPoint = Vector2.new(0.5, 0)
+		t.Position = UDim2.new(v, 0, 1, 2)
+		t.Size = UDim2.fromOffset(2, 5)
+		t.BackgroundColor3 = MUTED
+		t.BorderSizePixel = 0
+		t.Parent = track
 	end
-end
 
-local function selectPreset(k: number)
-	local v = Config.SendPresets[k]
-	if v then
-		share = v
-		refreshButtons()
+	local knob = Instance.new("Frame")
+	knob.Name = "Knob"
+	knob.AnchorPoint = Vector2.new(0.5, 0.5)
+	knob.Position = UDim2.fromScale(share, 0.5)
+	knob.Size = UDim2.fromOffset(18, 18)
+	knob.BackgroundColor3 = TEXT
+	knob.BorderSizePixel = 0
+	knob.ZIndex = 3
+	knob.Parent = track
+	addCorner(knob, 9)
+	local knobStroke = addStroke(knob, ACCENT, 2)
+
+	local shown = share
+	local lastSpores = 0
+	local function render()
+		value.Text = string.format("%d%%", math.floor(share * 100 + 0.5))
+		amount.Text = if lastSpores > 0 then fmtInt(math.floor(lastSpores * share)) .. " SPORES PER CLICK" else "OF YOUR SPORES"
 	end
-end
-
-for k, v in Config.SendPresets do
-	local b = toggleButton("Send" .. k, sendRow, Vector2.new(70, 46), string.format("%d%%", math.floor(v * 100 + 0.5)), tostring(k + 5))
-	b.LayoutOrder = k
-	b.Activated:Connect(function()
-		selectPreset(k)
+	-- The fill and knob glide to the new value.
+	RunService.RenderStepped:Connect(function(dt)
+		if math.abs(shown - share) > 1e-4 then
+			shown += (share - shown) * (1 - math.exp(-dt * 18))
+			fill.Size = UDim2.fromScale(shown, 1)
+			knob.Position = UDim2.fromScale(shown, 0.5)
+		end
 	end)
-	presetButtons[k] = b
+	holder:SetAttribute("Spores", 0)
+	holder:GetAttributeChangedSignal("Spores"):Connect(function()
+		lastSpores = holder:GetAttribute("Spores") :: number? or 0
+		render()
+	end)
+
+	local function setShare(v: number)
+		share = math.clamp(math.floor(v * 100 + 0.5) / 100, 0.01, 1)
+		render()
+	end
+	local dragging = false
+	local function fromX(x: number)
+		local w = track.AbsoluteSize.X
+		if w > 0 then
+			setShare((x - track.AbsolutePosition.X) / w)
+		end
+	end
+	track.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			knob.Size = UDim2.fromOffset(22, 22)
+			knobStroke.Thickness = 3
+			fromX(input.Position.X)
+		end
+	end)
+	UserInputService.InputChanged:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			fromX(input.Position.X)
+		end
+	end)
+	UserInputService.InputEnded:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+			dragging = false
+			knob.Size = UDim2.fromOffset(18, 18)
+			knobStroke.Thickness = 2
+		end
+	end)
+	selectPreset = function(k: number)
+		local v = Config.SendPresets[k]
+		if v then
+			setShare(v)
+		end
+	end
+	render()
 end
-refreshButtons()
 
 ----------------------------------------------------------------------------
 -- Growths (phase 3): buildings on your own tiles, paid for with nutrients.
@@ -1394,8 +1583,9 @@ for k, kind in GROWTH_ORDER do
 	b.BorderSizePixel = 0
 	b.Text = ""
 	b.Parent = growRow
-	addCorner(b, 4)
+	addCorner(b, 6)
 	local stroke = addStroke(b, ACCENT, 1)
+	animateButton(b, stroke)
 
 	local iconHolder = Instance.new("Frame")
 	iconHolder.Name = "Icon"
@@ -1581,7 +1771,8 @@ StatsEvent.OnClientEvent:Connect(
 		-- Spores, bar and growth advice.
 		local fill = if cap > 0 then math.clamp(spores / cap, 0, 1) else 0
 		local color, advice = growthAdvice(fill)
-		sporesBig.Text = fmtInt(spores)
+		colonyPanel:SetAttribute("Spores", spores)
+		;(sendRow:FindFirstChild("SendSlider") :: any):SetAttribute("Spores", spores)
 		capLabel.Text = if cap > 0 then string.format("%d%% OF %s", math.floor(fill * 100 + 0.5), fmtInt(cap)) else "CAP -"
 		sporeFill.Size = UDim2.fromScale(fill, 1)
 		local fightShare = if cap > 0 then math.clamp(num(inFlightArg) / cap, 0, 1 - fill) else 0
@@ -1593,19 +1784,18 @@ StatsEvent.OnClientEvent:Connect(
 		marker.Position = UDim2.fromScale(fill, 0.5)
 		marker.BackgroundColor3 = if color == GOOD then TEXT else color
 		local live = spawned and alive
-		rateLabel.Text = fmtRate(if live then sporeRate else 0) .. " spores/s"
+		rateLabel.Text = fmtRate(if live then sporeRate else 0) .. "/s"
 		rateLabel.TextColor3 = if live then color else MUTED
 		rateHint.Text = advice
 		rateHint.TextColor3 = color
 
-		tilesValue.Text = fmtInt(num(tilesArg))
-		nutrientsValue.Text = string.format(
-			'%s  <font color="%s">%s/s</font>',
-			fmtInt(math.floor(n)),
-			hex(GOOD),
-			fmtRate(if live then nutrientRate else 0)
-		)
-		spreadingValue.Text = fmtInt(num(inFlightArg))
+		local muted = hex(MUTED)
+		tilesValue.Text = string.format('<font color="%s">TILES</font> %s', muted, fmtInt(num(tilesArg)))
+		colonyPanel:SetAttribute("Nutrients", n)
+		local nr = if live then nutrientRate else 0
+		nutrientRateLabel.Text = fmtRate(nr) .. "/s"
+		nutrientRateLabel.TextColor3 = if nr >= 0 then GOOD else DANGER
+		spreadingValue.Text = string.format('<font color="%s">SPREADING</font> %s', muted, fmtInt(num(inFlightArg)))
 		setNutrients(n)
 
 		if colonies ~= nil then -- the server sends the board about once a second; keep the last one between
@@ -1620,10 +1810,10 @@ StatsEvent.OnClientEvent:Connect(
 		if not myId then
 			return
 		elseif spawned and not alive then
-			hint.Text = "YOUR COLONY WAS WIPED OUT"
+			hint.Text = "WIPED OUT - CLICK OPEN LAND TO REPLANT"
 			hint.TextColor3 = DANGER
 		elseif spawned then
-			hint.Text = "CLICK A NEIGHBOUR TO SPREAD"
+			hint.Text = "LEFT CLICK: ATTACK  -  RIGHT CLICK: ACTIONS"
 			hint.TextColor3 = TEXT
 		else
 			hint.Text = "CLICK LAND TO PLANT YOUR COLONY"
@@ -2187,11 +2377,18 @@ end
 local weaponClickHook: ((number) -> boolean)? = nil
 
 local function onClick()
-	if not myId or (spawned and not alive) then
+	if not myId then
 		return
 	end
 	local i = tileUnderMouse()
 	if not i then
+		return
+	end
+	if spawned and not alive then
+		-- Wiped out: a click on open land replants your colony there.
+		if ownerAt(i) == NEUTRAL then
+			Action:FireServer("respawn", i, 0)
+		end
 		return
 	end
 	if weaponClickHook and weaponClickHook(i) then
@@ -2203,10 +2400,16 @@ local function onClick()
 	end
 	local me = myId :: number
 	local o = ownerAt(i)
-	if o ~= WATER and o ~= NEUTRAL and o ~= WITHERED then
-		-- The match UI shows this colony's info panel.
+	local allyList = localPlayer:GetAttribute("SporefallAllies")
+	local isAlly = type(allyList) == "string" and string.find("," .. allyList .. ",", "," .. o .. ",", 1, true) ~= nil
+	if o ~= WATER and o ~= NEUTRAL and o ~= WITHERED and (o == me or isAlly or not spawned) then
+		-- Yourself, an ally, or anyone before you plant: the match UI shows
+		-- the colony's info panel. (Right click opens the action menu.)
 		localPlayer:SetAttribute("SporefallSelected", o)
 		localPlayer:SetAttribute("SporefallSelectedAt", os.clock())
+		if isAlly then
+			return
+		end
 	end
 	if not spawned or (startedClock == nil and o == NEUTRAL) then
 		-- Before the match starts (germination) a click on open land moves your colony.
@@ -2216,11 +2419,6 @@ local function onClick()
 	elseif o ~= WATER and o ~= me then
 		-- Reachable by land: the tile touches you, or (attacks hit a whole
 		-- colony) its colony / neutral region shares a border with you.
-		local allies = localPlayer:GetAttribute("SporefallAllies")
-		if type(allies) == "string" and string.find("," .. allies .. ",", "," .. o .. ",", 1, true) then
-			showToast("ALLY - BREAK THE PACT FIRST (P) TO ATTACK, AND YOU BECOME A PARASITE", DANGER)
-			return
-		end
 		local byLand = touchesOwner(i, me)
 			or (if o == NEUTRAL then neutralRegionTouches(i, me) else colonyTouches(o, me))
 		if byLand then
@@ -2271,9 +2469,23 @@ end)
 UserInputService.InputEnded:Connect(function(input: InputObject)
 	if input.UserInputType == Enum.UserInputType.MouseButton2 then
 		panning = false
-		-- A right click (not a drag) cancels placement mode.
-		if placingKind and (UserInputService:GetMouseLocation() - rightDownAt).Magnitude <= CLICK_SLOP then
-			setPlacing(nil)
+		-- A right click (not a drag) cancels placement mode, or else opens the
+		-- action menu (MatchUI) on the colony under the mouse.
+		local m = UserInputService:GetMouseLocation()
+		if (m - rightDownAt).Magnitude <= CLICK_SLOP then
+			if placingKind then
+				setPlacing(nil)
+			else
+				local i = tileUnderMouse()
+				local o = if i then ownerAt(i) else WATER
+				if o ~= WATER and o ~= NEUTRAL and o ~= WITHERED then
+					localPlayer:SetAttribute("SporefallRadialX", m.X)
+					localPlayer:SetAttribute("SporefallRadialY", m.Y)
+					localPlayer:SetAttribute("SporefallRadialTile", i)
+					localPlayer:SetAttribute("SporefallRadial", o)
+					localPlayer:SetAttribute("SporefallRadialAt", os.clock())
+				end
+			end
 		end
 	end
 end)
@@ -2667,8 +2879,9 @@ for k, kind in WEAPON_ORDER do
 	b.BorderSizePixel = 0
 	b.Text = ""
 	b.Parent = weaponPanel
-	addCorner(b, 4)
+	addCorner(b, 6)
 	local stroke = addStroke(b, BLIGHT, 1)
+	animateButton(b, stroke)
 	local nameL = makeLabel("Name", b)
 	nameL.Size = UDim2.new(1, -16, 0, 18)
 	nameL.Position = UDim2.fromOffset(8, 3)
@@ -2892,13 +3105,9 @@ end)()
 	end
 	local panel = Instance.new("Frame")
 	panel.Name = "Debug"
-	panel.AnchorPoint = Vector2.new(0, 0)
-	-- Under the colony panel and the SYMBIOSIS / FLAG buttons, clear of the HUD.
-	RunService.RenderStepped:Connect(function()
-		local bottom = colonyPanel.AbsolutePosition.Y + colonyPanel.AbsoluteSize.Y
-		local k = colonyPanel.AbsoluteSize.X / PANEL_W
-		panel.Position = UDim2.fromOffset(MARGIN, bottom + math.floor(52 * k))
-	end)
+	-- Bottom-left corner, clear of the colony panel, the Symbiosis panel and the dock.
+	panel.AnchorPoint = Vector2.new(0, 1)
+	panel.Position = UDim2.new(0, MARGIN, 1, -MARGIN)
 	panel.Size = UDim2.fromOffset(0, 0)
 	panel.AutomaticSize = Enum.AutomaticSize.XY
 	stylePanel(panel)
@@ -2934,15 +3143,36 @@ end)()
 -- the fight vs the enemy's spores. Green: you're stronger. Red: they are.
 -- Also: WASD / arrow keys move the camera.
 ;(function()
-	type Badge = { frame: Frame, label: TextLabel, tile: number, seen: number, px: number, py: number, placed: boolean }
+	-- A badge eases toward a smoothed anchor (the front's tile averaged over
+	-- recent updates) with a damped spring, so it never jumps; its numbers
+	-- count toward the latest values; it fades in and out. Fixed width with
+	-- centred text, so a changing number does not shift it sideways.
+	type Badge = {
+		frame: Frame,
+		label: TextLabel,
+		tile: number,
+		seen: number,
+		px: number,
+		py: number,
+		vx: number,
+		vy: number,
+		ax: number,
+		ay: number,
+		placed: boolean,
+		mine: number,
+		enemy: number,
+		showMine: number,
+		showEnemy: number,
+		neutral: boolean,
+		alpha: number,
+		dying: boolean,
+	}
 	local badges: { [number]: Badge } = {} -- by target owner code
-	local GOODC = Color3.fromRGB(40, 170, 90)
-	local BADC = Color3.fromRGB(200, 50, 70)
 
 	local function compactN(n: number): string
 		n = math.max(0, math.floor(n))
 		if n >= 1e6 then
-			return string.format("%.1fM", n / 1e6)
+			return string.format("%.2fM", n / 1e6)
 		elseif n >= 1e4 then
 			return string.format("%.1fK", n / 1e3)
 		end
@@ -2952,31 +3182,58 @@ end)()
 	local function makeBadge(tile: number): Badge
 		local f = Instance.new("Frame")
 		f.AnchorPoint = Vector2.new(0.5, 1)
-		f.Size = UDim2.fromOffset(0, 24)
-		f.AutomaticSize = Enum.AutomaticSize.X
-		f.BackgroundColor3 = GOODC
+		f.Size = UDim2.fromOffset(220, 24)
 		f.BackgroundTransparency = 1 -- plain text over the front, no box
 		f.BorderSizePixel = 0
 		f.Active = false
 		f.ZIndex = 5
 		local l = Instance.new("TextLabel")
 		l.BackgroundTransparency = 1
-		l.Size = UDim2.new(0, 0, 1, 0)
-		l.AutomaticSize = Enum.AutomaticSize.X
-		local lp = Instance.new("UIPadding")
-		lp.PaddingLeft = UDim.new(0, 8)
-		lp.PaddingRight = UDim.new(0, 8)
-		lp.Parent = l
+		l.Size = UDim2.fromScale(1, 1)
 		l.FontFace = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Bold)
 		l.TextSize = 15
 		l.TextColor3 = Color3.new(1, 1, 1)
 		l.TextStrokeColor3 = Color3.fromRGB(5, 10, 25)
-		l.TextStrokeTransparency = 0 -- outlined text, readable over any land
+		l.TextStrokeTransparency = 1
+		l.TextTransparency = 1
 		l.Active = false
 		l.ZIndex = 5
 		l.Parent = f
 		f.Parent = mapFrame
-		return { frame = f, label = l, tile = tile, seen = os.clock(), px = 0, py = 0, placed = false }
+		local tx, ty = (tile % w) + 0.5, (tile // w) + 0.5
+		return {
+			frame = f,
+			label = l,
+			tile = tile,
+			seen = os.clock(),
+			px = tx,
+			py = ty,
+			vx = 0,
+			vy = 0,
+			ax = tx,
+			ay = ty,
+			placed = false,
+			mine = 0,
+			enemy = 0,
+			showMine = 0,
+			showEnemy = 0,
+			neutral = false,
+			alpha = 0,
+			dying = false,
+		}
+	end
+
+	-- Fold a new front tile into the smoothed anchor (wrap aware).
+	local function feedAnchor(b: Badge, tile: number, weight: number)
+		local tx, ty = (tile % w) + 0.5, (tile // w) + 0.5
+		local dx = tx - b.ax
+		if dx > w / 2 then
+			tx -= w
+		elseif dx < -w / 2 then
+			tx += w
+		end
+		b.ax += (tx - b.ax) * weight
+		b.ay += (ty - b.ay) * weight
 	end
 
 	noteAttackClick = function(i: number)
@@ -2984,6 +3241,8 @@ end)()
 		local b = badges[target]
 		if b then
 			b.tile = i
+			b.dying = false
+			feedAnchor(b, i, 0.5)
 		else
 			badges[target] = makeBadge(i)
 		end
@@ -3003,26 +3262,23 @@ end)()
 						badges[a.target] = b
 					end
 					if b and front then
-						b.tile = front -- the count rides the front near where you aimed
+						b.tile = front
+						b.dying = false
+						feedAnchor(b, front, 0.3) -- average out tick-to-tick jumps
 					end
 					if b then
-						local mine = if type(a.spores) == "number" then a.spores else 0
-						local enemy = if type(a.enemy) == "number" then a.enemy else 0
-						local winning = mine >= enemy
-						b.label.TextColor3 = if winning then Color3.fromRGB(120, 255, 160) else Color3.fromRGB(255, 110, 130)
-						b.label.Text = if a.target == 0
-							then compactN(mine)
-							else compactN(mine) .. "  VS  " .. compactN(enemy)
+						b.mine = if type(a.spores) == "number" then a.spores else 0
+						b.enemy = if type(a.enemy) == "number" then a.enemy else 0
+						b.neutral = a.target == 0
 						b.seen = os.clock()
 					end
 				end
 			end
 		end
-		-- Fights that ended: the spores came home; drop the badge.
+		-- Fights that ended: the spores came home; fade the badge out.
 		for target, b in badges do
 			if not live[target] and os.clock() - b.seen > 1 then
-				b.frame:Destroy()
-				badges[target] = nil
+				b.dying = true
 			end
 		end
 	end
@@ -3061,26 +3317,49 @@ end)()
 				zoomAt(mapFrame.AbsoluteSize / 2, (if zq then 2.2 else 1 / 2.2) ^ dt)
 			end
 		end
-		-- badges glide along with their front (positions in tile coordinates,
-		-- the shortest way round the east-west wrap)
+		-- Badges: a critically damped spring toward the smoothed anchor, numbers
+		-- counting toward the latest values, fade in / out.
 		local size = imgSize()
-		local glide = 1 - math.exp(-dt * 8)
-		for _, b in badges do
-			local t = b.tile
-			local tx, ty = (t % w) + 0.5, (t // w) + 0.5
+		local K = 30 -- spring stiffness; damping 2*sqrt(K) = no overshoot
+		local D = 2 * math.sqrt(K)
+		local step = math.min(dt, 0.05)
+		local count = 1 - math.exp(-dt * 10)
+		local fade = 1 - math.exp(-dt * 10)
+		for target, b in badges do
 			if not b.placed then
-				b.px, b.py, b.placed = tx, ty, true
+				b.px, b.py, b.placed = b.ax, b.ay, true
 			end
-			local dx = tx - b.px
-			if dx > w / 2 then
+			-- keep the position next to the anchor across the east-west wrap
+			if b.ax - b.px > w / 2 then
 				b.px += w
-			elseif dx < -w / 2 then
+			elseif b.ax - b.px < -w / 2 then
 				b.px -= w
 			end
-			b.px += (tx - b.px) * glide
-			b.py += (ty - b.py) * glide
+			b.vx += ((b.ax - b.px) * K - b.vx * D) * step
+			b.vy += ((b.ay - b.py) * K - b.vy * D) * step
+			b.px += b.vx * step
+			b.py += b.vy * step
+			b.showMine += (b.mine - b.showMine) * count
+			b.showEnemy += (b.enemy - b.showEnemy) * count
+			b.alpha += ((if b.dying then 0 else 1) - b.alpha) * fade
+			if b.dying and b.alpha < 0.02 then
+				b.frame:Destroy()
+				badges[target] = nil
+				continue
+			end
+			local l = b.label
+			local winning = b.mine >= b.enemy
+			l.TextColor3 = l.TextColor3:Lerp(
+				if b.neutral or winning then Color3.fromRGB(120, 255, 160) else Color3.fromRGB(255, 110, 130),
+				fade
+			)
+			l.Text = if b.neutral
+				then compactN(b.showMine)
+				else compactN(b.showMine) .. "  VS  " .. compactN(b.showEnemy)
+			l.TextTransparency = 1 - b.alpha
+			l.TextStrokeTransparency = 1 - b.alpha
 			local p = offset + Vector2.new((b.px % w) / w, b.py / h) * size
-			b.frame.Position = UDim2.fromOffset(math.floor(p.X), math.floor(p.Y) - 6)
+			b.frame.Position = UDim2.fromOffset(p.X, p.Y - 6)
 		end
 	end)
 end)()

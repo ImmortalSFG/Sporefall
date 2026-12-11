@@ -9,6 +9,7 @@ local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local UserInputService = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
 
 local Shared = ReplicatedStorage:WaitForChild("Shared")
 local Config = require(Shared:WaitForChild("Config"))
@@ -101,11 +102,26 @@ end
 local function panel(name: string, parent: Instance): Frame
 	local f = Instance.new("Frame")
 	f.Name = name
-	f.BackgroundColor3 = PANEL
+	f.BackgroundColor3 = Color3.new(1, 1, 1)
 	f.BackgroundTransparency = PANEL_T
 	f.BorderSizePixel = 0
 	corner(f, 8)
-	stroke(f, ACCENT, 1.5)
+	local g = Instance.new("UIGradient")
+	g.Color = ColorSequence.new(PANEL, Color3.fromRGB(28, 10, 52))
+	g.Rotation = 90
+	g.Parent = f
+	local st = stroke(f, ACCENT, 1.5)
+	-- Fade in whenever shown.
+	f:GetPropertyChangedSignal("Visible"):Connect(function()
+		if f.Visible then
+			local info = TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+			local base = f:GetAttribute("BaseT") :: number? or PANEL_T
+			f.BackgroundTransparency = 1
+			st.Transparency = 1
+			TweenService:Create(f, info, { BackgroundTransparency = base }):Play()
+			TweenService:Create(st, info, { Transparency = 0 }):Play()
+		end
+	end)
 	f.Parent = parent
 	return f
 end
@@ -135,7 +151,25 @@ local function button(name: string, parent: Instance, text: string, color: Color
 	b.TextColor3 = color
 	b.Text = text
 	corner(b, 6)
-	stroke(b, color, 1)
+	local st = stroke(b, color, 1)
+	-- Hover: grow a little and thicken the outline; press: quick squash.
+	local sc = Instance.new("UIScale")
+	sc.Parent = b
+	local fast = TweenInfo.new(0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+	b.MouseEnter:Connect(function()
+		TweenService:Create(sc, fast, { Scale = 1.05 }):Play()
+		TweenService:Create(st, fast, { Thickness = 2 }):Play()
+	end)
+	b.MouseLeave:Connect(function()
+		TweenService:Create(sc, fast, { Scale = 1 }):Play()
+		TweenService:Create(st, fast, { Thickness = 1 }):Play()
+	end)
+	b.MouseButton1Down:Connect(function()
+		TweenService:Create(sc, TweenInfo.new(0.06), { Scale = 0.93 }):Play()
+	end)
+	b.MouseButton1Up:Connect(function()
+		TweenService:Create(sc, TweenInfo.new(0.2, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1.05 }):Play()
+	end)
 	b.Parent = parent
 	return b
 end
@@ -289,7 +323,20 @@ local function showNotice(text: string, kind: string?)
 	l.Size = UDim2.fromScale(1, 1)
 	l.RichText = false
 	l.Text = string.upper(text)
-	task.delay(4, function()
+	-- Pop in, then fade out.
+	local sc = Instance.new("UIScale")
+	sc.Scale = 0.6
+	sc.Parent = f
+	TweenService:Create(sc, TweenInfo.new(0.25, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1 }):Play()
+	task.delay(3.6, function()
+		local out = TweenInfo.new(0.4)
+		TweenService:Create(f, out, { BackgroundTransparency = 1 }):Play()
+		TweenService:Create(l, out, { TextTransparency = 1, TextStrokeTransparency = 1 }):Play()
+		local st = f:FindFirstChildOfClass("UIStroke")
+		if st then
+			TweenService:Create(st, out, { Transparency = 1 }):Play()
+		end
+		task.wait(0.4)
 		f:Destroy()
 	end)
 end
@@ -391,7 +438,7 @@ pHelp.Position = UDim2.fromOffset(12, 28)
 pHelp.Size = UDim2.new(1, -24, 0, 28)
 pHelp.TextXAlignment = Enum.TextXAlignment.Left
 pHelp.TextWrapped = true
-pHelp.Text = "ALLIES CANNOT ATTACK EACH OTHER. BREAKING A PACT MAKES YOU A PARASITE: YOUR LAND GETS CHEAPER TO TAKE."
+pHelp.Text = "ALLIES CANNOT ATTACK EACH OTHER. BETRAY AN ALLY FROM ITS RIGHT-CLICK MENU: YOU BECOME A PARASITE AND YOUR LAND GETS CHEAPER TO TAKE."
 
 local search = Instance.new("TextBox")
 search.Name = "Search"
@@ -461,9 +508,7 @@ for k = 1, MAX_ROWS do
 		if id <= 0 or matchState.phase ~= "playing" then
 			return
 		end
-		if allies[id] then
-			sendPact(id, 3)
-		elseif not outgoing[id] then
+		if not allies[id] and not outgoing[id] then
 			sendPact(id, 1)
 		end
 	end)
@@ -523,7 +568,7 @@ local function rebuildPanel()
 			local stroke0 = btn:FindFirstChildOfClass("UIStroke") :: UIStroke
 			local color
 			if allies[c.id] then
-				btn.Text, color = "BREAK PACT", DANGER
+				btn.Text, color = "ALLIED", GOOD
 			elseif incomingSet[c.id] then
 				btn.Text, color = "ACCEPT", GOOD
 			elseif outgoing[c.id] then
@@ -759,7 +804,13 @@ local function placeLeft()
 	local bottom = if cp then cp.AbsolutePosition.Y + cp.AbsoluteSize.Y else 300
 	local k = if #scales > 0 then scales[1].Scale else 1
 	leftBar.Position = UDim2.fromOffset(12, bottom + math.floor(8 * k))
-	pactPanel.Position = UDim2.fromOffset(12, bottom + math.floor(44 * k))
+	local top = bottom + math.floor(44 * k)
+	pactPanel.Position = UDim2.fromOffset(12, top)
+	-- Fit the screen, leaving room for the Studio debug panel in the corner.
+	local cam = workspace.CurrentCamera
+	local screenH = if cam then cam.ViewportSize.Y else 900
+	local room = (screenH - top - 110 * k) / k
+	pactPanel.Size = UDim2.fromOffset(360, math.clamp(room, 180, 420))
 end
 
 ----------------------------------------------------------------------------
@@ -909,7 +960,7 @@ local function refreshInfo()
 	infoButtons.Visible = not me and playing
 	local text, col
 	if allies[selected] then
-		text, col = "BREAK PACT", DANGER
+		text, col = "ALLIED", GOOD
 	elseif incomingSet[selected] then
 		text, col = "ACCEPT PACT", GOOD
 	elseif outgoing[selected] then
@@ -927,9 +978,7 @@ infoPact.Activated:Connect(function()
 	if selected < 0 or matchState.phase ~= "playing" then
 		return
 	end
-	if allies[selected] then
-		sendPact(selected, 3)
-	elseif not outgoing[selected] then
+	if not allies[selected] and not outgoing[selected] then
 		sendPact(selected, 1)
 	end
 end)
@@ -1154,6 +1203,280 @@ RunService.RenderStepped:Connect(function(dt: number)
 		winNext.Text = string.format("NEXT MATCH IN %d", math.ceil(left))
 	end
 end)
+
+----------------------------------------------------------------------------
+-- Right-click action menu (radial): MapView sets SporefallRadial* attributes
+-- on a right click (not a drag) over a colony. Left click attacks; pacts,
+-- accepting and betrayal live here. Betrayal needs a second click to confirm.
+
+do
+	local radial = Instance.new("Frame")
+	radial.Name = "Radial"
+	radial.BackgroundTransparency = 1
+	radial.AnchorPoint = Vector2.new(0.5, 0.5)
+	radial.Size = UDim2.fromOffset(240, 240)
+	radial.Visible = false
+	radial.ZIndex = 20
+	radial.Parent = gui
+	local pop = Instance.new("UIScale")
+	pop.Parent = radial
+	local uiScale = Instance.new("UIScale") -- the screen scale, applied on open
+	uiScale.Parent = radial
+	local ring = Instance.new("Frame")
+	ring.Name = "Ring"
+	ring.AnchorPoint = Vector2.new(0.5, 0.5)
+	ring.Position = UDim2.fromScale(0.5, 0.5)
+	ring.Size = UDim2.fromOffset(176, 176)
+	ring.BackgroundColor3 = PANEL
+	ring.BackgroundTransparency = 0.45
+	ring.ZIndex = 20
+	ring.Parent = radial
+	corner(ring, 88)
+	local ringStroke = stroke(ring, ACCENT, 2)
+	ringStroke.Transparency = 0.3
+	local center = label("Name", radial, 12, TEXT)
+	center.AnchorPoint = Vector2.new(0.5, 0.5)
+	center.Position = UDim2.fromScale(0.5, 0.5)
+	center.Size = UDim2.fromOffset(84, 40)
+	center.TextWrapped = true
+	center.ZIndex = 22
+
+	local target = -1
+	local openedAt = 0
+	local function close()
+		if radial.Visible then
+			TweenService:Create(pop, TweenInfo.new(0.1), { Scale = 0.4 }):Play()
+			task.delay(0.1, function()
+				if os.clock() - openedAt > 0.1 then
+					radial.Visible = false
+				end
+			end)
+		end
+	end
+
+	type Option = { text: string, color: Color3, run: (b: TextButton) -> boolean? }
+	local function options(t: number): { Option }
+		local list: { Option } = {}
+		table.insert(list, {
+			text = "INFO",
+			color = ACCENT,
+			run = function()
+				localPlayer:SetAttribute("SporefallSelected", t)
+				localPlayer:SetAttribute("SporefallSelectedAt", os.clock())
+				return true
+			end,
+		})
+		if myId == nil or t == myId then
+			return list
+		end
+		local playing = matchState.phase == "playing"
+		if allies[t] then
+			table.insert(list, {
+				text = "BETRAY",
+				color = DANGER,
+				run = function(b: TextButton)
+					if not playing then
+						return false
+					end
+					if b:GetAttribute("Armed") then
+						sendPact(t, 3)
+						return true
+					end
+					b:SetAttribute("Armed", true)
+					b.Text = "SURE?\nCLICK AGAIN"
+					return false
+				end,
+			})
+		elseif incomingSet[t] then
+			table.insert(list, {
+				text = "ACCEPT\nPACT",
+				color = GOOD,
+				run = function()
+					sendPact(t, 1)
+					return true
+				end,
+			})
+			table.insert(list, {
+				text = "DECLINE",
+				color = GOLD,
+				run = function()
+					sendPact(t, 2)
+					return true
+				end,
+			})
+		elseif outgoing[t] then
+			table.insert(list, { text = "PACT\nASKED", color = MUTED, run = function()
+				return false
+			end })
+		else
+			table.insert(list, {
+				text = "ASK\nPACT",
+				color = GOOD,
+				run = function()
+					if playing then
+						sendPact(t, 1)
+					end
+					return true
+				end,
+			})
+		end
+		-- Extras: help allies, call back attacks, mark a target for allies.
+		local share = function(): number
+			local ok, v = pcall(function()
+				return (require(Shared:WaitForChild("MapBridge")) :: any).share()
+			end)
+			return if ok and type(v) == "number" then v else (CFG.DefaultSend or 0.25)
+		end
+		if playing and allies[t] then
+			table.insert(list, { text = "SEND\nSPORES", color = GOOD, run = function()
+				Action:FireServer("aid", t, 1, share())
+				return true
+			end })
+			table.insert(list, { text = "SEND\nNUTRIENTS", color = GOLD, run = function()
+				Action:FireServer("aid", t, 2, share())
+				return true
+			end })
+		elseif playing then
+			table.insert(list, { text = "RECALL\nATTACK", color = GOLD, run = function()
+				Action:FireServer("recall", t)
+				return true
+			end })
+			table.insert(list, { text = "MARK\nTARGET", color = DANGER, run = function()
+				Action:FireServer("chat", 2, t) -- "Attack X!" to your allies
+				return true
+			end })
+		end
+		table.insert(list, {
+			text = "CLOSE",
+			color = MUTED,
+			run = function()
+				return true
+			end,
+		})
+		return list
+	end
+
+	local function open()
+		local t = localPlayer:GetAttribute("SporefallRadial")
+		local x = localPlayer:GetAttribute("SporefallRadialX")
+		local y = localPlayer:GetAttribute("SporefallRadialY")
+		if type(t) ~= "number" or type(x) ~= "number" or type(y) ~= "number" then
+			return
+		end
+		target = t
+		openedAt = os.clock()
+		for _, c in radial:GetChildren() do
+			if c:IsA("TextButton") then
+				c:Destroy()
+			end
+		end
+		uiScale.Scale = if #scales > 0 then scales[1].Scale else 1
+		radial.Position = UDim2.fromOffset(x, y)
+		center.Text = string.format('<font color="#%s">%s</font>', colorOf(t):ToHex(), string.upper(nameOf(t)))
+		local list = options(t)
+		local n = #list
+		for k, opt in list do
+			local ang = math.rad(-90 + (k - 1) * 360 / n)
+			local b = button("Option", radial, opt.text, opt.color)
+			b.AnchorPoint = Vector2.new(0.5, 0.5)
+			b.Size = UDim2.fromOffset(64, 64)
+			b.Position = UDim2.new(0.5, 0, 0.5, 0)
+			b.TextSize = 11
+			b.TextWrapped = true
+			b.ZIndex = 23
+			corner(b, 32)
+			b.BackgroundTransparency = 0.05
+			-- Fly out from the centre.
+			TweenService:Create(b, TweenInfo.new(0.22, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+				Position = UDim2.new(0.5, math.cos(ang) * 80, 0.5, math.sin(ang) * 80),
+			}):Play()
+			b.Activated:Connect(function()
+				if opt.run(b) then
+					close()
+				end
+			end)
+		end
+		pop.Scale = 0.4
+		radial.Visible = true
+		TweenService:Create(pop, TweenInfo.new(0.2, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1 }):Play()
+	end
+	localPlayer:GetAttributeChangedSignal("SporefallRadialAt"):Connect(open)
+
+	-- Clicks outside the menu, or Escape, close it.
+	UserInputService.InputBegan:Connect(function(input: InputObject)
+		if not radial.Visible or os.clock() - openedAt < 0.05 then
+			return
+		end
+		if input.KeyCode == Enum.KeyCode.Escape then
+			close()
+		elseif input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.MouseButton2 then
+			local m = UserInputService:GetMouseLocation()
+			local c = radial.AbsolutePosition + radial.AbsoluteSize / 2
+			if (m - c).Magnitude > radial.AbsoluteSize.X / 2 then
+				close()
+			end
+		end
+	end)
+	-- The menu stays put while the map pans; close it if the target is gone.
+	RunService.Heartbeat:Connect(function()
+		if radial.Visible and os.clock() - openedAt > 20 then
+			close()
+		end
+	end)
+	local _ = target
+end
+
+----------------------------------------------------------------------------
+-- Wiped out: a card with RESTART (random spot), or click open land to
+-- replant there (MapView sends Action("respawn", tile, 0)).
+
+do
+	local card = panel("Restart", gui)
+	card.AnchorPoint = Vector2.new(0.5, 0.5)
+	card.Position = UDim2.fromScale(0.5, 0.42)
+	card.Size = UDim2.fromOffset(420, 140)
+	card.Visible = false
+	card.Active = true
+	card.ZIndex = 15
+	scaled(card)
+	;(card:FindFirstChildOfClass("UIStroke") :: UIStroke).Color = DANGER
+	local t = label("Title", card, 22, DANGER)
+	t.Position = UDim2.fromOffset(0, 14)
+	t.Size = UDim2.new(1, 0, 0, 26)
+	t.Text = "YOUR COLONY WAS WIPED OUT"
+	local h = label("Hint", card, 12, MUTED)
+	h.Position = UDim2.fromOffset(20, 44)
+	h.Size = UDim2.new(1, -40, 0, 30)
+	h.TextWrapped = true
+	h.Text = "THE MATCH GOES ON UNTIL SOMEONE HOLDS 80% OF THE LAND. CLICK OPEN LAND TO REPLANT THERE, OR:"
+	local b = button("Restart", card, "RESTART", GOOD)
+	b.AnchorPoint = Vector2.new(0.5, 0)
+	b.Position = UDim2.new(0.5, 0, 0, 84)
+	b.Size = UDim2.fromOffset(180, 38)
+	b.TextSize = 18
+	b.Activated:Connect(function()
+		Action:FireServer("respawn", -1, 0)
+	end)
+	-- A soft pulse on the button so it reads as the way forward.
+	local pulse = TweenService:Create(
+		b:FindFirstChildOfClass("UIStroke") :: UIStroke,
+		TweenInfo.new(0.8, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true),
+		{ Thickness = 3 }
+	)
+	local wiped = false
+	StatsEvent.OnClientEvent:Connect(function(_s: any, _c: any, _t: any, _f: any, sp: any, alive: any)
+		local now = sp == true and alive == false and matchState.phase == "playing"
+		if now ~= wiped then
+			wiped = now
+			card.Visible = now
+			if now then
+				pulse:Play()
+			else
+				pulse:Cancel()
+			end
+		end
+	end)
+end
 
 local cam = workspace.CurrentCamera
 if cam then

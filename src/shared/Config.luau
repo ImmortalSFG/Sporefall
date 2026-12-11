@@ -226,7 +226,7 @@ local Config = {
 	GerminationReadySeconds = 3, -- once every player has planted, start this soon instead
 	AutoSpawnDistance = 12, -- players who did not pick get a random spot at least this far from others
 	WinLandShare = 0.8, -- a colony holding this share of all land wins
-	MatchMaxMinutes = 60, -- after this long the biggest colony wins (0 = no limit)
+	MatchMaxMinutes = 0, -- unused: holding WinLandShare of the land is the only way a match ends
 	EndScreenSeconds = 15, -- the win screen stays this long, then a new match starts
 	PactRequestSeconds = 30, -- a Symbiosis request runs out after this long
 	ParasiteSeconds = 120, -- breaking a pact marks you a Parasite this long

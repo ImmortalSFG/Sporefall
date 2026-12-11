@@ -147,6 +147,9 @@ trade for determinism and tick time.
 | Z / X / C | Aim Wither Pod / Great Wither / Spore Burst |
 | W A S D or arrow keys | Move the camera |
 | , / . | Game speed down / up (host only on live servers) |
+| B | Grow a Sporeship at your dock nearest the mouse (needs a Spore Dock) |
+| Click your Sporeship, then click water | Send it there to patrol (Esc lets go) |
+| G | Emotes and quick chat |
 | P or the SYMBIOSIS button | Open the Symbiosis panel (pacts) |
 | F or the FLAG button | Choose your flag |
 | Q / E | Zoom in / out (held) |
@@ -230,7 +233,7 @@ on the win screen nothing is.
 
 - **Blight Pit** (build key R): launch site, one launch slot per level. **Spore Net** (T): fires once at each enemy bomb passing within its radius (50/70/85% by level), then reloads.
 - Weapons (bottom-right panel, keys Z / X / C, nutrients): **Wither Pod** (small blast), **Great Wither** (large blast, destroys growths), **Spore Burst** (splits into 8 scattered blasts). Locked for the first `LaunchGraceSeconds` (90 s) of a match.
-- Blasts turn land into **withered land** (owner code 254): nobody can spread into or build on it; it recovers to neutral after about `WitherTicks`, edges first.
+- Blasts turn land into **wilderness** (neutral land): its buildings are destroyed and anyone can spread back into it. (Before batch 5 it became withered land, owner code 254, which nobody could enter for a while.)
 - `Action("launch", tile, weaponIndex)`; remotes `Bombs` (list of `{id, owner, kind, sx, sy, tx, ty, t}`, ≤10/s) and `Blasts` (`{x, y, radius, kind, intercepted}` per blast).
 - Tests: `luau tests/weapons_test.luau`. Bots don't use weapons yet.
 
@@ -333,3 +336,58 @@ on the win screen nothing is.
 - **Allies**: clicking an ally explains you must break the pact first. A betrayer's attacks
   (and raft landings) cost `BetrayerAttackCostMul` (1.5x) while they are a Parasite, on top of
   their own land being cheaper for everyone (`ParasiteCostMul`).
+
+## Feedback batch 5: controls, win rule, UI rework
+
+- **Win rule:** holding 80% of the land (`WinLandShare`) is the only way to win. No time limit, no last-colony or alliance win.
+- **Restart:** a wiped-out colony gets a card with RESTART (random spot), or can click open land to replant there. This sends `Action("respawn", tile, 0)`, handled by `Sim.respawnPlayer`, which gives fresh spores and nutrients with no pacts or buildings.
+- **Controls:**
+  - Left click attacks any colony that isn't an ally. Left click on an ally or on yourself opens the info panel.
+  - Right click (without dragging) opens a radial menu with INFO, ASK PACT, ACCEPT/DECLINE and BETRAY. BETRAY needs a second click, and betrayal only happens here.
+- **Wilderness:** nuked land (Wither Pod, Great Wither, Spore Burst) becomes neutral and can be retaken.
+- **HUD rework:**
+  - The top-left panel is compact, with SPORES and NUTRIENTS side by side as the two big numbers plus their per-second rates.
+  - The SYMBIOSIS and FLAG buttons sit under it. The Symbiosis panel shrinks to fit the screen, and the Studio debug panel moved to the bottom-left.
+- **Send slider:** a drag slider (1-100%) replaces the send % buttons. It shows how many spores one click sends, and 6-9 jump to the presets.
+- **Look and feel:**
+  - Panels use a navy-to-violet gradient with a cyan-to-magenta outline and fade in when shown.
+  - Buttons grow on hover and squash on press. Notices pop in and fade out.
+  - Spore and nutrient numbers count smoothly.
+- **Attack numbers:** the floating count follows a smoothed front point with a damped spring. It has a fixed width so it doesn't shift sideways, its numbers count up and down smoothly, and it fades in and out.
+
+## Extras: genre basics, Hyphal Nodes and Sporeships
+
+Kept out of the big files: sim code in `src/shared/Fleet.luau` and `src/shared/Hyphae.luau`
+(pure, deterministic, like Bots) plus small hooks in Sim; server code in
+`src/server/ExtrasServer.luau` (GameServer calls it at a few points); client code in
+`src/client/Extras.client.luau`, which draws into MapView's overlay through `src/shared/MapBridge.luau`.
+
+- **Recall** (`Sim.recall`): call back your attacks on one colony (or all); `RecallKeep` (80%) of the
+  spores come home. ACTIONS panel button, or RECALL ATTACK in the right-click menu.
+- **Help allies** (`Sim.sendAid`): send your send-share of spores (never past their cap) or nutrients
+  to an ally. Right-click menu on an ally, or the ACTIONS panel after clicking one. Once a second at most.
+- **Fresh sprout shield** (`ShieldSeconds`, 10 s): a newly planted colony can't be attacked, rafted,
+  bombed or shot. The clock runs only while playing, so everyone is covered for the first 10 s.
+  Attacking another colony (or launching at one) drops your own shield.
+- **Warnings**: a red toast and a pulsing ring on the map when a weapon is launched at your land, a
+  raft is sent at you, a Sporeship shells your coast or steals your pod; a green one when an ally helps.
+- **Emotes and quick chat** (G or the ACTIONS panel): emotes float over your colony for everyone;
+  quick-chat lines go to your allies. "Attack X!" (or MARK TARGET in the right-click menu) puts a red
+  crosshair on X for your allies for `TargetMarkSeconds`.
+- **Team mode**: before the match the host picks Free for all / 2 / 3 / 4 teams (ACTIONS panel).
+  Players are spread over the teams; teammates are permanent allies (can't attack or betray each
+  other); a team wins together once its colonies hold `WinLandShare` of the land (`Match.teamCheck`).
+  Wild colonies stay on no team.
+- **Hyphal Node** (6th growth, rail equivalent): grows hyphae to your and your allies' buildings
+  within 30 tiles, over land you or that ally hold. Every 8 s each node sends a sap pulse down one
+  link; on arrival it pays `(20 + 1 per tile) x node level` nutrients, and the ally too when it
+  reaches an ally's building. Cut the land under a link and the pulse is lost.
+- **Sporeships** (B or the ACTIONS panel): need a Spore Dock; 2 per dock level, each dearer
+  (2500 x 1.5^owned). A ship patrols around where you send it (click it, then click water). It chases
+  and steals enemy Drift Pods (80% of their value to you), shoots enemy ships, rafts (knocks spores
+  off) and buildings in range (a building loses a level per 300 damage), and sails home to the
+  nearest dock to heal below 35% hp. Enemy docks shoot ships within 8 tiles, and weapon blasts sink
+  them. Wild colonies with docks and spare nutrients build some too.
+- Remotes: `Ships`, `Shots`, `Hyphae`, `Alert`, `Emote`, `Mode` (see the header of ExtrasServer.luau).
+  Actions: `recall`, `aid`, `emote`, `chat`, `ship`, `fleet`, `mode`.
+- Tests: `luau tests/extras_test.luau` (42 checks, incl. 6 minutes of 40 bots with ships at ~0.6 ms/tick).

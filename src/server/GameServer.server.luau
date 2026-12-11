@@ -369,6 +369,17 @@ Action.OnServerEvent:Connect(function(plr: Player, kind: any, tileIndex: any, sh
 		end
 		return
 	end
+	if kind == "respawn" then
+		-- Action("respawn", tile, 0): a wiped-out colony plants again while
+		-- playing, at tile if it is neutral land, otherwise at a random spot.
+		if phase == "playing" and allowAction(plr) then
+			local t = if isFiniteNumber(tileIndex) and tileIndex % 1 == 0 and tileIndex >= 0 and tileIndex < TILE_COUNT
+				then tileIndex
+				else -1
+			table.insert(queue, { id = id, kind = "respawn", tile = t, share = 0 })
+		end
+		return
+	end
 	if phase == "ended" or phase == "waiting" then
 		return
 	end
@@ -599,6 +610,23 @@ handlePact = function(id: number, other: number, op: number)
 	end
 end
 
+-- Action "respawn": a colony that was planted and wiped out plants again
+-- (fresh spores and nutrients, no pacts or buildings), only while playing.
+local function handleRespawn(id: number, tile: number)
+	local p = sim.players[id]
+	if phase ~= "playing" or not p or not p.spawned or (p.alive and p.tiles > 0) then
+		return
+	end
+	if tile < 0 or tile >= TILE_COUNT or sim:ownerAt(tile) ~= Sim.NEUTRAL then
+		tile = Match.autoSpawnTile(sim, Config.AutoSpawnDistance)
+	end
+	if tile >= 0 and sim:respawnPlayer(id, tile) then
+		notify(id, "Your colony sprouts again!", "good")
+	else
+		notify(id, "No room to replant here, try another spot", "bad")
+	end
+end
+
 local function step()
 	applyDebug()
 	local actions = queue
@@ -619,6 +647,8 @@ local function step()
 				if p and p.spawned and not p.isBot then
 					anyHumanEver = true
 				end
+			elseif a.kind == "respawn" then
+				handleRespawn(a.id, a.tile)
 			elseif a.kind == "pact" then
 				handlePact(a.id, a.tile, a.share)
 			elseif a.kind == "launch" then

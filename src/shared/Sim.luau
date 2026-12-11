@@ -740,15 +740,10 @@ function Sim.addPlayer(self: SimState, id: number, name: string, isBot: boolean?
 	return p
 end
 
-function Sim.removePlayer(self: SimState, id: number)
-	-- Their land goes back to neutral.
-	local p = self.players[id]
-	if p then
-		local list = p.tileList
-		while #list > 0 do
-			self:setOwner(list[#list], NEUTRAL)
-		end
-	end
+-- Stop everything a colony has going: attacks by or at it (spores sent at
+-- it go home), rafts and pods, superweapons in flight, pacts and buildings
+-- under construction. Used when a colony leaves or replants.
+local function clearActivity(self: SimState, id: number)
 	for k = #self.attacks, 1, -1 do
 		local a = self.attacks[k]
 		if a.attacker == id or a.target == id then
@@ -778,7 +773,6 @@ function Sim.removePlayer(self: SimState, id: number)
 	end
 	self:dropPacts(id)
 	self.shieldUntil[id] = nil
-	self.teams[id] = nil
 	for k = #self.construction, 1, -1 do
 		local c = self.construction[k]
 		if c.owner == id then
@@ -787,7 +781,48 @@ function Sim.removePlayer(self: SimState, id: number)
 			self.constructionDirty = true
 		end
 	end
+end
+
+function Sim.removePlayer(self: SimState, id: number)
+	-- Their land goes back to neutral.
+	local p = self.players[id]
+	if p then
+		local list = p.tileList
+		while #list > 0 do
+			self:setOwner(list[#list], NEUTRAL)
+		end
+	end
+	clearActivity(self, id)
+	self.teams[id] = nil
 	self.players[id] = nil
+end
+
+-- A colony that was wiped out plants again at neutral tile i, starting fresh:
+-- StartSpores, StartNutrients, no pacts, no buildings or construction.
+-- Only for a colony that was planted and now holds no land. Returns true on
+-- success (false if it cannot respawn or tile i is not neutral land).
+function Sim.respawnPlayer(self: SimState, id: number, i: number): boolean
+	local p = self.players[id]
+	if not p or not p.spawned or (p.alive and p.tiles > 0) then
+		return false
+	end
+	if i < 0 or i >= self.width * self.height or self:ownerAt(i) ~= NEUTRAL then
+		return false
+	end
+	-- Any land left (a dead colony should have none) goes back to neutral.
+	local list = p.tileList
+	while #list > 0 do
+		self:setOwner(list[#list], NEUTRAL)
+	end
+	clearActivity(self, id)
+	p.spores = self.config.StartSpores
+	p.nutrients = self.config.StartNutrients or 0
+	p.tradeIncome = 0
+	p.growths = {}
+	p.growthLevels = {}
+	p.alive = true
+	p.spawned = false
+	return self:spawn(id, i)
 end
 
 -- Claim a small patch of neutral land around tile i. Returns true on success.
@@ -2428,12 +2463,13 @@ local function pushBlastEvent(self: SimState, ev: BlastEvent)
 	table.insert(list, ev)
 end
 
--- Wither every land tile within `radius` of tile (cx, cy). Colonies lose the
--- tiles and spores (in proportion to the tiles lost, plus a flat amount per
--- tile of theirs in the radius). Growths in the radius are destroyed
--- (destroyGrowths) or lose a level; a tile whose growth survives does not
--- wither. Withered tiles recover to neutral land after about WitherTicks,
--- the edge of the blast first.
+-- Blast every land tile within `radius` of tile (cx, cy) back to neutral
+-- wilderness, which anyone can retake by normal attacks and expansion.
+-- Colonies lose the tiles and spores (in proportion to the tiles lost, plus a
+-- flat amount per tile of theirs in the radius). Growths in the radius are
+-- destroyed (destroyGrowths) or lose a level; a tile whose growth survives
+-- stands. (WITHERED land is no longer made; stepWither only recovers any
+-- left over.)
 -- spare: a colony whose land (and its allies' land) the blast skips: Spore
 -- Burst never hits its own launcher.
 local function blastAt(
@@ -2450,14 +2486,10 @@ local function blastAt(
 	local r = math.max(0, math.floor(radius))
 	local r2 = radius * radius + radius -- a rounder disc than r^2
 	local owner = self.owner
-	local base = cfg.WitherTicks or 400
-	local spread = cfg.WitherSpread or 0
-	local jitter = cfg.WitherJitterTicks or 0
 	local before: { [number]: number } = {}
 	local ownedIn: { [number]: number } = {}
 	local lost: { [number]: number } = {}
 	local victims: { number } = {}
-	local now = self.tickCount
 	for dy = -r, r do
 		local y = cy + dy
 		if y < 0 or y >= h then
@@ -2497,28 +2529,12 @@ local function blastAt(
 					end
 				end
 			end
-			if o ~= WITHERED then
-				self:setOwner(i, WITHERED)
+			-- The land turns into neutral wilderness that anyone can retake.
+			if o ~= NEUTRAL then
+				self:setOwner(i, NEUTRAL)
 				if victim then
 					lost[o] += 1
 				end
-			end
-			-- Recovery: the centre takes longest, so the scar heals edge-first.
-			local edge = math.sqrt(d2) / math.max(1, radius)
-			local dur = base * (1 + spread * (1 - 2 * math.min(1, edge)))
-			if jitter > 0 then
-				dur += math.floor(self:random() * (jitter + 1)) - jitter // 2
-			end
-			local at = now + math.max(1, math.floor(dur))
-			local cur = self.witherUntil[i]
-			if cur == nil or at > cur then
-				self.witherUntil[i] = at
-				local q = self.witherQueue[at]
-				if not q then
-					q = {}
-					self.witherQueue[at] = q
-				end
-				table.insert(q, i)
 			end
 		end
 	end
