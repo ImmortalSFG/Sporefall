@@ -71,6 +71,11 @@ export type Bomb = {
 -- What the Blasts remote sends: one per blast, sub-blast or interception.
 export type BlastEvent = { x: number, y: number, radius: number, kind: string, intercepted: boolean }
 
+-- A warning for one colony (Alert remote): something is coming at it.
+-- kind: "bomb" | "raft" | "ship" | "aid"; tile: where (for the map ping);
+-- from: the colony behind it; detail: weapon kind, amount, ...
+export type Alert = { to: number, kind: string, tile: number, from: number, detail: any }
+
 -- A spore raft (kind "raft": carries spores to a landing tile) or a Drift
 -- Pod (kind "trade": carries nutrients between two docks). path[1] is the
 -- launching dock, path[#path] the landing tile / destination dock, the rest
@@ -170,6 +175,11 @@ export type SimState = typeof(setmetatable(
 		construction: { Construction },
 		constructionAt: { [number]: Construction },
 		constructionDirty: boolean,
+		-- Extras: spawn shield, teams, alerts for the incoming-warning toasts
+		shieldUntil: { [number]: number }, -- colony -> tick its fresh-sprout shield ends
+		teams: { [number]: number }, -- colony -> team number (team mode; teammates are allied)
+		alerts: { Alert },
+		lastAid: { [number]: number }, -- colony -> tick of its last aid shipment
 	},
 	Sim
 ))
@@ -317,6 +327,10 @@ function Sim.new(map: any, config: any, seed: number?): SimState
 		construction = {},
 		constructionAt = {},
 		constructionDirty = false,
+		shieldUntil = {},
+		teams = {},
+		alerts = {},
+		lastAid = {},
 	}, Sim)
 	if self.rngState <= 0 then
 		self.rngState += 2147483646
@@ -511,7 +525,18 @@ end
 
 function Sim.isAllied(self: SimState, a: number, b: number): boolean
 	local set = self.pacts[a]
-	return set ~= nil and set[b] == true
+	if set ~= nil and set[b] == true then
+		return true
+	end
+	-- Team mode: teammates are allies for good.
+	local ta = self.teams[a]
+	return ta ~= nil and a ~= b and ta == self.teams[b]
+end
+
+-- Same team (team mode only).
+function Sim.isTeammate(self: SimState, a: number, b: number): boolean
+	local ta = self.teams[a]
+	return ta ~= nil and a ~= b and ta == self.teams[b]
 end
 
 function Sim.isParasite(self: SimState, id: number): boolean
@@ -586,8 +611,9 @@ end
 
 -- `id` breaks its pact with `other` and becomes a Parasite for a while.
 function Sim.breakPact(self: SimState, id: number, other: number): boolean
-	if not self:isAllied(id, other) then
-		return false
+	local set = self.pacts[id]
+	if not set or not set[other] or not self.pacts[other] then
+		return false -- no pact (teammates cannot break up)
 	end
 	self.pacts[id][other] = nil
 	self.pacts[other][id] = nil
@@ -641,6 +667,13 @@ function Sim.pactsOf(self: SimState, id: number): { allies: { number }, incoming
 	if set then
 		for other in set do
 			table.insert(allies, other)
+		end
+	end
+	if self.teams[id] then
+		for other, p in self.players do
+			if (not set or not set[other]) and p.alive and self:isTeammate(id, other) then
+				table.insert(allies, other)
+			end
 		end
 	end
 	local now = self.tickCount
@@ -744,6 +777,8 @@ function Sim.removePlayer(self: SimState, id: number)
 		end
 	end
 	self:dropPacts(id)
+	self.shieldUntil[id] = nil
+	self.teams[id] = nil
 	for k = #self.construction, 1, -1 do
 		local c = self.construction[k]
 		if c.owner == id then
@@ -780,6 +815,12 @@ function Sim.spawn(self: SimState, id: number, i: number): boolean
 		end
 	end
 	p.spawned = true
+	local shield = self.config.ShieldSeconds or 0
+	if shield > 0 then
+		-- Fresh sprout: nobody can attack you for a moment (the clock only runs
+		-- while the match is playing, so planting during germination counts from the start).
+		self.shieldUntil[id] = self.tickCount + pactTicks(self, shield)
+	end
 	return true
 end
 
@@ -933,10 +974,16 @@ function Sim.attack(self: SimState, id: number, i: number, share: number): boole
 	if self:isAllied(id, target) then
 		return false -- Symbiosis: allies cannot attack each other
 	end
+	if target ~= NEUTRAL and self:isShielded(target) then
+		return false -- fresh sprout shield
+	end
 	if share ~= share then
 		return false -- NaN
 	end
 	share = math.clamp(share, 0, 1)
+	if target ~= NEUTRAL then
+		self.shieldUntil[id] = nil -- attacking someone ends your own shield
+	end
 
 	-- Fully surrounded by you: annex the whole pocket at once.
 	if self:tryAnnex(id, i) then
@@ -1555,6 +1602,7 @@ function Sim.seaComponentAt(self: SimState, i: number): number
 end
 
 -- Water tiles next to tile i (4 neighbours), in a fixed order.
+-- (Sim.waterAround below, for Fleet.)
 local function waterAround(self: SimState, i: number): { number }
 	local out = {}
 	local a, b, c, d = self:neighbors(i)
@@ -1743,6 +1791,31 @@ local function seaPath(
 	return nil
 end
 
+-- Water route for ships: from any of the water tiles `fromWater` to water
+-- tile `toWater` (both ends included), or nil when they are on different
+-- seas or the search gives up after maxNodes tiles. Rivers are water too.
+function Sim.waterRoute(self: SimState, fromWater: { number }, toWater: number, maxNodes: number?): { number }?
+	local comp = seaComp(self)
+	local goalComp = buffer.readu32(comp, toWater * 4)
+	if goalComp == 0 then
+		return nil
+	end
+	local sources: { number } = {}
+	for _, j in fromWater do
+		if buffer.readu32(comp, j * 4) == goalComp then
+			table.insert(sources, j)
+		end
+	end
+	if #sources == 0 then
+		return nil
+	end
+	return seaPath(self, sources, { [toWater] = true }, toWater, maxNodes or self.config.ShipPathMaxSearch or 30000)
+end
+
+function Sim.waterAround(self: SimState, i: number): { number }
+	return waterAround(self, i)
+end
+
 -- Sea route from land tile `fromTiles` (docks, tried together: the nearest
 -- by path wins) to land tile `to`: { dock, water..., to }, or nil.
 local function routeBetween(self: SimState, fromTiles: { number }, to: number, maxNodes: number): { number }?
@@ -1823,6 +1896,9 @@ function Sim.raft(self: SimState, id: number, target: number, share: number, max
 	if o == WATER or o == WITHERED or o == id or self:isAllied(id, o) then
 		return false
 	end
+	if o ~= NEUTRAL and self:isShielded(o) then
+		return false
+	end
 	if share ~= share then
 		return false
 	end
@@ -1855,6 +1931,10 @@ function Sim.raft(self: SimState, id: number, target: number, share: number, max
 	}
 	self.nextRaftId += 1
 	table.insert(self.rafts, r)
+	if o ~= NEUTRAL then
+		self.shieldUntil[id] = nil
+		self:pushAlert(o, "raft", target, id, send)
+	end
 	return true
 end
 
@@ -1874,8 +1954,8 @@ local function landRaft(self: SimState, r: Raft)
 	if target == WATER then
 		return
 	end
-	if target == WITHERED or self:isAllied(r.owner, target) then
-		p.spores += r.spores -- blasted or allied land: the raft turns back
+	if target == WITHERED or self:isAllied(r.owner, target) or (target ~= NEUTRAL and self:isShielded(target)) then
+		p.spores += r.spores -- blasted, allied or shielded land: the raft turns back
 		return
 	end
 	local defender = self.players[target]
@@ -2172,6 +2252,7 @@ local function weaponDef(self: SimState, kind: string): any
 end
 
 -- A growth loses one level (gone at level 0), e.g. hit by a Wither Pod.
+-- Also Sim.damageGrowth (warships shell coastal buildings).
 local function damageGrowth(self: SimState, g: Growth)
 	if g.level <= 1 then
 		removeGrowth(self, g)
@@ -2182,6 +2263,8 @@ local function damageGrowth(self: SimState, g: Growth)
 	linkGrowth(self, g)
 	self.growthsDirty = true
 end
+
+Sim.damageGrowth = damageGrowth
 
 -- Ticks a launch slot of a Blight Pit of this level stays busy.
 function Sim.pitReloadTicks(self: SimState, level: number): number
@@ -2251,6 +2334,9 @@ function Sim.canLaunch(self: SimState, id: number, target: number, kind: string)
 	if self:isAllied(id, self:ownerAt(target)) then
 		return false, "ally", cost, nil
 	end
+	if self:isShielded(self:ownerAt(target)) then
+		return false, "shield", cost, nil
+	end
 	if self.tickCount < self.graceTicks then
 		return false, "grace", cost, nil
 	end
@@ -2313,6 +2399,22 @@ function Sim.launch(self: SimState, id: number, target: number, kind: string): (
 	}
 	self.nextBombId += 1
 	table.insert(self.bombs, b)
+	self.shieldUntil[id] = nil
+	-- Warn whoever owns the target and anyone with land in the blast.
+	local warned: { [number]: boolean } = {}
+	local r = (def.radius or 1) + (def.scatter or 0)
+	for _, dy in { -r, 0, r } do
+		for _, dx in { -r, 0, r } do
+			local yy = target // w + dy
+			if yy >= 0 and yy < self.height then
+				local o = self:ownerAt(yy * w + (target % w + dx) % w)
+				if o >= 1 and o <= 250 and o ~= id and not warned[o] then
+					warned[o] = true
+					self:pushAlert(o, "bomb", target, id, kind)
+				end
+			end
+		end
+	end
 	return true, nil
 end
 
@@ -2569,6 +2671,124 @@ function Sim.takeBlasts(self: SimState): { BlastEvent }
 	local list = self.blastEvents
 	self.blastEvents = {}
 	return list
+end
+
+----------------------------------------------------------------------------
+-- Extras: spawn shield, recall, aid between allies, teams, alerts
+
+-- Is colony id under its fresh-sprout shield (nobody can attack it)?
+function Sim.isShielded(self: SimState, id: number): boolean
+	local u = self.shieldUntil[id]
+	return u ~= nil and self.tickCount < u
+end
+
+-- Seconds (at 1x) left on every shield, keyed by tostring(id).
+function Sim.shields(self: SimState): { [string]: number }
+	local out = {}
+	local tps = 1 / (self.config.TickSeconds or 0.1)
+	for id, u in self.shieldUntil do
+		if u > self.tickCount then
+			out[tostring(id)] = math.ceil((u - self.tickCount) / tps)
+		end
+	end
+	return out
+end
+
+-- Something is coming at colony `to` (only colonies get alerts).
+function Sim.pushAlert(self: SimState, to: number, kind: string, tile: number, from: number, detail: any)
+	if to < 1 or to > 250 or not self.players[to] then
+		return
+	end
+	if #self.alerts < 256 then
+		table.insert(self.alerts, { to = to, kind = kind, tile = tile, from = from, detail = detail })
+	end
+end
+
+function Sim.takeAlerts(self: SimState): { Alert }
+	local list = self.alerts
+	self.alerts = {}
+	return list
+end
+
+-- Call back attacks: colony id's attacks on `target` (an owner code, or -1
+-- for every attack). RecallKeep of their spores come home (never past the
+-- cap). Returns the spores that came back.
+function Sim.recall(self: SimState, id: number, target: number): number
+	local p = self.players[id]
+	if not p or not p.alive then
+		return 0
+	end
+	local keep = self.config.RecallKeep or 0.8
+	local back = 0
+	for k = #self.attacks, 1, -1 do
+		local a = self.attacks[k]
+		if a.attacker == id and (target == -1 or a.target == target) then
+			back += math.floor(a.spores * keep)
+			table.remove(self.attacks, k)
+		end
+	end
+	if back > 0 then
+		local cap = self:sporeCap(p)
+		back = math.min(back, math.max(0, cap - p.spores))
+		p.spores += back
+	end
+	return back
+end
+
+-- Send `share` of your spores (kind "spores") or nutrients (kind
+-- "nutrients") to an ally. Spores never fill the ally past its cap (the rest
+-- stay home). At most one shipment per AidMinSeconds. Returns the amount sent.
+function Sim.sendAid(self: SimState, from: number, to: number, kind: string, share: number): number
+	local p, q = self.players[from], self.players[to]
+	if not p or not q or from == to or not p.alive or not q.alive or not p.spawned or not q.spawned then
+		return 0
+	end
+	if not self:isAllied(from, to) or share ~= share then
+		return 0
+	end
+	local last = self.lastAid[from]
+	if last and self.tickCount - last < pactTicks(self, self.config.AidMinSeconds or 1) then
+		return 0
+	end
+	share = math.clamp(share, 0, 1)
+	local amount = 0
+	if kind == "spores" then
+		amount = math.floor(math.min(p.spores * share, math.max(0, self:sporeCap(q) - q.spores)))
+		if amount < 1 then
+			return 0
+		end
+		p.spores -= amount
+		q.spores += amount
+	elseif kind == "nutrients" then
+		amount = math.floor(p.nutrients * share)
+		if amount < 1 then
+			return 0
+		end
+		p.nutrients -= amount
+		q.nutrients += amount
+	else
+		return 0
+	end
+	self.lastAid[from] = self.tickCount
+	self:pushAlert(to, "aid", -1, from, { kind = kind, amount = amount })
+	return amount
+end
+
+-- Team mode: teams[id] = team number for every colony on a team (others are
+-- on none). Attacks between new teammates stop and their spores go home.
+function Sim.setTeams(self: SimState, teams: { [number]: number })
+	self.teams = teams
+	for k = #self.attacks, 1, -1 do
+		local atk = self.attacks[k]
+		if self:isTeammate(atk.attacker, atk.target) then
+			local p = self.players[atk.attacker]
+			if p then
+				p.spores = math.min(self:sporeCap(p), p.spores + atk.spores)
+			end
+			table.remove(self.attacks, k)
+		end
+	end
+	self.pactsDirty = true
 end
 
 function Sim.tick(self: SimState)

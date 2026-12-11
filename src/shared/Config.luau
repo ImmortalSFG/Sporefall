@@ -65,7 +65,7 @@ local Config = {
 
 	-- Phase 3: growths (buildings), rafts and trade. Costs are in nutrients;
 	-- see GrowthCost below (each level of a kind you own makes the next dearer).
-	GrowthOrder = { "fruiting", "wall", "dock", "pit", "net" }, -- kindIndex for Action("build", tile, kindIndex)
+	GrowthOrder = { "fruiting", "wall", "dock", "pit", "net", "node" }, -- kindIndex for Action("build", tile, kindIndex)
 	Growths = {
 		fruiting = {
 			name = "Fruiting Body",
@@ -107,6 +107,13 @@ local Config = {
 			baseCost = 2500,
 			radius = 40, -- tiles; fires once at each enemy bomb passing within this range
 			interceptChance = { 0.5, 0.7, 0.85 }, -- by level
+		},
+		node = {
+			name = "Hyphal Node",
+			buildSeconds = 8, -- time to build or upgrade (no level cap)
+			desc = "Grows hyphae (living rails) over your land to your and your allies' buildings within 30 tiles. Sap pulses run along them and pay nutrients on arrival, more when they reach an ally.",
+			baseCost = 1500,
+			radius = 30, -- links to buildings within this many tiles over your / allied land
 		},
 	},
 	-- Phase 4: superweapons. Launched from a Blight Pit; any tile is a target.
@@ -160,6 +167,57 @@ local Config = {
 	MaxTradePods = 40, -- active Drift Pods on the whole map
 	TradeMaxSearch = 12000, -- A* node cap for a trade route (routes are cached; longer ones are skipped)
 	TradePathfindsPerTick = 1, -- new (uncached) trade routes searched per tick
+
+	-- Missing genre basics (Extras): recall, aid, spawn shield, emotes, teams
+	RecallKeep = 0.8, -- recalling an attack brings back this share of its spores
+	ShieldSeconds = 10, -- "fresh sprout" shield after planting: nobody can attack, raft, launch or shoot at you
+	AidMinSeconds = 1, -- at most one aid shipment per second per colony
+	Emotes = { "👋", "😂", "😡", "🤝", "💀", "🍄", "❤️", "👀", "🔥", "😭" },
+	QuickChat = { "Help me!", "Attack %s!", "Truce?", "Thanks!", "Watch out!", "Good game!", "Join me!", "Leave me alone!" },
+	QuickChatTargeted = { [2] = true }, -- these lines name a target colony (and mark it for your allies)
+	TargetMarkSeconds = 20, -- an "Attack X!" mark stays on X for your allies this long
+	EmoteCooldownSeconds = 1.5,
+	GameModes = { "Free for all", "2 teams", "3 teams", "4 teams" }, -- Action("mode", index), host only, before play
+	TeamNames = { "Red Caps", "Blue Gills", "Gold Morels", "Green Molds" },
+	TeamColors = { { 255, 80, 80 }, { 80, 160, 255 }, { 255, 210, 70 }, { 90, 255, 120 } },
+
+	-- Hyphae (Hyphal Node): living rails carrying sap pulses (trade by land)
+	HyphaeRelinkTicks = 10, -- links are rebuilt this often
+	PulseIntervalTicks = 80, -- each node sends a pulse this often (8 s at 1x)
+	PulseSpeed = 1.5, -- tiles per tick
+	PulseBaseNutrients = 20, -- paid on arrival: (base + perTile * length) * node level
+	PulseNutrientsPerTile = 1,
+	PulseAllyBonus = 1.0, -- a pulse to an ally's building pays its owner this share too (and the sender the full value)
+
+	-- Spore warships (Sporeships): built at a Spore Dock, repaired at docks
+	ShipOrder = { "sporeship" },
+	Ships = {
+		sporeship = {
+			name = "Sporeship",
+			desc = "A fungal warship. Needs a Spore Dock. Steals enemy trade pods for nutrients, shoots enemy ships, rafts and coastal buildings, and goes home to a dock to heal when hurt. Click it, then click water to send it there.",
+			baseCost = 2500, -- x ShipCostGrowth per ship you own
+			hp = 1000,
+			speed = 1.0, -- tiles per tick
+			range = 12, -- shoots and hunts within this many tiles
+			huntRange = 24, -- chases trade pods this far from its patrol point
+			damage = 90, -- per shot at ships
+			buildingDamage = 60, -- per shot at buildings (a building loses a level every BuildingHp)
+			raftDamage = 150, -- spores knocked off a raft per shot
+			reloadTicks = 10,
+			stealShare = 0.8, -- share of a stolen pod's value the ship's owner gets
+			repairPerTick = 8,
+			retreatShare = 0.35, -- goes home to repair below this share of hp
+			patrolRadius = 12,
+		},
+	},
+	ShipCostGrowth = 1.5,
+	ShipsPerDockLevel = 2, -- each dock level allows this many ships
+	BuildingHp = 300, -- ship damage a building takes per lost level
+	DockGuardRange = 8, -- docks shoot enemy ships this close
+	DockGuardDamage = 30, -- per dock level, every ShipReloadTicks
+	ShipPathMaxSearch = 30000,
+	ShipScanTicks = 5,
+	BotShipChance = 0.15, -- each think, a wild colony with a dock and spare nutrients may build a ship
 
 	MaxPlayers = 250, -- ids 1..250; 0 = neutral land, 255 = water
 

@@ -2,6 +2,7 @@
 -- Run from the sporefall folder:  luau tests/match_test.luau
 
 local Config = require("../src/shared/Config")
+Config.ShieldSeconds = 0 -- the spawn shield is covered by tests/extras_test.luau
 local WorldMap = require("../src/shared/WorldMap")
 local Sim = require("../src/shared/Sim")
 local Bots = require("../src/shared/Bots")

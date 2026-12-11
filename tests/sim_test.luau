@@ -3,6 +3,7 @@
 -- (Uses string requires, which the luau CLI supports; Roblox does not run this file.)
 
 local Config = require("../src/shared/Config")
+Config.ShieldSeconds = 0 -- the spawn shield is covered by tests/extras_test.luau
 local WorldMap = require("../src/shared/WorldMap")
 local Sim = require("../src/shared/Sim")
 local Bots = require("../src/shared/Bots")
@@ -657,7 +658,7 @@ local function coastalNear(sim, lat: number, lon: number): number
 end
 
 do
-	check("growth order", #Config.GrowthOrder == 5 and Config.GrowthOrder[1] == "fruiting"
+	check("growth order", #Config.GrowthOrder == 6 and Config.GrowthOrder[1] == "fruiting"
 		and Config.GrowthOrder[2] == "wall" and Config.GrowthOrder[3] == "dock")
 	local fb = Config.Growths.fruiting.baseCost
 	check("growth cost formula", Config.GrowthCost("fruiting", 0) == fb
