@@ -7,10 +7,10 @@ the more land you hold.
 
 **Phase 1**: single shared grid, land grab, spreading, elimination.
 
-**Phase 2** (this code):
+**Phase 2**:
 - **Nutrients** (gold): every colony earns `BaseNutrients + NutrientsPerTile * tiles`
   per tick (100 tiles ~ 5/s). Taking a colony's last tile takes all its nutrients.
-  Nothing to spend them on yet (phase 3).
+  Spent on growths (phase 3).
 - **Regrowth curve**: spores regrow fastest with a half-full pool and slowly
   near empty or near the cap, so neither hoarding nor dumping everything pays.
 - **Slower spread**: an attack takes at most `TilesPerSqrtSpore * sqrt(spores)`
@@ -20,6 +20,36 @@ the more land you hold.
   start (ids 250 downward), each with a personality (aggressive / greedy / turtle).
   They grab neutral land first, then pick on the weakest neighbour.
 - **Leaderboard**: the top 5 colonies by tiles are sent to clients once per second.
+
+**Phase 3** (this code): terrain, game speed, and growths (buildings) plus sea crossing.
+- **Growths**: spend nutrients to grow a building on one of your tiles. Building the
+  same kind on a tile that already has it upgrades it (up to its max level); another
+  kind on an occupied tile is refused, and so is a new growth within 2 tiles of one
+  of yours (`GrowthMinSpacing`). Cost: `Config.GrowthCost(kind, ownedLevels)` =
+  `baseCost * 1.6 ^ (levels of that kind you already own)`.
+  - **Fruiting Body** (1200, max 5): +3000 spore cap and +6 spores/tick regrowth per level.
+  - **Chitin Wall** (800, max 5): your tiles within 5 tiles cost an attacker
+    `1 + 0.4 * level` times more (on top of terrain defense, total capped at
+    `MaxDefenseMul`) and each capture attempt succeeds `1 + 0.2 * level` times less often.
+  - **Spore Dock** (1000, max 3): only on a coastal land tile. Lets you send rafts and
+    launches Drift Pods (trade).
+  - When a tile with a growth is taken, the growth goes to the taker one level lower
+    and is destroyed at level 0. Docks never drop below level 1, so taking a dock
+    gets you the dock. A colony that leaves loses its growths.
+- **Rafts**: send a share of your spores by sea to any land tile that is not yours
+  and touches water. The raft leaves from whichever of your docks is nearest by sea
+  (A* over water tiles, 8 neighbours, wraps east-west), moves `RaftSpeed` tiles per
+  tick, then lands: it takes the landing tile (neutral cost, or enemy cost incl.
+  walls; too few spores and the raft is lost) and keeps spreading from that
+  beachhead as a normal attack. At most `MaxRaftsPerPlayer` at sea per colony.
+- **Trade**: every `TradeIntervalTicks` each dock sends a Drift Pod to one of the few
+  nearest docks of another colony on the same sea (its own other docks if there are
+  none). On arrival both owners get `TradeBaseNutrients + TradeNutrientsPerTile *
+  path length` (times `1 + 0.5 * (level - 1)` of the sending dock). Pods cannot be
+  attacked yet.
+- **Wild colonies** spend nutrients on growths by personality (turtles like walls,
+  greedy colonies fruiting bodies and docks) and send rafts from a dock when they
+  have no land neighbours left or only strong ones.
 
 ## Layout
 
@@ -86,7 +116,10 @@ luau tests/sim_test.luau
 
 `Sim.luau` and `Bots.luau` use no Roblox APIs, so they run in the standalone
 `luau` CLI. The test also runs 40 wild colonies for 2 minutes and prints a
-balance summary and the average tick time.
+balance summary and the average tick time, checks growths (build, upgrade,
+refusals, capture), walls slowing a front, a raft from Brittany to New York,
+trade between Brest and Lisbon, and 5 minutes of bots with growths, rafts and
+trade for determinism and tick time.
 
 ## Controls
 
@@ -111,6 +144,9 @@ balance summary and the average tick time.
 - `BotMinCountryTiles` – a country needs this many land tiles to get its own wild colony, named after it (biggest countries first; extra colonies in big countries get names like "North Russia", then fungal names)
 - `Terrain` – per terrain letter (`p` plains, `f` forest, `j` jungle, `d` desert, `t` tundra, `h` hills, `m` mountains, `i` ice, `s`/`w` water): `name` (tooltip), `speed` (chance per tick that a front tile is taken; neutral tiles also cost `NeutralTileCost / speed`) and `defense` (enemy tiles cost `defense / sqrt(speed)` times more). Mountains (speed 0.3, defense 1.8) slow a front to a crawl, so colonies flow around the Alps and Himalaya
 - `SpeedOptions`, `DefaultSpeed` – game speed multipliers (1x, 2x, 3x, 5x); the server runs ticks `TickSeconds / speed` apart
+- `GrowthOrder`, `Growths` – growth kinds (`baseCost`, `maxLevel`, and per kind: `capPerLevel` / `regrowthPerLevel`; `radius` / `defensePerLevel` / `slowPerLevel`; `coastal` / `keepOnCapture` / `tradePerLevel`); `GrowthCostGrowth` (cost x per owned level), `GrowthMinSpacing`, `MaxDefenseMul`
+- `RaftSpeed`, `MaxRaftsPerPlayer`, `RaftMaxSearch`, `BotRaftMaxSearch`, `SeaPathWeight` – rafts and sea pathfinding (A* node caps; heuristic weight > 1 trades a little path length for a lot of speed)
+- `TradeIntervalTicks`, `TradeSpeed`, `TradeBaseNutrients`, `TradeNutrientsPerTile`, `MaxTradePods`, `TradeMaxSearch`, `TradePathfindsPerTick` – Drift Pods (routes are cached; at most this many new route searches per tick)
 - `SendPresets`, `DefaultSend` – the % buttons
 - `MaxPlayers` – colony ids 1..250
 - `WaterColor`, `NeutralColor`, `PlayerColors`, `InteriorDim` – look
@@ -127,6 +163,21 @@ sent about once per second and `nil` otherwise; `speed` is the current game
 speed. Stats and `TileDelta` go out once per server frame that ran at least one
 tick (a delta may cover several ticks at high speed).
 
-`Action` kinds: `("spawn", tile)`, `("attack", tile, share)`, and
+`GetSnapshot` returns `width, height, ownerBuffer, yourId, tickCount, growths`
+(`growths` as in the `Growths` remote below).
+
+`Growths`: fired to everyone whenever any growth is built, upgraded, captured
+or removed (and to each player on join) with the full list
+`{ {tile, kind, level, owner} }`, `kind` one of `GrowthOrder`.
+
+`Rafts`: fired to everyone once per server frame while any raft or Drift Pod is
+at sea, then once with an empty list when the last one arrives:
+`{ {id, owner, x, y, kind, spores} }` with `kind` `"raft"` or `"trade"`,
+`spores` only on rafts, and `x, y` in tile coordinates (tile centre = index +
+0.5), interpolated along the path (also between ticks).
+
+`Action` kinds: `("spawn", tile)`, `("attack", tile, share)`,
+`("build", tile, kindIndex)` (index into `GrowthOrder`; upgrades if the tile
+already has that kind), `("raft", tile, share)`, and
 `("speed", value)` where `value` must be one of `SpeedOptions` (any player may
 change it for now; phase 5 multiplayer should make it host-only or a vote).

@@ -22,6 +22,7 @@ local TILE_COUNT = sim.width * sim.height
 local bots = Bots.new(sim, Config)
 local botCount = bots:spawnAll(Config.BotCount or 0)
 print(string.format("[Sporefall] spawned %d wild colonies", botCount))
+sim:seaComponentAt(0) -- build the sea map now, not in the first raft's tick
 
 ----------------------------------------------------------------------------
 -- Remotes
@@ -44,6 +45,16 @@ Stats.Parent = net
 local Action = Instance.new("RemoteEvent")
 Action.Name = "Action"
 Action.Parent = net
+
+-- Phase 3: every growth as { tile, kind, level, owner } whenever any changes.
+local Growths = Instance.new("RemoteEvent")
+Growths.Name = "Growths"
+Growths.Parent = net
+
+-- Phase 3: rafts and Drift Pods in flight, { id, owner, x, y, kind, spores? }.
+local Rafts = Instance.new("RemoteEvent")
+Rafts.Name = "Rafts"
+Rafts.Parent = net
 
 net.Parent = ReplicatedStorage
 
@@ -87,7 +98,7 @@ end
 -- Actions: validated on arrival, queued, applied at the start of the next tick
 -- so every change belongs to a numbered tick.
 
-type QueuedAction = { id: number, kind: string, tile: number, share: number }
+type QueuedAction = { id: number, kind: string, tile: number, share: number, growth: string? }
 
 local queue: { QueuedAction } = {}
 
@@ -132,37 +143,49 @@ Action.OnServerEvent:Connect(function(plr: Player, kind: any, tileIndex: any, sh
 		end
 		return
 	end
-	if kind ~= "spawn" and kind ~= "attack" then
+	if kind ~= "spawn" and kind ~= "attack" and kind ~= "build" and kind ~= "raft" then
 		return
 	end
 	if not isFiniteNumber(tileIndex) or tileIndex % 1 ~= 0 or tileIndex < 0 or tileIndex >= TILE_COUNT then
 		return
 	end
 	local s = Config.DefaultSend
-	if kind == "attack" then
+	local growth: string? = nil
+	if kind == "attack" or kind == "raft" then
 		if not isFiniteNumber(share) then
 			return
 		end
 		s = math.clamp(share, 0, 1)
+	elseif kind == "build" then
+		-- Action("build", tile, kindIndex): the third argument indexes GrowthOrder.
+		if not isFiniteNumber(share) or share % 1 ~= 0 then
+			return
+		end
+		growth = Config.GrowthOrder[share]
+		if not growth then
+			return
+		end
 	end
 	if not allowAction(plr) then
 		return
 	end
-	table.insert(queue, { id = id, kind = kind, tile = tileIndex, share = s })
+	table.insert(queue, { id = id, kind = kind, tile = tileIndex, share = s, growth = growth })
 end)
 
 GetSnapshot.OnServerInvoke = function(plr: Player)
 	local id = assignId(plr)
 	-- Extra 5th value: the tick this snapshot belongs to, so the client can
-	-- drop deltas it queued before the snapshot arrived.
-	return sim.width, sim.height, sim:snapshot(), id, sim.tickCount
+	-- drop deltas it queued before the snapshot arrived. 6th: every growth.
+	return sim.width, sim.height, sim:snapshot(), id, sim.tickCount, sim:growthsSnapshot()
 end
 
 Players.PlayerAdded:Connect(function(plr)
 	assignId(plr)
+	Growths:FireClient(plr, sim:growthsSnapshot())
 end)
 for _, plr in Players:GetPlayers() do
 	assignId(plr)
+	Growths:FireClient(plr, sim:growthsSnapshot())
 end
 
 Players.PlayerRemoving:Connect(function(plr)
@@ -212,6 +235,10 @@ local function step()
 		if sim.players[a.id] then -- player may have left since queueing
 			if a.kind == "spawn" then
 				sim:spawn(a.id, a.tile)
+			elseif a.kind == "build" then
+				sim:build(a.id, a.tile, a.growth :: string)
+			elseif a.kind == "raft" then
+				sim:raft(a.id, a.tile, a.share)
 			else
 				sim:attack(a.id, a.tile, a.share)
 			end
@@ -230,7 +257,23 @@ local function flush()
 	if changes then
 		TileDelta:FireAllClients(changes, sim.tickCount)
 	end
+	if sim:takeGrowthsChanged() then
+		Growths:FireAllClients(sim:growthsSnapshot())
+	end
 	sendStats()
+end
+
+-- Rafts go out every frame while any is at sea (positions interpolated
+-- between ticks, so they glide), then one empty list when the last lands.
+local raftsActive = false
+local function sendRafts(alpha: number)
+	if #sim.rafts > 0 then
+		raftsActive = true
+		Rafts:FireAllClients(sim:raftsSnapshot(alpha))
+	elseif raftsActive then
+		raftsActive = false
+		Rafts:FireAllClients({})
+	end
 end
 
 local MAX_STEPS_PER_FRAME = 12 -- enough for 5x speed at 60 fps hitches; avoids a death spiral
@@ -251,4 +294,5 @@ RunService.Heartbeat:Connect(function(dt: number)
 	if steps > 0 then
 		flush()
 	end
+	sendRafts(math.clamp(accumulator / tickLen, 0, 1))
 end)

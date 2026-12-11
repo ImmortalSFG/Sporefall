@@ -4,6 +4,7 @@
 -- script only mirrors the owner grid and sends requests.
 
 local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local AssetService = game:GetService("AssetService")
 local UserInputService = game:GetService("UserInputService")
@@ -134,7 +135,7 @@ TileDelta.OnClientEvent:Connect(function(buf: any, tick: any)
 	applyDelta(buf)
 end)
 
-local okSnap, w: number, h: number, snapshot: buffer, myId: number?, snapTick: number = pcall(function()
+local okSnap, w: number, h: number, snapshot: buffer, myId: number?, snapTick: number, snapGrowths: any = pcall(function()
 	return GetSnapshot:InvokeServer()
 end)
 if not okSnap or type(w) ~= "number" or typeof(snapshot) ~= "buffer" then
@@ -474,7 +475,7 @@ title.ZIndex = 5
 -- Stats panel, top-left.
 local hud = Instance.new("Frame")
 hud.Name = "Hud"
-hud.Size = UDim2.fromOffset(280, 4 * 26 + 16)
+hud.Size = UDim2.fromOffset(280, 5 * 26 + 16)
 hud.Position = UDim2.fromOffset(12, 60)
 stylePanel(hud)
 hud.Parent = gui
@@ -482,14 +483,18 @@ hud.Parent = gui
 local sporesLabel = makeLabel("Spores", hud)
 local tilesLabel = makeLabel("Tiles", hud)
 local nutrientsLabel = makeLabel("Nutrients", hud)
+local incomeLabel = makeLabel("Income", hud)
 local flightLabel = makeLabel("InFlight", hud)
-for k, l in { sporesLabel, tilesLabel, nutrientsLabel, flightLabel } do
+for k, l in { sporesLabel, tilesLabel, nutrientsLabel, incomeLabel, flightLabel } do
 	l.Size = UDim2.new(1, -24, 0, 24)
 	l.Position = UDim2.fromOffset(12, 8 + (k - 1) * 26)
 	l.TextXAlignment = Enum.TextXAlignment.Left
 	l.TextSize = 16
 end
 nutrientsLabel.TextColor3 = GOLD
+incomeLabel.TextColor3 = GOLD
+incomeLabel.TextTransparency = 0.25
+incomeLabel.Text = "INCOME  +0.0/s"
 sporesLabel.Text = "SPORES  -"
 tilesLabel.Text = "TILES  0"
 nutrientsLabel.Text = "NUTRIENTS  0"
@@ -722,11 +727,299 @@ for k, v in SPEEDS do
 end
 refreshSpeedButtons()
 
+----------------------------------------------------------------------------
+-- Growths (phase 3): buildings on your own tiles, paid for with nutrients.
+-- The server sends the full list on every change; we keep a tile -> entry map.
+
+local GROWTH_ORDER: { string } = if type(CFG.GrowthOrder) == "table" and #CFG.GrowthOrder > 0
+	then CFG.GrowthOrder
+	else { "fruiting", "wall", "dock" }
+local FALLBACK_NAMES: { [string]: string } = {
+	fruiting = "Fruiting Body",
+	wall = "Chitin Wall",
+	dock = "Spore Dock",
+}
+
+local function growthDef(kind: string): any
+	local g = CFG.Growths
+	if type(g) == "table" and type(g[kind]) == "table" then
+		return g[kind]
+	end
+	return nil
+end
+
+local function growthName(kind: string): string
+	local d = growthDef(kind)
+	if d and type(d.name) == "string" then
+		return d.name
+	end
+	return FALLBACK_NAMES[kind] or kind
+end
+
+local function growthMaxLevel(kind: string): number
+	local d = growthDef(kind)
+	return if d and type(d.maxLevel) == "number" then d.maxLevel else math.huge
+end
+
+type Growth = { tile: number, kind: string, level: number, owner: number }
+local growthList: { Growth } = {}
+local growthAt: { [number]: Growth } = {}
+local myLevels: { [string]: number } = {} -- total levels of each kind you own
+local onGrowthsChanged: () -> () -- defined with the map overlay below
+
+local function setGrowths(list: any)
+	table.clear(growthList)
+	table.clear(growthAt)
+	table.clear(myLevels)
+	if type(list) == "table" then
+		for _, g in list do
+			if
+				type(g) == "table"
+				and type(g.tile) == "number"
+				and type(g.kind) == "string"
+				and g.tile >= 0
+				and g.tile < tileCount
+			then
+				local e: Growth = {
+					tile = g.tile,
+					kind = g.kind,
+					level = if type(g.level) == "number" then g.level else 1,
+					owner = if type(g.owner) == "number" then g.owner else 0,
+				}
+				table.insert(growthList, e)
+				growthAt[e.tile] = e
+				if myId ~= nil and e.owner == myId then
+					myLevels[e.kind] = (myLevels[e.kind] or 0) + e.level
+				end
+			end
+		end
+	end
+	if onGrowthsChanged then
+		onGrowthsChanged()
+	end
+end
+
+-- Nutrient cost of the next level of `kind`, or nil if the config has no costs yet.
+local function growthCost(kind: string): number?
+	local owned = myLevels[kind] or 0
+	if type(CFG.GrowthCost) == "function" then
+		local ok, c = pcall(CFG.GrowthCost, kind, owned)
+		if ok and type(c) == "number" then
+			return c
+		end
+	end
+	local d = growthDef(kind)
+	if d and type(d.baseCost) == "number" then
+		return d.baseCost
+	end
+	return nil
+end
+
+local function hasDock(): boolean
+	return myId ~= nil and (myLevels.dock or 0) > 0
+end
+
+local nutrients = 0
+
+-- Icon shapes, shared by the build buttons and the map icons:
+-- fruiting body = round bulb, chitin wall = square plate, spore dock = diamond.
+local function makeShape(kind: string, parent: Instance, color: Color3): (Frame, UIStroke)
+	local shape = Instance.new("Frame")
+	shape.Name = "Shape"
+	shape.AnchorPoint = Vector2.new(0.5, 0.5)
+	shape.Position = UDim2.fromScale(0.5, 0.5)
+	shape.BackgroundColor3 = PANEL
+	shape.BackgroundTransparency = 0.1
+	shape.BorderSizePixel = 0
+	shape.Active = false
+	local corner = Instance.new("UICorner")
+	if kind == "dock" then
+		shape.Size = UDim2.fromScale(0.72, 0.72)
+		shape.Rotation = 45
+		corner.CornerRadius = UDim.new(0.15, 0)
+	elseif kind == "wall" then
+		shape.Size = UDim2.fromScale(0.9, 0.9)
+		corner.CornerRadius = UDim.new(0.12, 0)
+	else
+		shape.Size = UDim2.fromScale(1, 1)
+		corner.CornerRadius = UDim.new(0.5, 0)
+	end
+	corner.Parent = shape
+	local stroke = addStroke(shape, color, if kind == "wall" then 2.5 else 2)
+	shape.Parent = parent
+	return shape, stroke
+end
+
+----------------------------------------------------------------------------
+-- Build bar, bottom-centre above the send bar. Q / W / E pick a growth and
+-- enter placement mode.
+
+local BUILD_KEYS: { Enum.KeyCode } = {
+	Enum.KeyCode.Q,
+	Enum.KeyCode.W,
+	Enum.KeyCode.E,
+	Enum.KeyCode.R,
+	Enum.KeyCode.T,
+}
+local BUILD_KEY_NAMES = { "Q", "W", "E", "R", "T" }
+local VALID = rgb(if type(CFG.UiValidColor) == "table" then CFG.UiValidColor else { 80, 255, 130 })
+local INVALID = rgb(if type(CFG.UiInvalidColor) == "table" then CFG.UiInvalidColor else { 255, 60, 90 })
+local DISABLED = Color3.fromRGB(90, 100, 130)
+
+local placingKind: string? = nil -- growth kind being placed, nil when not in placement mode
+
+local buildBar = Instance.new("Frame")
+buildBar.Name = "BuildBar"
+buildBar.AnchorPoint = Vector2.new(0.5, 1)
+buildBar.Position = UDim2.new(0.5, 0, 1, -16 - 52 - 10)
+buildBar.Size = UDim2.fromOffset(#GROWTH_ORDER * 188 + 90, 52)
+stylePanel(buildBar)
+buildBar.Parent = gui
+local buildLayout = Instance.new("UIListLayout")
+buildLayout.FillDirection = Enum.FillDirection.Horizontal
+buildLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+buildLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+buildLayout.Padding = UDim.new(0, 8)
+buildLayout.SortOrder = Enum.SortOrder.LayoutOrder
+buildLayout.Parent = buildBar
+
+local buildTitle = makeLabel("BuildTitle", buildBar)
+buildTitle.Size = UDim2.fromOffset(70, 36)
+buildTitle.TextColor3 = ACCENT
+buildTitle.Text = "GROW"
+buildTitle.LayoutOrder = 0
+
+type BuildButton = {
+	button: TextButton,
+	stroke: UIStroke,
+	shapeStroke: UIStroke,
+	name: TextLabel,
+	cost: TextLabel,
+}
+local buildButtons: { BuildButton } = {}
+
+local function refreshBuildButtons()
+	for k, bb in buildButtons do
+		local kind = GROWTH_ORDER[k]
+		local cost = growthCost(kind)
+		local affordable = cost == nil or nutrients >= cost
+		local selected = placingKind == kind
+		local fg = if selected then PANEL elseif affordable then ACCENT else DISABLED
+		bb.button.BackgroundColor3 = if selected then ACCENT else PANEL
+		bb.button.BackgroundTransparency = if selected then 0 else 0.2
+		bb.stroke.Color = if affordable or selected then ACCENT else DISABLED
+		bb.shapeStroke.Color = fg
+		bb.name.TextColor3 = fg
+		bb.name.TextStrokeTransparency = if selected then 1 else 0.3
+		bb.cost.Text = if cost == nil then "?" elseif cost == math.huge then "-" else tostring(math.ceil(cost))
+		bb.cost.TextColor3 = if selected then PANEL elseif affordable then GOLD else DANGER
+		bb.cost.TextStrokeTransparency = if selected then 1 else 0.3
+	end
+end
+
+local showToast: (string, Color3) -> () -- defined below
+
+local function setPlacing(kind: string?)
+	placingKind = kind
+	refreshBuildButtons()
+	if kind then
+		showToast("PLACE " .. string.upper(growthName(kind)) .. "  -  SHIFT: KEEP PLACING  RIGHT CLICK / ESC: CANCEL", ACCENT)
+	end
+end
+
+local function togglePlacing(k: number)
+	local kind = GROWTH_ORDER[k]
+	if not kind then
+		return
+	end
+	setPlacing(if placingKind == kind then nil else kind)
+end
+
+for k, kind in GROWTH_ORDER do
+	local b = Instance.new("TextButton")
+	b.Name = "Build_" .. kind
+	b.Size = UDim2.fromOffset(180, 40)
+	b.LayoutOrder = k
+	b.AutoButtonColor = false
+	b.BorderSizePixel = 0
+	b.Text = ""
+	b.Parent = buildBar
+	addCorner(b, 4)
+	local stroke = addStroke(b, ACCENT, 1)
+
+	local iconHolder = Instance.new("Frame")
+	iconHolder.Name = "Icon"
+	iconHolder.BackgroundTransparency = 1
+	iconHolder.Size = UDim2.fromOffset(20, 20)
+	iconHolder.Position = UDim2.fromOffset(8, 10)
+	iconHolder.Parent = b
+	local _, shapeStroke = makeShape(kind, iconHolder, ACCENT)
+
+	local nameL = makeLabel("Name", b)
+	nameL.Size = UDim2.new(1, -40, 0, 18)
+	nameL.Position = UDim2.fromOffset(34, 3)
+	nameL.TextSize = 14
+	nameL.TextXAlignment = Enum.TextXAlignment.Left
+	nameL.TextTruncate = Enum.TextTruncate.AtEnd
+	local key = BUILD_KEY_NAMES[k]
+	nameL.Text = string.upper(growthName(kind)) .. (if key then " [" .. key .. "]" else "")
+
+	local costL = makeLabel("Cost", b)
+	costL.Size = UDim2.new(1, -40, 0, 16)
+	costL.Position = UDim2.fromOffset(34, 21)
+	costL.TextSize = 13
+	costL.TextXAlignment = Enum.TextXAlignment.Left
+
+	b.Activated:Connect(function()
+		togglePlacing(k)
+	end)
+	buildButtons[k] = { button = b, stroke = stroke, shapeStroke = shapeStroke, name = nameL, cost = costL }
+end
+refreshBuildButtons()
+
+local function setNutrients(n: number)
+	if n ~= nutrients then
+		nutrients = n
+		refreshBuildButtons()
+	end
+end
+
+-- Toast: a short-lived message above the build bar.
+local TOAST_SECONDS = if type(CFG.UiToastSeconds) == "number" then CFG.UiToastSeconds else 2.2
+local toast = makeLabel("Toast", gui)
+toast.AnchorPoint = Vector2.new(0.5, 1)
+toast.Position = UDim2.new(0.5, 0, 1, -16 - 52 - 10 - 52 - 8)
+toast.Size = UDim2.new(1, 0, 0, 26)
+toast.TextSize = 18
+toast.ZIndex = 6
+toast.TextTransparency = 1
+toast.TextStrokeTransparency = 1
+local toastSerial = 0
+
+showToast = function(text: string, color: Color3)
+	toastSerial += 1
+	local serial = toastSerial
+	toast.Text = text
+	toast.TextColor3 = color
+	toast.TextTransparency = 0
+	toast.TextStrokeTransparency = 0.15
+	task.delay(TOAST_SECONDS, function()
+		if serial ~= toastSerial then
+			return
+		end
+		local info = TweenInfo.new(0.4)
+		TweenService:Create(toast, info, { TextTransparency = 1, TextStrokeTransparency = 1 }):Play()
+	end)
+end
+
 -- Latest leaderboard names, for the hover tooltip.
 local boardNameOf: { [number]: string } = {}
 
 local spawned = false
 local alive = true
+
+-- Income: nutrients gained per second, measured over ~1 s windows (spending is ignored).
+local incomeGain, incomeStart, lastNutrients = 0, os.clock(), nil :: number?
 
 StatsEvent.OnClientEvent:Connect(
 	function(
@@ -750,7 +1043,18 @@ StatsEvent.OnClientEvent:Connect(
 		alive = isAlive
 		sporesLabel.Text = string.format("SPORES  %d / %d", spores, cap)
 		tilesLabel.Text = string.format("TILES  %d", tiles)
-		nutrientsLabel.Text = string.format("NUTRIENTS  %d", math.floor(if type(nutrients) == "number" then nutrients else 0))
+		local n = if type(nutrients) == "number" then nutrients else 0
+		nutrientsLabel.Text = string.format("NUTRIENTS  %d", math.floor(n))
+		if lastNutrients ~= nil and n > lastNutrients then
+			incomeGain += n - lastNutrients
+		end
+		lastNutrients = n
+		local now = os.clock()
+		if now - incomeStart >= 1 then
+			incomeLabel.Text = string.format("INCOME  +%.1f/s", incomeGain / (now - incomeStart))
+			incomeGain, incomeStart = 0, now
+		end
+		setNutrients(n)
 		flightLabel.Text = string.format("SPREADING  %d", inFlight)
 		if colonies ~= nil then -- the server sends the board about once a second; keep the last one between
 			updateBoard(colonies)
@@ -790,9 +1094,10 @@ hover.BackgroundTransparency = 1
 hover.BorderSizePixel = 0
 hover.Active = false
 hover.Visible = false
-hover.ZIndex = 2
+hover.ZIndex = 3
 hover.Parent = mapFrame
-addStroke(hover, rgb(Config.HoverColor), 2)
+local HOVER_COLOR = rgb(Config.HoverColor)
+local hoverStroke = addStroke(hover, HOVER_COLOR, 2)
 
 -- Tooltip next to the hover outline: country, terrain and owner.
 local TERRAIN_NAMES: { [string]: string } = {
@@ -822,7 +1127,7 @@ tip.AutomaticSize = Enum.AutomaticSize.XY
 tip.Size = UDim2.fromOffset(0, 0)
 tip.Active = false
 tip.Visible = false
-tip.ZIndex = 3
+tip.ZIndex = 4
 stylePanel(tip)
 tip.Parent = mapFrame
 local tipPad = Instance.new("UIPadding")
@@ -848,9 +1153,11 @@ local function tipLine(name: string, order: number, color: Color3): TextLabel
 	l.ZIndex = 3
 	return l
 end
+local tipAction = tipLine("Action", 0, TEXT)
 local tipCountry = tipLine("Country", 1, ACCENT)
 local tipTerrain = tipLine("Terrain", 2, TEXT)
 local tipOwner = tipLine("Owner", 3, TEXT)
+local tipGrowth = tipLine("Growth", 4, GOLD)
 
 local function setLine(l: TextLabel, text: string?)
 	if text then
@@ -889,6 +1196,13 @@ local function updateTooltip(i: number, anchor: Vector2, box: Vector2)
 	else
 		setLine(tipOwner, nil)
 	end
+	local g = growthAt[i]
+	if g then
+		setLine(tipGrowth, string.format("%s  LV %d", growthName(g.kind), g.level))
+		tipGrowth.TextColor3 = if g.owner >= 1 and g.owner <= 254 then rgb(colorForId(g.owner)) else GOLD
+	else
+		setLine(tipGrowth, nil)
+	end
 	-- To the right of the outline; flip to the left near the screen edge.
 	local ts = tip.AbsoluteSize
 	local screen = mapFrame.AbsoluteSize
@@ -899,6 +1213,356 @@ local function updateTooltip(i: number, anchor: Vector2, box: Vector2)
 	local py = math.clamp(anchor.Y + box.Y / 2 - ts.Y / 2, 4, math.max(4, screen.Y - ts.Y - 4))
 	tip.Position = UDim2.fromOffset(px, py)
 	tip.Visible = true
+end
+
+----------------------------------------------------------------------------
+-- Neighbour helpers (x wraps around the world, y does not; same as paint()).
+
+local function touchesOwner(i: number, o: number): boolean
+	local x = i % w
+	if ownerAt(if x == 0 then i + w - 1 else i - 1) == o then
+		return true
+	end
+	if ownerAt(if x == w - 1 then i - w + 1 else i + 1) == o then
+		return true
+	end
+	if i >= w and ownerAt(i - w) == o then
+		return true
+	end
+	if i + w < tileCount and ownerAt(i + w) == o then
+		return true
+	end
+	return false
+end
+
+-- Does any tile of colony `o` share a border with colony `me`?
+local function colonyTouches(o: number, me: number): boolean
+	for j = 0, tileCount - 1 do
+		if buffer.readu8(owner, j) == o and touchesOwner(j, me) then
+			return true
+		end
+	end
+	return false
+end
+
+-- Is the neutral land region containing `start` connected to colony `me`?
+-- (A neutral attack spreads into every neutral tile on your border, so a
+-- region that does not touch you can only be reached by sea.)
+local visitMark = buffer.create(tileCount * 4)
+local visitGen = 0
+local function neutralRegionTouches(start: number, me: number): boolean
+	visitGen += 1
+	local gen = visitGen
+	local stack: { number } = { start }
+	buffer.writeu32(visitMark, start * 4, gen)
+	local found = false
+	local function step(n: number)
+		local o = buffer.readu8(owner, n)
+		if o == me then
+			found = true
+		elseif o == NEUTRAL and buffer.readu32(visitMark, n * 4) ~= gen then
+			buffer.writeu32(visitMark, n * 4, gen)
+			table.insert(stack, n)
+		end
+	end
+	while #stack > 0 and not found do
+		local i = table.remove(stack) :: number
+		local x = i % w
+		step(if x == 0 then i + w - 1 else i - 1)
+		step(if x == w - 1 then i - w + 1 else i + 1)
+		if i >= w then
+			step(i - w)
+		end
+		if i + w < tileCount then
+			step(i + w)
+		end
+	end
+	return found
+end
+
+----------------------------------------------------------------------------
+-- Map overlay: growth icons and rafts, drawn above the map image and kept
+-- in place on pan / zoom. Instances are pooled.
+
+local overlay = Instance.new("Frame")
+overlay.Name = "Overlay"
+overlay.BackgroundTransparency = 1
+overlay.BorderSizePixel = 0
+overlay.Size = UDim2.fromScale(1, 1)
+overlay.Active = false
+overlay.ZIndex = 2
+overlay.Parent = mapFrame
+
+local ICON_MIN = if type(CFG.GrowthIconMin) == "number" then CFG.GrowthIconMin else 8
+local ICON_MAX = if type(CFG.GrowthIconMax) == "number" then CFG.GrowthIconMax else 28
+
+local function ownerColor(o: number): Color3
+	return if o >= 1 and o <= 254 then rgb(colorForId(o)) else TEXT
+end
+
+type Icon = { root: Frame, stroke: UIStroke, label: TextLabel, kind: string }
+local iconPools: { [string]: { Icon } } = {}
+local activeIcons: { { icon: Icon, g: Growth } } = {}
+
+local function makeIcon(kind: string): Icon
+	local root = Instance.new("Frame")
+	root.Name = "Growth_" .. kind
+	root.AnchorPoint = Vector2.new(0.5, 0.5)
+	root.BackgroundTransparency = 1
+	root.BorderSizePixel = 0
+	root.Active = false
+	root.Parent = overlay
+	local _, stroke = makeShape(kind, root, ACCENT)
+	local label = Instance.new("TextLabel")
+	label.Name = "Level"
+	label.BackgroundTransparency = 1
+	label.Size = UDim2.fromScale(1, 1)
+	label.FontFace = FONT
+	label.TextScaled = true
+	label.TextStrokeColor3 = PANEL
+	label.TextStrokeTransparency = 0.2
+	label.ZIndex = 2
+	label.Parent = root
+	local limit = Instance.new("UITextSizeConstraint")
+	limit.MinTextSize = 6
+	limit.MaxTextSize = 14
+	limit.Parent = label
+	return { root = root, stroke = stroke, label = label, kind = kind }
+end
+
+local function acquireIcon(kind: string): Icon
+	local pool = iconPools[kind]
+	local icon = if pool and #pool > 0 then table.remove(pool) :: Icon else makeIcon(kind)
+	icon.root.Visible = true
+	return icon
+end
+
+onGrowthsChanged = function()
+	for _, a in activeIcons do
+		a.icon.root.Visible = false
+		local pool = iconPools[a.icon.kind]
+		if not pool then
+			pool = {}
+			iconPools[a.icon.kind] = pool
+		end
+		table.insert(pool, a.icon)
+	end
+	table.clear(activeIcons)
+	for _, g in growthList do
+		local icon = acquireIcon(g.kind)
+		local c = ownerColor(g.owner)
+		icon.stroke.Color = c
+		icon.label.TextColor3 = c
+		icon.label.Text = tostring(g.level)
+		table.insert(activeIcons, { icon = icon, g = g })
+	end
+	refreshBuildButtons()
+end
+
+-- Rafts (spore rafts and trade pods) at float tile coordinates.
+type Raft = {
+	root: Frame,
+	tx: number,
+	ty: number,
+	dx: number,
+	dy: number,
+	gen: number,
+	trade: boolean,
+	owner: number,
+}
+local rafts: { [any]: Raft } = {}
+local raftPool: { Frame } = {}
+local raftGen = 0
+
+local function acquireRaftFrame(): Frame
+	local f = table.remove(raftPool)
+	if f then
+		f.Visible = true
+		return f
+	end
+	local root = Instance.new("Frame")
+	root.Name = "Raft"
+	root.AnchorPoint = Vector2.new(0.5, 0.5)
+	root.BorderSizePixel = 0
+	root.Active = false
+	root.ZIndex = 3
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0.5, 0)
+	corner.Parent = root
+	addStroke(root, PANEL, 1.5)
+	root.Parent = overlay
+	return root
+end
+
+local MAX_RAFTS = if type(CFG.MaxRaftsPerPlayer) == "number" then CFG.MaxRaftsPerPlayer else math.huge
+
+local function myRaftsAtSea(): number
+	local n = 0
+	for _, e in rafts do
+		if not e.trade and e.owner == myId then
+			n += 1
+		end
+	end
+	return n
+end
+
+local function setRafts(list: any)
+	raftGen += 1
+	if type(list) == "table" then
+		for _, r in list do
+			if type(r) == "table" and r.id ~= nil and type(r.x) == "number" and type(r.y) == "number" then
+				local rx: number, ry: number = r.x, r.y
+				local e: Raft? = rafts[r.id]
+				if not e then
+					local root = acquireRaftFrame()
+					local trade = r.kind == "trade"
+					local o = if type(r.owner) == "number" then r.owner else 0
+					local c = ownerColor(o)
+					root.BackgroundColor3 = if trade then c:Lerp(GOLD, 0.65) else c
+					local stroke = root:FindFirstChildOfClass("UIStroke")
+					if stroke then
+						stroke.Color = if trade then c else PANEL
+					end
+					e = { root = root, tx = rx, ty = ry, dx = rx, dy = ry, gen = raftGen, trade = trade, owner = o }
+					rafts[r.id] = e
+				end
+				local cur = e :: Raft
+				if math.abs(rx - cur.dx) > w / 2 then
+					cur.dx = rx -- wrapped around the date line: jump instead of sliding across the map
+				end
+				cur.tx, cur.ty, cur.gen = rx, ry, raftGen
+			end
+		end
+	end
+	for id, e in rafts do
+		if e.gen ~= raftGen then
+			e.root.Visible = false
+			table.insert(raftPool, e.root)
+			rafts[id] = nil
+		end
+	end
+end
+
+RunService.RenderStepped:Connect(function(dt: number)
+	local size = baseSize() * zoom
+	local cellX = size.X / w
+	local screen = mapFrame.AbsoluteSize
+	local iconPx = math.clamp(cellX * 1.3, ICON_MIN, ICON_MAX)
+	local iconSize = UDim2.fromOffset(iconPx, iconPx)
+	for _, a in activeIcons do
+		local t = a.g.tile
+		local p = offset + Vector2.new(((t % w) + 0.5) / w, ((t // w) + 0.5) / h) * size
+		local root = a.icon.root
+		local vis = p.X > -iconPx and p.Y > -iconPx and p.X < screen.X + iconPx and p.Y < screen.Y + iconPx
+		root.Visible = vis
+		if vis then
+			root.Position = UDim2.fromOffset(p.X, p.Y)
+			root.Size = iconSize
+		end
+	end
+	if next(rafts) ~= nil then
+		local alpha = 1 - math.exp(-dt * 12)
+		local raftPx = math.clamp(cellX * 0.9, 6, 16)
+		local tradePx = math.max(4, raftPx * 0.65)
+		for _, e in rafts do
+			e.dx += (e.tx - e.dx) * alpha
+			e.dy += (e.ty - e.dy) * alpha
+			-- +0.5: tile coordinates count from the tile's corner, draw at its centre
+			local p = offset + Vector2.new(e.dx / w, e.dy / h) * size
+			local px = if e.trade then tradePx else raftPx
+			e.root.Position = UDim2.fromOffset(p.X, p.Y)
+			e.root.Size = UDim2.fromOffset(px, px)
+		end
+	end
+end)
+
+-- Hook the phase 3 remotes without blocking if the server does not have them.
+local function hookRemote(name: string, fn: (any) -> ())
+	local ev = net:FindFirstChild(name)
+	if ev and ev:IsA("RemoteEvent") then
+		ev.OnClientEvent:Connect(fn)
+		return
+	end
+	task.spawn(function()
+		local e = net:WaitForChild(name, 30)
+		if e and e:IsA("RemoteEvent") then
+			(e :: RemoteEvent).OnClientEvent:Connect(fn)
+		else
+			warn("[Sporefall] remote " .. name .. " not found; feature disabled")
+		end
+	end)
+end
+
+setGrowths(snapGrowths)
+hookRemote("Growths", setGrowths)
+hookRemote("Rafts", setRafts)
+
+----------------------------------------------------------------------------
+-- Placement checks (client-side guess; the server decides).
+
+local function costText(cost: number?): string
+	return if cost == nil then "?" elseif cost == math.huge then "-" else tostring(math.ceil(cost))
+end
+
+local SPACING = if type(CFG.GrowthMinSpacing) == "number" then CFG.GrowthMinSpacing else 0
+
+-- Is another of your growths within GrowthMinSpacing tiles (Chebyshev, x wraps)?
+local function tooCloseToOwnGrowth(i: number): boolean
+	if SPACING <= 0 then
+		return false
+	end
+	local x, y = i % w, i // w
+	for _, g in growthList do
+		if g.owner == myId and g.tile ~= i then
+			local dx = math.abs(g.tile % w - x)
+			dx = math.min(dx, w - dx)
+			if dx <= SPACING and math.abs(g.tile // w - y) <= SPACING then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+-- Returns whether `kind` can be built / upgraded on tile `i`, and the tooltip text.
+local function evalPlacement(i: number, kind: string): (boolean, string)
+	if not myId then
+		return false, "Spectating"
+	elseif not spawned then
+		return false, "Plant your colony first"
+	elseif not alive then
+		return false, "Your colony was wiped out"
+	end
+	if ownerAt(i) ~= myId then
+		return false, "Build on your own land"
+	end
+	local name = growthName(kind)
+	local cost = growthCost(kind)
+	local text: string
+	local g = growthAt[i]
+	if g then
+		if g.kind ~= kind then
+			return false, "Tile has a " .. growthName(g.kind)
+		end
+		if g.level >= growthMaxLevel(kind) then
+			return false, name .. " is at max level"
+		end
+		text = string.format("Upgrade to level %d (%s)", g.level + 1, costText(cost))
+	else
+		local def = growthDef(kind)
+		local coastal = if def and def.coastal ~= nil then def.coastal == true else kind == "dock"
+		if coastal and not touchesOwner(i, WATER) then
+			return false, name .. " must touch water"
+		end
+		if tooCloseToOwnGrowth(i) then
+			return false, "Too close to another growth"
+		end
+		text = string.format("Build %s (%s)", name, costText(cost))
+	end
+	if cost and nutrients < cost then
+		return false, string.format("%s - need %s nutrients", text, costText(cost))
+	end
+	return true, text
 end
 
 RunService.RenderStepped:Connect(function()
@@ -916,6 +1580,16 @@ RunService.RenderStepped:Connect(function()
 	hover.Position = UDim2.fromOffset(pos.X, pos.Y)
 	hover.Size = UDim2.fromOffset(box.X, box.Y)
 	hover.Visible = true
+	if placingKind then
+		local ok, text = evalPlacement(i, placingKind)
+		local c = if ok then VALID else INVALID
+		hoverStroke.Color = c
+		tipAction.TextColor3 = c
+		setLine(tipAction, text)
+	else
+		hoverStroke.Color = HOVER_COLOR
+		setLine(tipAction, nil)
+	end
 	updateTooltip(i, pos, box)
 end)
 
@@ -929,8 +1603,37 @@ local NUMBER_KEYS: { [Enum.KeyCode]: number } = {
 	[Enum.KeyCode.Four] = 4,
 }
 
+local BUILD_KEY_INDEX: { [Enum.KeyCode]: number } = {}
+for k, key in BUILD_KEYS do
+	if k <= #GROWTH_ORDER then
+		BUILD_KEY_INDEX[key] = k
+	end
+end
+
 local panning = false
 local panLast = Vector2.zero
+local rightDownAt = Vector2.zero
+local CLICK_SLOP = 6 -- px a right press may move and still count as a click (cancel)
+
+local function shiftHeld(): boolean
+	return UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) or UserInputService:IsKeyDown(Enum.KeyCode.RightShift)
+end
+
+local function placeAt(i: number, kind: string)
+	local ok, text = evalPlacement(i, kind)
+	if not ok then
+		showToast(string.upper(text), INVALID)
+		return
+	end
+	local k = table.find(GROWTH_ORDER, kind)
+	if not k then
+		return
+	end
+	Action:FireServer("build", i, k)
+	if not shiftHeld() then
+		setPlacing(nil)
+	end
+end
 
 local function onClick()
 	if not myId or (spawned and not alive) then
@@ -940,17 +1643,39 @@ local function onClick()
 	if not i then
 		return
 	end
+	if placingKind then
+		placeAt(i, placingKind)
+		return
+	end
+	local me = myId :: number
 	local o = ownerAt(i)
 	if not spawned then
 		if o == NEUTRAL then
 			Action:FireServer("spawn", i, share)
 		end
-	elseif o ~= WATER and o ~= myId then
-		Action:FireServer("attack", i, share)
+	elseif o ~= WATER and o ~= me then
+		-- Reachable by land: the tile touches you, or (attacks hit a whole
+		-- colony) its colony / neutral region shares a border with you.
+		local byLand = touchesOwner(i, me)
+			or (if o == NEUTRAL then neutralRegionTouches(i, me) else colonyTouches(o, me))
+		if byLand then
+			Action:FireServer("attack", i, share)
+		elseif hasDock() and myRaftsAtSea() >= MAX_RAFTS then
+			showToast(string.format("ALL %d RAFTS ARE AT SEA", MAX_RAFTS), DANGER)
+		elseif hasDock() then
+			Action:FireServer("raft", i, share)
+			showToast("RAFT LAUNCHED", ACCENT)
+		else
+			showToast("NEED A SPORE DOCK TO CROSS WATER", DANGER)
+		end
 	end
 end
 
 UserInputService.InputBegan:Connect(function(input: InputObject, processed: boolean)
+	if input.KeyCode == Enum.KeyCode.Escape and placingKind then
+		setPlacing(nil)
+		return
+	end
 	if processed then
 		return
 	end
@@ -959,10 +1684,14 @@ UserInputService.InputBegan:Connect(function(input: InputObject, processed: bool
 	elseif input.UserInputType == Enum.UserInputType.MouseButton2 then
 		panning = true
 		panLast = UserInputService:GetMouseLocation()
+		rightDownAt = panLast
 	elseif input.UserInputType == Enum.UserInputType.Keyboard then
 		local k = NUMBER_KEYS[input.KeyCode]
+		local b = BUILD_KEY_INDEX[input.KeyCode]
 		if k then
 			selectPreset(k)
+		elseif b then
+			togglePlacing(b)
 		elseif input.KeyCode == Enum.KeyCode.Comma then
 			stepSpeed(-1)
 		elseif input.KeyCode == Enum.KeyCode.Period then
@@ -974,6 +1703,10 @@ end)
 UserInputService.InputEnded:Connect(function(input: InputObject)
 	if input.UserInputType == Enum.UserInputType.MouseButton2 then
 		panning = false
+		-- A right click (not a drag) cancels placement mode.
+		if placingKind and (UserInputService:GetMouseLocation() - rightDownAt).Magnitude <= CLICK_SLOP then
+			setPlacing(nil)
+		end
 	end
 end)
 

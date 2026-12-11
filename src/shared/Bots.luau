@@ -20,6 +20,9 @@ export type Bot = {
 	enemyBias: number, -- chance to hit a weak colony even while neutral land is left
 	nextThink: number,
 	border: { number }, -- own tiles last seen touching something else
+	growthWeights: { [string]: number }, -- how much this bot likes each growth kind
+	thinks: number, -- decisions so far (spending is checked every few)
+	coast: number, -- an own coastal tile seen recently (-1 = none)
 }
 
 local Bots = {}
@@ -82,6 +85,9 @@ local function makeBot(sim: any, id: number, period: number, k: number): Bot
 			enemyBias = 0.3,
 			nextThink = 0,
 			border = {},
+			growthWeights = {},
+			thinks = 0,
+			coast = -1,
 		}
 	elseif r < 0.75 then
 		b = {
@@ -93,6 +99,9 @@ local function makeBot(sim: any, id: number, period: number, k: number): Bot
 			enemyBias = 0.05,
 			nextThink = 0,
 			border = {},
+			growthWeights = {},
+			thinks = 0,
+			coast = -1,
 		}
 	else
 		b = {
@@ -104,7 +113,18 @@ local function makeBot(sim: any, id: number, period: number, k: number): Bot
 			enemyBias = 0,
 			nextThink = 0,
 			border = {},
+			growthWeights = {},
+			thinks = 0,
+			coast = -1,
 		}
+	end
+	-- Growth preferences: turtles wall up, greedy colonies grow and trade.
+	if b.personality == "aggressive" then
+		b.growthWeights = { fruiting = 0.55, wall = 0.25, dock = 0.2 }
+	elseif b.personality == "greedy" then
+		b.growthWeights = { fruiting = 0.45, wall = 0.15, dock = 0.4 }
+	else
+		b.growthWeights = { fruiting = 0.3, wall = 0.6, dock = 0.1 }
 	end
 	-- Stagger first decisions so bots do not all think on the same tick.
 	b.nextThink = sim.tickCount + 1 + (k % period)
@@ -388,17 +408,126 @@ local function scanNeighbours(sim: any, cfg: any, b: Bot): ({ number }, { [numbe
 	return owners, tileOf
 end
 
+-- Spend nutrients on a growth: pick a kind by personality, upgrade one we
+-- have or find a few candidate tiles (a handful of samples, no grid scans).
+local function maybeBuild(self: BotsState, b: Bot, p: any)
+	local sim, cfg = self.sim, self.config
+	local order = cfg.GrowthOrder
+	if not order or not cfg.Growths then
+		return
+	end
+	local r = sim:random()
+	local kind = order[#order]
+	for _, k in order do
+		local wgt = b.growthWeights[k] or 0
+		if r < wgt then
+			kind = k
+			break
+		end
+		r -= wgt
+	end
+	if p.nutrients < sim:growthCost(b.id, kind) then
+		return -- saving up
+	end
+	-- Upgrade an existing growth of that kind half the time.
+	if sim:random() < 0.5 then
+		for _, g in p.growths do
+			if g.kind == kind and sim:canBuild(b.id, g.tile, kind) then
+				sim:build(b.id, g.tile, kind)
+				return
+			end
+		end
+	end
+	local function try(i: number): boolean
+		return i >= 0 and sim:canBuild(b.id, i, kind) and sim:build(b.id, i, kind)
+	end
+	if kind == "wall" then
+		-- On the border, where the fighting is.
+		for _ = 1, 6 do
+			if #b.border == 0 then
+				break
+			end
+			if try(b.border[math.floor(sim:random() * #b.border) + 1]) then
+				return
+			end
+		end
+	elseif kind == "dock" then
+		if b.coast >= 0 and try(b.coast) then
+			return
+		end
+		for _ = 1, 12 do
+			local i = sim:randomTileOf(b.id)
+			if i >= 0 and sim:isCoastal(i) then
+				b.coast = i
+				if try(i) then
+					return
+				end
+			end
+		end
+		return
+	end
+	for _ = 1, 6 do
+		if try(sim:randomTileOf(b.id)) then
+			return
+		end
+	end
+end
+
+-- Blocked on land (or an island): ship spores to a nearby coast from a dock.
+local function maybeRaft(self: BotsState, b: Bot, p: any)
+	local sim = self.sim
+	if sim:raftCount(b.id) > 0 then
+		return
+	end
+	local dock = -1
+	for _, g in p.growths do
+		if g.kind == "dock" then
+			dock = g.tile
+			break
+		end
+	end
+	if dock < 0 then
+		return
+	end
+	local w, h = sim.width, sim.height
+	local dx0, dy0 = dock % w, dock // w
+	local myDensity = p.spores / math.max(1, p.tiles)
+	for _ = 1, 24 do
+		local x = (dx0 + math.floor(sim:random() * 81) - 40) % w
+		local y = dy0 + math.floor(sim:random() * 51) - 25
+		if y >= 0 and y < h then
+			local i = y * w + x
+			local o = sim:ownerAt(i)
+			if o ~= WATER and o ~= b.id and sim:isCoastal(i) then
+				local ok = o == NEUTRAL
+				if not ok then
+					local d = sim.players[o]
+					ok = d ~= nil and d.tiles > 0 and d.spores / d.tiles <= myDensity * b.avoidRatio
+				end
+				if ok and sim:raft(b.id, i, b.share, self.config.BotRaftMaxSearch) then
+					return
+				end
+			end
+		end
+	end
+end
+
 local function think(self: BotsState, b: Bot)
 	local sim = self.sim
 	local p = sim.players[b.id]
 	if not p or not p.alive or p.tiles == 0 then
 		return
 	end
+	b.thinks += 1
+	if b.thinks % 3 == 0 and p.growths then
+		maybeBuild(self, b, p)
+	end
 	if p.spores < sim:sporeCap(p) * b.threshold then
 		return
 	end
 	local owners, tileOf = scanNeighbours(sim, self.config, b)
 	if #owners == 0 then
+		maybeRaft(self, b, p)
 		return
 	end
 
@@ -422,6 +551,8 @@ local function think(self: BotsState, b: Bot)
 		sim:attack(b.id, neutralTile, b.share)
 	elseif weakest >= 0 then
 		sim:attack(b.id, tileOf[weakest], b.share)
+	else
+		maybeRaft(self, b, p) -- only strong neighbours left: try the sea
 	end
 end
 

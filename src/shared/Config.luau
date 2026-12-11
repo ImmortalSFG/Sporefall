@@ -56,6 +56,50 @@ local Config = {
 	SpeedOptions = { 1, 2, 3, 5 }, -- game speed multipliers (ticks run TickSeconds / speed apart)
 	DefaultSpeed = 1,
 
+	-- Phase 3: growths (buildings), rafts and trade. Costs are in nutrients;
+	-- see GrowthCost below (each level of a kind you own makes the next dearer).
+	GrowthOrder = { "fruiting", "wall", "dock" }, -- kindIndex for Action("build", tile, kindIndex)
+	Growths = {
+		fruiting = {
+			name = "Fruiting Body",
+			baseCost = 1200,
+			maxLevel = 5,
+			capPerLevel = 3000, -- + spore cap per level
+			regrowthPerLevel = 6, -- + spores per tick per level (while below the cap)
+		},
+		wall = {
+			name = "Chitin Wall",
+			baseCost = 800,
+			maxLevel = 5,
+			radius = 5, -- own tiles within this many tiles are defended
+			defensePerLevel = 0.4, -- enemy cost x (1 + this * level)
+			slowPerLevel = 0.2, -- enemy capture chance / (1 + this * level)
+		},
+		dock = {
+			name = "Spore Dock",
+			baseCost = 1000,
+			maxLevel = 3,
+			coastal = true, -- land tile touching water (4 neighbours)
+			keepOnCapture = true, -- taking the tile takes the dock (level - 1, but at least 1)
+			tradePerLevel = 0.5, -- trade value x (1 + this * (level - 1))
+		},
+	},
+	GrowthCostGrowth = 1.6, -- cost = baseCost * this ^ (levels of that kind you own)
+	GrowthMinSpacing = 2, -- no two of your growths within this many tiles (Chebyshev)
+	MaxDefenseMul = 5, -- cap on terrain defense x wall defense for enemy tile cost
+	RaftSpeed = 1.5, -- tiles per tick
+	MaxRaftsPerPlayer = 3,
+	RaftMaxSearch = 40000, -- A* node cap for a raft path
+	BotRaftMaxSearch = 6000, -- smaller cap for wild colonies' rafts (they only aim nearby)
+	SeaPathWeight = 1.5, -- A* heuristic weight (>1: much faster, paths a little longer than shortest)
+	TradeIntervalTicks = 50, -- each dock may launch a Drift Pod this often
+	TradeSpeed = 2, -- tiles per tick
+	TradeBaseNutrients = 10, -- each owner gets this + TradeNutrientsPerTile * path length on arrival
+	TradeNutrientsPerTile = 0.4,
+	MaxTradePods = 40, -- active Drift Pods on the whole map
+	TradeMaxSearch = 8000, -- A* node cap for a trade route (routes are cached; longer ones are skipped)
+	TradePathfindsPerTick = 1, -- new (uncached) trade routes searched per tick
+
 	MaxPlayers = 250, -- ids 1..250; 0 = neutral land, 255 = water
 
 	-- Map colours (R, G, B in 0..255). The map uses WorldMap.Palette (natural
@@ -89,6 +133,21 @@ local Config = {
 	UiDangerColor = { 255, 70, 130 },
 	UiGoldColor = { 255, 210, 70 }, -- nutrients
 	HoverColor = { 0, 240, 255 }, -- outline around the tile under the mouse
+	UiValidColor = { 80, 255, 130 }, -- placement outline / tooltip when a growth can go here
+	UiInvalidColor = { 255, 60, 90 }, -- ... and when it cannot
+	UiToastSeconds = 2.2, -- how long short messages ("Raft launched") stay up
+	GrowthIconMin = 8, -- growth icon size on the map, px (scales with zoom)
+	GrowthIconMax = 28,
 }
+
+-- Nutrients for the next growth or upgrade of `kind`, given the total levels
+-- of that kind the player already owns. Used by the server and the client.
+function Config.GrowthCost(kind: string, ownedLevels: number): number
+	local g = (Config.Growths :: any)[kind]
+	if not g then
+		return math.huge
+	end
+	return math.floor(g.baseCost * Config.GrowthCostGrowth ^ ownedLevels + 0.5)
+end
 
 return Config

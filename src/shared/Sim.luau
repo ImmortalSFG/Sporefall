@@ -1,4 +1,5 @@
 --!strict
+--!native
 -- Sporefall simulation: the tile grid, spore pools and spreading.
 --
 -- Pure Luau with no Roblox APIs, so it runs in Studio and in the standalone
@@ -20,6 +21,34 @@ export type Player = {
 	nutrients: number, -- gold; spent in phase 3
 	tileList: { number }, -- every tile this colony owns (unordered)
 	isBot: boolean,
+	growths: { Growth }, -- growths this colony owns, in build/capture order
+	growthLevels: { [string]: number }, -- total levels owned per growth kind
+	tradeIncome: number, -- nutrients earned from Drift Pods so far
+}
+
+-- A building on one land tile (phase 3). kind is a key of config.Growths.
+export type Growth = {
+	tile: number,
+	kind: string,
+	level: number,
+	owner: number,
+	slot: number, -- index in sim.growthList
+}
+
+-- A spore raft (kind "raft": carries spores to a landing tile) or a Drift
+-- Pod (kind "trade": carries nutrients between two docks). path[1] is the
+-- launching dock, path[#path] the landing tile / destination dock, the rest
+-- water tiles; pos runs from 0 to #path - 1.
+export type Raft = {
+	id: number,
+	owner: number,
+	kind: string,
+	spores: number,
+	path: { number },
+	pos: number,
+	speed: number,
+	dest: number,
+	value: number, -- trade: nutrients each owner gets on arrival
 }
 
 export type Attack = {
@@ -54,6 +83,24 @@ export type SimState = typeof(setmetatable(
 		changedList: { number },
 		tickCount: number,
 		rngState: number,
+		-- Phase 3: growths, rafts, trade
+		growthByTile: { [number]: Growth },
+		growthList: { Growth },
+		growthsDirty: boolean,
+		fruitCap: number, -- spore cap per Fruiting Body level
+		fruitRegrowth: number, -- regrowth per tick per Fruiting Body level
+		wallRadius2: number,
+		wallDefense: number,
+		wallSlow: number,
+		rafts: { Raft },
+		nextRaftId: number,
+		tradePods: number, -- active rafts of kind "trade"
+		seaComp: buffer?, -- u32 per tile: water component id (0 = land), built lazily
+		pathCache: { [number]: { number } | false }, -- dock-to-dock sea routes (water never changes)
+		pathCacheSize: number,
+		seasAt: { [number]: { [number]: boolean } }, -- water components touching a tile (cache)
+		pathfindsLeft: number,
+		search: any, -- A* scratch buffers, built lazily
 	},
 	Sim
 ))
@@ -149,6 +196,10 @@ function Sim.new(map: any, config: any, seed: number?): SimState
 		enemyCostMul[b] = defense / math.sqrt(speed)
 	end
 
+	local growthDefs = config.Growths or {}
+	local fruit: any = growthDefs.fruiting or {}
+	local wall: any = growthDefs.wall or {}
+
 	local self = setmetatable({
 		width = w,
 		height = h,
@@ -167,6 +218,23 @@ function Sim.new(map: any, config: any, seed: number?): SimState
 		changedList = {},
 		tickCount = 0,
 		rngState = (seed or config.Seed or 1) % 2147483647,
+		growthByTile = {},
+		growthList = {},
+		growthsDirty = false,
+		fruitCap = fruit.capPerLevel or 0,
+		fruitRegrowth = fruit.regrowthPerLevel or 0,
+		wallRadius2 = (wall.radius or 0) * (wall.radius or 0),
+		wallDefense = wall.defensePerLevel or 0,
+		wallSlow = wall.slowPerLevel or 0,
+		rafts = {},
+		nextRaftId = 1,
+		tradePods = 0,
+		seaComp = nil :: buffer?,
+		pathCache = {},
+		pathCacheSize = 0,
+		seasAt = {},
+		pathfindsLeft = 0,
+		search = nil :: any,
 	}, Sim)
 	if self.rngState <= 0 then
 		self.rngState += 2147483646
@@ -235,6 +303,65 @@ function Sim.neighbors(self: SimState, i: number): (number, number, number, numb
 	return left, right, up, down
 end
 
+-- Squared distance between tiles i and j, wrapping east-west.
+local function dist2(self: SimState, i: number, j: number): number
+	local w = self.width
+	local dx = math.abs(i % w - j % w)
+	dx = math.min(dx, w - dx)
+	local dy = i // w - j // w
+	return dx * dx + dy * dy
+end
+Sim.dist2 = dist2
+
+-- Growth bookkeeping: each growth sits in sim.growthByTile, in
+-- sim.growthList (slot) and in its owner's growths / growthLevels.
+local function unlinkGrowth(self: SimState, g: Growth)
+	local p = self.players[g.owner]
+	if p then
+		local k = table.find(p.growths, g)
+		if k then
+			table.remove(p.growths, k)
+		end
+		p.growthLevels[g.kind] = (p.growthLevels[g.kind] or 0) - g.level
+	end
+end
+
+local function linkGrowth(self: SimState, g: Growth)
+	local p = self.players[g.owner]
+	if p then
+		table.insert(p.growths, g)
+		p.growthLevels[g.kind] = (p.growthLevels[g.kind] or 0) + g.level
+	end
+end
+
+local function removeGrowth(self: SimState, g: Growth)
+	unlinkGrowth(self, g)
+	self.growthByTile[g.tile] = nil
+	local list = self.growthList
+	local last = list[#list]
+	list[g.slot] = last
+	last.slot = g.slot
+	list[#list] = nil
+	self.growthsDirty = true
+end
+
+-- Tile i changed hands: its growth goes to the new owner one level lower
+-- (gone at level 0, or when the land goes back to neutral). Kinds with
+-- keepOnCapture (docks) never drop below level 1, so taking one gets it.
+local function captureGrowth(self: SimState, g: Growth, newOwner: number)
+	local defs = self.config.Growths
+	local keep = defs and defs[g.kind] and defs[g.kind].keepOnCapture
+	if not self.players[newOwner] or (g.level <= 1 and not keep) then
+		removeGrowth(self, g)
+		return
+	end
+	unlinkGrowth(self, g)
+	g.level = math.max(1, g.level - 1)
+	g.owner = newOwner
+	linkGrowth(self, g)
+	self.growthsDirty = true
+end
+
 function Sim.setOwner(self: SimState, i: number, newOwner: number)
 	local old = buffer.readu8(self.owner, i)
 	if old == newOwner then
@@ -270,10 +397,16 @@ function Sim.setOwner(self: SimState, i: number, newOwner: number)
 		self.changed[i] = true
 		table.insert(self.changedList, i)
 	end
+	local g = self.growthByTile[i]
+	if g then
+		captureGrowth(self, g, newOwner)
+	end
 end
 
 function Sim.sporeCap(self: SimState, p: Player): number
-	return self.config.BaseSporeCap + p.tiles * self.config.SporeCapPerTile
+	return self.config.BaseSporeCap
+		+ p.tiles * self.config.SporeCapPerTile
+		+ (p.growthLevels.fruiting or 0) * self.fruitCap
 end
 
 ----------------------------------------------------------------------------
@@ -292,6 +425,9 @@ function Sim.addPlayer(self: SimState, id: number, name: string, isBot: boolean?
 		nutrients = self.config.StartNutrients or 0,
 		tileList = {},
 		isBot = isBot == true,
+		growths = {},
+		growthLevels = {},
+		tradeIncome = 0,
 	}
 	self.players[id] = p
 	return p
@@ -315,6 +451,16 @@ function Sim.removePlayer(self: SimState, id: number)
 				attacker.spores += a.spores
 			end
 			table.remove(self.attacks, k)
+		end
+	end
+	-- Their rafts and pods sink.
+	for k = #self.rafts, 1, -1 do
+		local r = self.rafts[k]
+		if r.owner == id then
+			if r.kind == "trade" then
+				self.tradePods -= 1
+			end
+			table.remove(self.rafts, k)
 		end
 	end
 	self.players[id] = nil
@@ -452,12 +598,60 @@ function Sim.tileCost(self: SimState, target: number): number
 	return math.max(floor, density * self.config.EnemyCostPerDensity)
 end
 
+-- Highest level of `defender`'s Chitin Walls covering tile i (0 = none).
+-- Walks only the defender's own growths, so it is cheap.
+local function wallLevelAt(self: SimState, i: number, defender: Player): number
+	if (defender.growthLevels.wall or 0) <= 0 then
+		return 0
+	end
+	local best = 0
+	local r2 = self.wallRadius2
+	for _, g in defender.growths do
+		if g.kind == "wall" and g.level > best and dist2(self, i, g.tile) <= r2 then
+			best = g.level
+		end
+	end
+	return best
+end
+
+-- Terrain defense x wall defense, capped at MaxDefenseMul (but never below
+-- the terrain alone).
+local function wallCostMul(self: SimState, terrainMul: number, level: number): number
+	if level <= 0 then
+		return terrainMul
+	end
+	local cap = self.config.MaxDefenseMul or math.huge
+	return math.max(terrainMul, math.min(terrainMul * (1 + self.wallDefense * level), cap))
+end
+
+-- For an enemy-owned tile i: (cost multiplier incl. terrain and walls,
+-- capture-chance divisor from walls). Neutral tiles: terrain only, 1.
+function Sim.defenseAt(self: SimState, i: number): (number, number)
+	local target = buffer.readu8(self.owner, i)
+	local b = buffer.readu8(self.terrain, i)
+	if target == NEUTRAL or target == WATER then
+		return self.neutralCostMul[b] or 1, 1
+	end
+	local tm = self.enemyCostMul[b] or 1
+	local d = self.players[target]
+	local lvl = if d then wallLevelAt(self, i, d) else 0
+	return wallCostMul(self, tm, lvl), 1 + self.wallSlow * lvl
+end
+
 -- Spores it costs to take tile i from `target`: tileCost scaled by terrain
--- (neutral: 1/speed; enemy: defense/sqrt(speed)).
+-- (neutral: 1/speed; enemy: defense/sqrt(speed)) and, for enemy land the
+-- target still owns, its Chitin Walls.
 function Sim.tileCostAt(self: SimState, i: number, target: number): number
 	local b = buffer.readu8(self.terrain, i)
-	local mul = if target == NEUTRAL then self.neutralCostMul[b] else self.enemyCostMul[b]
-	return self:tileCost(target) * (mul or 1)
+	if target == NEUTRAL then
+		return self:tileCost(target) * (self.neutralCostMul[b] or 1)
+	end
+	local mul = self.enemyCostMul[b] or 1
+	local d = self.players[target]
+	if d and buffer.readu8(self.owner, i) == target then
+		mul = wallCostMul(self, mul, wallLevelAt(self, i, d))
+	end
+	return self:tileCost(target) * mul
 end
 
 local function stepAttack(self: SimState, atk: Attack): boolean -- returns false when finished
@@ -476,6 +670,7 @@ local function stepAttack(self: SimState, atk: Attack): boolean -- returns false
 	local terrain = self.terrain
 	local speedOf = self.terrainSpeed
 	local costMul = if atk.target == NEUTRAL then self.neutralCostMul else self.enemyCostMul
+	local walled = defender ~= nil and (defender.growthLevels.wall or 0) > 0
 	-- Tiles per tick: a share of the front, capped by sqrt(spores in the attack)
 	-- so a thin trickle of spores cannot sweep a whole continent's border.
 	local budget = math.max(
@@ -505,7 +700,17 @@ local function stepAttack(self: SimState, atk: Attack): boolean -- returns false
 			continue -- stale entry
 		end
 		local tb = buffer.readu8(terrain, i)
-		local cost = baseCost * (costMul[tb] or 1)
+		local tm = costMul[tb] or 1
+		local cost = baseCost * tm
+		local lossCost = cost -- what the defender loses ignores walls
+		local slow = 1
+		if walled then
+			local lvl = wallLevelAt(self, i, defender :: Player)
+			if lvl > 0 then
+				cost = baseCost * wallCostMul(self, tm, lvl)
+				slow = 1 + self.wallSlow * lvl
+			end
+		end
 		if atk.spores >= cost then
 			affordable = true
 		end
@@ -517,7 +722,7 @@ local function stepAttack(self: SimState, atk: Attack): boolean -- returns false
 		-- Rough terrain: each attempt uses budget but only succeeds with
 		-- chance = terrain speed, so fronts flow around mountains.
 		taken += 1
-		local speed = speedOf[tb] or 1
+		local speed = (speedOf[tb] or 1) / slow
 		if speed < 1 and self:random() >= speed then
 			table.insert(nextFront, i)
 			atk.inFront[i] = true
@@ -525,7 +730,7 @@ local function stepAttack(self: SimState, atk: Attack): boolean -- returns false
 		end
 		atk.spores -= cost
 		if defender then
-			defender.spores = math.max(0, defender.spores - cost * cfg.DefenderLossShare)
+			defender.spores = math.max(0, defender.spores - lossCost * cfg.DefenderLossShare)
 		end
 		self:setOwner(i, atk.attacker)
 		local a, b, c, d = self:neighbors(i)
@@ -545,8 +750,792 @@ local function stepAttack(self: SimState, atk: Attack): boolean -- returns false
 	return true
 end
 
+----------------------------------------------------------------------------
+-- Growths (buildings): Fruiting Body, Chitin Wall, Spore Dock
+
+local function growthDef(self: SimState, kind: string): any
+	local defs = self.config.Growths
+	return if defs then defs[kind] else nil
+end
+
+-- The growth on tile i, or nil.
+function Sim.growthAt(self: SimState, i: number): Growth?
+	return self.growthByTile[i]
+end
+
+-- Nutrients the next growth / upgrade of `kind` costs player `id`.
+function Sim.growthCost(self: SimState, id: number, kind: string): number
+	local p = self.players[id]
+	local owned = if p then p.growthLevels[kind] or 0 else 0
+	local f = self.config.GrowthCost :: ((string, number) -> number)?
+	if f then
+		return f(kind, owned)
+	end
+	local def = growthDef(self, kind)
+	return if def then math.floor(def.baseCost * 1.6 ^ owned + 0.5) else math.huge
+end
+
+-- True if land tile i touches water (4 neighbours).
+function Sim.isCoastal(self: SimState, i: number): boolean
+	if i < 0 or i >= self.width * self.height or buffer.readu8(self.owner, i) == WATER then
+		return false
+	end
+	local a, b, c, d = self:neighbors(i)
+	local o = self.owner
+	return buffer.readu8(o, a) == WATER
+		or buffer.readu8(o, b) == WATER
+		or (c >= 0 and buffer.readu8(o, c) == WATER)
+		or (d >= 0 and buffer.readu8(o, d) == WATER)
+end
+
+-- Can player `id` build (or upgrade) a growth of `kind` on tile i?
+-- Returns ok, a reason when not ok ("dead", "kind", "tile", "occupied",
+-- "maxed", "spacing", "coastal", "nutrients"), and the cost.
+function Sim.canBuild(self: SimState, id: number, i: number, kind: string): (boolean, string?, number)
+	local p = self.players[id]
+	if not p or not p.alive or not p.spawned then
+		return false, "dead", 0
+	end
+	local def = growthDef(self, kind)
+	if not def then
+		return false, "kind", 0
+	end
+	if type(i) ~= "number" or i % 1 ~= 0 or i < 0 or i >= self.width * self.height or self:ownerAt(i) ~= id then
+		return false, "tile", 0
+	end
+	local existing = self.growthByTile[i]
+	if existing then
+		if existing.kind ~= kind then
+			return false, "occupied", 0
+		end
+		if existing.level >= (def.maxLevel or 1) then
+			return false, "maxed", 0
+		end
+	else
+		-- Keep a player's growths spread out.
+		local s = self.config.GrowthMinSpacing or 0
+		local w = self.width
+		local cx, cy = i % w, i // w
+		for dy = -s, s do
+			local y = cy + dy
+			if y >= 0 and y < self.height then
+				for dx = -s, s do
+					local g = self.growthByTile[y * w + (cx + dx) % w]
+					if g and g.owner == id then
+						return false, "spacing", 0
+					end
+				end
+			end
+		end
+		if def.coastal and not self:isCoastal(i) then
+			return false, "coastal", 0
+		end
+	end
+	local cost = self:growthCost(id, kind)
+	if p.nutrients < cost then
+		return false, "nutrients", cost
+	end
+	return true, nil, cost
+end
+
+-- Build a growth of `kind` on your tile i, or upgrade the one there.
+-- Spends nutrients. Returns true on success.
+function Sim.build(self: SimState, id: number, i: number, kind: string): boolean
+	local ok, _, cost = self:canBuild(id, i, kind)
+	if not ok then
+		return false
+	end
+	local p = self.players[id]
+	p.nutrients -= cost
+	local g = self.growthByTile[i]
+	if g then
+		g.level += 1
+		p.growthLevels[kind] = (p.growthLevels[kind] or 0) + 1
+	else
+		local ng: Growth = { tile = i, kind = kind, level = 1, owner = id, slot = #self.growthList + 1 }
+		self.growthList[ng.slot] = ng
+		self.growthByTile[i] = ng
+		linkGrowth(self, ng)
+	end
+	self.growthsDirty = true
+	return true
+end
+
+-- Every growth as { tile, kind, level, owner } (what the Growths remote sends).
+function Sim.growthsSnapshot(self: SimState): { { tile: number, kind: string, level: number, owner: number } }
+	local out: { { tile: number, kind: string, level: number, owner: number } } = {}
+	for k, g in self.growthList do
+		out[k] = { tile = g.tile, kind = g.kind, level = g.level, owner = g.owner }
+	end
+	return out
+end
+
+-- True once after any growth was built, upgraded, captured or removed.
+function Sim.takeGrowthsChanged(self: SimState): boolean
+	local d = self.growthsDirty
+	self.growthsDirty = false
+	return d
+end
+
+----------------------------------------------------------------------------
+-- Sea: water components and A* paths
+
+-- Water component per tile (4-connected, wraps east-west; 0 = land). A
+-- diagonal sea move needs one of its two orthogonal tiles to be water, so
+-- 4-connectivity is exactly "reachable by sea". Built on first use.
+local function seaComp(self: SimState): buffer
+	local existing = self.seaComp
+	if existing then
+		return existing
+	end
+	local w, h = self.width, self.height
+	local n = w * h
+	local owner = self.owner
+	local comp = buffer.create(n * 4)
+	local queue: { number } = {}
+	local id = 0
+	for s = 0, n - 1 do
+		if buffer.readu8(owner, s) == WATER and buffer.readu32(comp, s * 4) == 0 then
+			id += 1
+			buffer.writeu32(comp, s * 4, id)
+			queue[1] = s
+			local head, tail = 1, 1
+			while head <= tail do
+				local i = queue[head]
+				head += 1
+				local x = i % w
+				for k = 1, 4 do
+					local j
+					if k == 1 then
+						j = if x == 0 then i + w - 1 else i - 1
+					elseif k == 2 then
+						j = if x == w - 1 then i - w + 1 else i + 1
+					elseif k == 3 then
+						j = if i < w then -1 else i - w
+					else
+						j = if i >= n - w then -1 else i + w
+					end
+					if j >= 0 and buffer.readu8(owner, j) == WATER and buffer.readu32(comp, j * 4) == 0 then
+						buffer.writeu32(comp, j * 4, id)
+						tail += 1
+						queue[tail] = j
+					end
+				end
+			end
+		end
+	end
+	self.seaComp = comp
+	return comp
+end
+
+-- Water component of tile i (0 for land).
+function Sim.seaComponentAt(self: SimState, i: number): number
+	return buffer.readu32(seaComp(self), i * 4)
+end
+
+-- Water tiles next to tile i (4 neighbours), in a fixed order.
+local function waterAround(self: SimState, i: number): { number }
+	local out = {}
+	local a, b, c, d = self:neighbors(i)
+	for _, j in { a, b, c, d } do
+		if j >= 0 and buffer.readu8(self.owner, j) == WATER then
+			table.insert(out, j)
+		end
+	end
+	return out
+end
+
+local SQRT2 = math.sqrt(2)
+local DIR_X = { -1, 1, 0, 0, -1, 1, -1, 1 }
+local DIR_Y = { 0, 0, -1, 1, -1, -1, 1, 1 }
+
+local function searchBuffers(self: SimState): any
+	local s = self.search
+	if not s then
+		local n = self.width * self.height
+		s = {
+			gen = 0,
+			expanded = 0,
+			stamp = buffer.create(n * 4), -- u32: gen when g/from were set
+			closed = buffer.create(n * 4), -- u32: gen when expanded
+			g = buffer.create(n * 8), -- f64 cost so far
+			from = buffer.create(n * 4), -- i32 previous tile
+		}
+		self.search = s
+	end
+	return s
+end
+
+-- A* over water tiles (8 neighbours, no squeezing diagonally between two
+-- land tiles, wraps east-west) from any of `sources` to any tile in `goals`,
+-- aiming at land tile `aim`. Ties break on tile index, so it is
+-- deterministic. Returns the water tiles from source to goal, or nil when
+-- unreachable or more than maxNodes tiles were expanded.
+local function seaPath(
+	self: SimState,
+	sources: { number },
+	goals: { [number]: boolean },
+	aim: number,
+	maxNodes: number
+): { number }?
+	local s = searchBuffers(self)
+	s.gen += 1
+	local hf: { number } = {}
+	local ht: { number } = {}
+	local gen = s.gen
+	local stamp, closed, gb, from = s.stamp, s.closed, s.g, s.from
+	local w, h = self.width, self.height
+	local owner = self.owner
+	local ax, ay = aim % w, aim // w
+	local weight = self.config.SeaPathWeight or 1
+	local hn = 0
+
+	local function heur(i: number): number
+		local dx = math.abs(i % w - ax)
+		dx = math.min(dx, w - dx)
+		local dy = math.abs(i // w - ay)
+		local lo, hi = math.min(dx, dy), math.max(dx, dy)
+		-- Weighted (inadmissible) for speed: paths are near-shortest, not exact.
+		return math.max(0, hi - lo + SQRT2 * lo - 1) * weight -- goals are next to aim
+	end
+	-- Binary min-heap on (f, tile): ties break on tile index.
+	local function push(f: number, t: number)
+		hn += 1
+		local k = hn
+		while k > 1 do
+			local parent = k // 2
+			local pf = hf[parent]
+			if f > pf or (f == pf and t > ht[parent]) then
+				break
+			end
+			hf[k], ht[k] = pf, ht[parent]
+			k = parent
+		end
+		hf[k], ht[k] = f, t
+	end
+	local function pop(): number
+		local top = ht[1]
+		local lf, lt = hf[hn], ht[hn]
+		hf[hn], ht[hn] = nil, nil
+		hn -= 1
+		if hn > 0 then
+			local k = 1
+			while true do
+				local c = k * 2
+				if c > hn then
+					break
+				end
+				local cf = hf[c]
+				if c < hn then
+					local rf = hf[c + 1]
+					if rf < cf or (rf == cf and ht[c + 1] < ht[c]) then
+						c += 1
+						cf = rf
+					end
+				end
+				if cf > lf or (cf == lf and ht[c] > lt) then
+					break
+				end
+				hf[k], ht[k] = hf[c], ht[c]
+				k = c
+			end
+			hf[k], ht[k] = lf, lt
+		end
+		return top
+	end
+
+	for _, src in sources do
+		if buffer.readu32(stamp, src * 4) ~= gen then
+			buffer.writeu32(stamp, src * 4, gen)
+			buffer.writef64(gb, src * 8, 0)
+			buffer.writei32(from, src * 4, -1)
+			push(heur(src), src)
+		end
+	end
+
+	local expanded = 0
+	while hn > 0 do
+		local i = pop()
+		if buffer.readu32(closed, i * 4) == gen then
+			continue
+		end
+		buffer.writeu32(closed, i * 4, gen)
+		if goals[i] then
+			local rev = {}
+			local j = i
+			while j >= 0 do
+				table.insert(rev, j)
+				j = buffer.readi32(from, j * 4)
+			end
+			local path: { number } = {}
+			for k = #rev, 1, -1 do
+				table.insert(path, rev[k])
+			end
+			return path
+		end
+		expanded += 1
+		s.expanded += 1 -- running total, for profiling
+		if expanded > maxNodes then
+			return nil
+		end
+		local gi = buffer.readf64(gb, i * 8)
+		local x, y = i % w, i // w
+		for k = 1, 8 do
+			local ny = y + DIR_Y[k]
+			if ny < 0 or ny >= h then
+				continue
+			end
+			local nx = x + DIR_X[k]
+			if nx < 0 then
+				nx += w
+			elseif nx >= w then
+				nx -= w
+			end
+			local j = ny * w + nx
+			if buffer.readu8(owner, j) ~= WATER or buffer.readu32(closed, j * 4) == gen then
+				continue
+			end
+			local step = 1
+			if k > 4 then
+				if buffer.readu8(owner, y * w + nx) ~= WATER and buffer.readu8(owner, ny * w + x) ~= WATER then
+					continue -- would cut between two land tiles
+				end
+				step = SQRT2
+			end
+			local ng = gi + step
+			if buffer.readu32(stamp, j * 4) ~= gen or ng < buffer.readf64(gb, j * 8) - 1e-9 then
+				buffer.writeu32(stamp, j * 4, gen)
+				buffer.writef64(gb, j * 8, ng)
+				buffer.writei32(from, j * 4, i)
+				-- heur(j), inlined (this is the hot loop)
+				local dx = if nx > ax then nx - ax else ax - nx
+				if w - dx < dx then
+					dx = w - dx
+				end
+				local dy = if ny > ay then ny - ay else ay - ny
+				local lo, hi = if dx < dy then dx else dy, if dx < dy then dy else dx
+				local hj = hi - lo + SQRT2 * lo - 1
+				push(ng + (if hj > 0 then hj * weight else 0), j)
+			end
+		end
+	end
+	return nil
+end
+
+-- Sea route from land tile `fromTiles` (docks, tried together: the nearest
+-- by path wins) to land tile `to`: { dock, water..., to }, or nil.
+local function routeBetween(self: SimState, fromTiles: { number }, to: number, maxNodes: number): { number }?
+	local comp = seaComp(self)
+	local goals: { [number]: boolean } = {}
+	local goalComps: { [number]: boolean } = {}
+	local anyGoal = false
+	for _, j in waterAround(self, to) do
+		goals[j] = true
+		goalComps[buffer.readu32(comp, j * 4)] = true
+		anyGoal = true
+	end
+	if not anyGoal then
+		return nil
+	end
+	local sources: { number } = {}
+	local origin: { [number]: number } = {}
+	for _, d in fromTiles do
+		for _, j in waterAround(self, d) do
+			if origin[j] == nil and goalComps[buffer.readu32(comp, j * 4)] then
+				origin[j] = d
+				table.insert(sources, j)
+			end
+		end
+	end
+	if #sources == 0 then
+		return nil -- different seas
+	end
+	local water = seaPath(self, sources, goals, to, maxNodes)
+	if not water then
+		return nil
+	end
+	local path: { number } = {}
+	path[1] = origin[water[1]]
+	for k, j in water do
+		path[k + 1] = j
+	end
+	path[#water + 2] = to
+	return path
+end
+
+----------------------------------------------------------------------------
+-- Rafts (spores by sea) and Drift Pods (trade)
+
+local function docksOf(p: Player): { number }
+	local out = {}
+	for _, g in p.growths do
+		if g.kind == "dock" then
+			table.insert(out, g.tile)
+		end
+	end
+	return out
+end
+
+-- Active spore rafts of player `id`.
+function Sim.raftCount(self: SimState, id: number): number
+	local c = 0
+	for _, r in self.rafts do
+		if r.owner == id and r.kind == "raft" then
+			c += 1
+		end
+	end
+	return c
+end
+
+-- Send `share` of your spores by sea from your nearest Spore Dock to land
+-- tile `target` (neutral or enemy). Returns true if a raft launched.
+-- maxSearch (optional) caps the path search (default config.RaftMaxSearch).
+function Sim.raft(self: SimState, id: number, target: number, share: number, maxSearch: number?): boolean
+	local p = self.players[id]
+	if not p or not p.alive or not p.spawned then
+		return false
+	end
+	if type(target) ~= "number" or target % 1 ~= 0 or target < 0 or target >= self.width * self.height then
+		return false
+	end
+	local o = self:ownerAt(target)
+	if o == WATER or o == id then
+		return false
+	end
+	if share ~= share then
+		return false
+	end
+	local send = math.floor(p.spores * math.clamp(share, 0, 1))
+	if send < 1 then
+		return false
+	end
+	if self:raftCount(id) >= (self.config.MaxRaftsPerPlayer or 1) then
+		return false
+	end
+	local docks = docksOf(p)
+	if #docks == 0 then
+		return false
+	end
+	local path = routeBetween(self, docks, target, maxSearch or self.config.RaftMaxSearch or 40000)
+	if not path then
+		return false
+	end
+	p.spores -= send
+	local r: Raft = {
+		id = self.nextRaftId,
+		owner = id,
+		kind = "raft",
+		spores = send,
+		path = path,
+		pos = 0,
+		speed = self.config.RaftSpeed or 1,
+		dest = target,
+		value = 0,
+	}
+	self.nextRaftId += 1
+	table.insert(self.rafts, r)
+	return true
+end
+
+-- A raft reached its landing tile: take it (or die trying), then keep
+-- spreading from that beachhead as a normal attack.
+local function landRaft(self: SimState, r: Raft)
+	local p = self.players[r.owner]
+	if not p or not p.alive then
+		return
+	end
+	local i = r.dest
+	local target = self:ownerAt(i)
+	if target == r.owner then
+		p.spores += r.spores -- someone else took it for us: spores come home
+		return
+	end
+	if target == WATER then
+		return
+	end
+	local defender = self.players[target]
+	local cost = self:tileCostAt(i, target)
+	if r.spores < cost then
+		if defender then
+			defender.spores = math.max(0, defender.spores - r.spores * self.config.DefenderLossShare)
+		end
+		return -- the landing failed; the raft is lost
+	end
+	r.spores -= cost
+	if defender then
+		local b = buffer.readu8(self.terrain, i)
+		local loss = self:tileCost(target) * (self.enemyCostMul[b] or 1) * self.config.DefenderLossShare
+		defender.spores = math.max(0, defender.spores - loss)
+	end
+	self:setOwner(i, r.owner)
+	if r.spores < 1 then
+		return
+	end
+	-- Continue from the beachhead: an attack whose front is the landing
+	-- tile's neighbours (merged into an attack on the same target if any).
+	local atk: Attack? = nil
+	for _, a in self.attacks do
+		if a.attacker == r.owner and a.target == target then
+			atk = a
+			break
+		end
+	end
+	local fresh = atk == nil
+	local a: Attack = atk or { attacker = r.owner, target = target, spores = 0, front = {}, inFront = {} }
+	local n1, n2, n3, n4 = self:neighbors(i)
+	for _, n in { n1, n2, n3, n4 } do
+		if n >= 0 and self:ownerAt(n) == target then
+			pushFront(a, n)
+		end
+	end
+	if fresh and #a.front == 0 then
+		p.spores += r.spores -- nothing left to take there
+		return
+	end
+	a.spores += r.spores
+	if fresh then
+		table.insert(self.attacks, a)
+	end
+end
+
+-- A Drift Pod reached its destination dock: both owners get paid.
+local function landPod(self: SimState, r: Raft)
+	self.tradePods -= 1
+	local g = self.growthByTile[r.dest]
+	if not g or g.kind ~= "dock" then
+		return -- the destination dock is gone
+	end
+	local sender = self.players[r.owner]
+	if sender and sender.alive then
+		sender.nutrients += r.value
+		sender.tradeIncome += r.value
+	end
+	local receiver = self.players[g.owner]
+	if receiver and receiver ~= sender and receiver.alive then
+		receiver.nutrients += r.value
+		receiver.tradeIncome += r.value
+	end
+end
+
+local function stepRafts(self: SimState)
+	local rafts = self.rafts
+	if #rafts == 0 then
+		return
+	end
+	local keep: { Raft } = {}
+	local arrived: { Raft } = {}
+	for _, r in rafts do
+		r.pos += r.speed
+		if r.pos >= #r.path - 1 then
+			table.insert(arrived, r)
+		else
+			table.insert(keep, r)
+		end
+	end
+	self.rafts = keep
+	for _, r in arrived do
+		if r.kind == "trade" then
+			landPod(self, r)
+		else
+			landRaft(self, r)
+		end
+	end
+end
+
+-- Cached sea route between two docks (water never changes, so routes stay
+-- valid). Returns nil if unreachable, or not searched yet because this
+-- tick's pathfinding budget is spent.
+local function tradeRoute(self: SimState, a: number, b: number): { number }?
+	local n = self.width * self.height
+	local key = a * n + b
+	local cached = self.pathCache[key]
+	if cached ~= nil then
+		return if cached then cached else nil
+	end
+	-- Cheap reject: no shared sea.
+	local comp = seaComp(self)
+	local compsA: { [number]: boolean } = {}
+	for _, j in waterAround(self, a) do
+		compsA[buffer.readu32(comp, j * 4)] = true
+	end
+	local shared = false
+	for _, j in waterAround(self, b) do
+		if compsA[buffer.readu32(comp, j * 4)] then
+			shared = true
+		end
+	end
+	local path: { number }? = nil
+	if shared then
+		if self.pathfindsLeft <= 0 then
+			return nil
+		end
+		self.pathfindsLeft -= 1
+		path = routeBetween(self, { a }, b, self.config.TradeMaxSearch or 25000)
+	end
+	if self.pathCacheSize > 4000 then
+		self.pathCache = {}
+		self.pathCacheSize = 0
+	end
+	self.pathCache[key] = path or false
+	self.pathCacheSize += 1
+	if path then
+		local back: { number } = {}
+		for k = #path, 1, -1 do
+			table.insert(back, path[k])
+		end
+		self.pathCache[b * n + a] = back
+	else
+		self.pathCache[b * n + a] = false
+	end
+	self.pathCacheSize += 1
+	return path
+end
+
+-- Water components a coastal tile touches (cached; water never changes).
+local function seasOf(self: SimState, i: number): { [number]: boolean }
+	local cached = self.seasAt[i]
+	if cached then
+		return cached
+	end
+	local comp = seaComp(self)
+	local set: { [number]: boolean } = {}
+	for _, j in waterAround(self, i) do
+		set[buffer.readu32(comp, j * 4)] = true
+	end
+	self.seasAt[i] = set
+	return set
+end
+
+-- Dock g launches a Drift Pod to a dock of another colony (or, if there is
+-- none, another of its own docks).
+local function launchPod(self: SimState, g: Growth)
+	local p = self.players[g.owner]
+	if not p or not p.alive then
+		return
+	end
+	-- Docks on the same sea, other colonies' first. Of those, one of the
+	-- few nearest (as the crow flies): routes stay short to search and the
+	-- same pairs repeat, so the route cache keeps hitting.
+	local mySeas = seasOf(self, g.tile)
+	local others: { Growth } = {}
+	local own: { Growth } = {}
+	for _, d in self.growthList do
+		if d.kind == "dock" and d ~= g then
+			local shared = false
+			for c in seasOf(self, d.tile) do
+				if mySeas[c] then
+					shared = true
+					break
+				end
+			end
+			if shared then
+				table.insert(if d.owner ~= g.owner then others else own, d)
+			end
+		end
+	end
+	local cands = if #others > 0 then others else own
+	if #cands == 0 then
+		return
+	end
+	local cfg = self.config
+	local near = math.min(#cands, cfg.TradePartners or 4)
+	for k = 1, near do -- partial selection sort by distance, ties by tile
+		local best = k
+		local bd = dist2(self, g.tile, cands[k].tile)
+		for m = k + 1, #cands do
+			local dm = dist2(self, g.tile, cands[m].tile)
+			if dm < bd or (dm == bd and cands[m].tile < cands[best].tile) then
+				best, bd = m, dm
+			end
+		end
+		cands[k], cands[best] = cands[best], cands[k]
+	end
+	do
+		local d = cands[math.floor(self:random() * near) + 1]
+		local path = tradeRoute(self, g.tile, d.tile)
+		if path then
+			local def = growthDef(self, "dock") or {}
+			local value = ((cfg.TradeBaseNutrients or 0) + (cfg.TradeNutrientsPerTile or 0) * (#path - 1))
+				* (1 + (def.tradePerLevel or 0) * (g.level - 1))
+			table.insert(self.rafts, {
+				id = self.nextRaftId,
+				owner = g.owner,
+				kind = "trade",
+				spores = 0,
+				path = path,
+				pos = 0,
+				speed = cfg.TradeSpeed or 1,
+				dest = d.tile,
+				value = value,
+			})
+			self.nextRaftId += 1
+			self.tradePods += 1
+			return
+		end
+	end
+end
+
+local function stepTrade(self: SimState)
+	local cfg = self.config
+	local interval = cfg.TradeIntervalTicks
+	if not interval or interval <= 0 or #self.growthList == 0 then
+		return
+	end
+	self.pathfindsLeft = cfg.TradePathfindsPerTick or 1
+	local maxPods = cfg.MaxTradePods or 0
+	local t = self.tickCount
+	for _, g in self.growthList do
+		if self.tradePods >= maxPods then
+			break
+		end
+		if g.kind == "dock" and (t + g.tile) % interval == 0 then
+			launchPod(self, g)
+		end
+	end
+end
+
+-- Every raft and pod in flight as { id, owner, x, y, kind, spores? }, x/y
+-- in tile coordinates (tile centre = index + 0.5), interpolated along the
+-- path. alpha (0..1, optional) moves each one that share of a tick ahead,
+-- for smooth drawing between ticks.
+function Sim.raftsSnapshot(
+	self: SimState,
+	alpha: number?
+): { { id: number, owner: number, x: number, y: number, kind: string, spores: number? } }
+	local out: { { id: number, owner: number, x: number, y: number, kind: string, spores: number? } } = {}
+	local w = self.width
+	for k, r in self.rafts do
+		local path = r.path
+		local pos = math.clamp(r.pos + r.speed * (alpha or 0), 0, #path - 1)
+		local seg = math.floor(pos)
+		local f = pos - seg
+		local a = path[seg + 1]
+		local b = path[math.min(seg + 2, #path)]
+		local ax, ay = a % w, a // w
+		local dx = b % w - ax
+		if dx > w / 2 then
+			dx -= w
+		elseif dx < -w / 2 then
+			dx += w
+		end
+		local dy = b // w - ay
+		out[k] = {
+			id = r.id,
+			owner = r.owner,
+			x = (ax + 0.5 + dx * f) % w,
+			y = ay + 0.5 + dy * f,
+			kind = r.kind,
+			spores = if r.kind == "raft" then math.floor(r.spores) else nil,
+		}
+	end
+	return out
+end
+
 function Sim.tick(self: SimState)
 	self.tickCount += 1
+
+	-- Rafts and pods move first, so a landing spreads this tick.
+	stepRafts(self)
 
 	-- Spreading
 	for k = #self.attacks, 1, -1 do
@@ -567,6 +1556,9 @@ function Sim.tick(self: SimState)
 			p.nutrients += cfg.BaseNutrients + cfg.NutrientsPerTile * p.tiles
 		end
 	end
+
+	-- Docks launch Drift Pods.
+	stepTrade(self)
 end
 
 -- Spores regrown this tick. Logistic-ish: fastest with a half-full pool, slow
@@ -583,7 +1575,9 @@ function Sim.regrowth(self: SimState, p: Player): number
 	if x < 0.5 then
 		shape = math.max(cfg.RegrowthFloor, shape)
 	end
-	return math.max(cfg.MinRegrowth, cfg.RegrowthRate * cap * shape)
+	-- Fruiting Bodies add a flat amount on top (still never past the cap).
+	local bonus = (p.growthLevels.fruiting or 0) * self.fruitRegrowth
+	return math.max(cfg.MinRegrowth, cfg.RegrowthRate * cap * shape) + bonus
 end
 
 -- A random tile owned by `id` (or -1). Deterministic via sim:random().
@@ -624,6 +1618,11 @@ function Sim.sporesInFlight(self: SimState, id: number): number
 	for _, a in self.attacks do
 		if a.attacker == id then
 			total += a.spores
+		end
+	end
+	for _, r in self.rafts do
+		if r.owner == id then
+			total += r.spores
 		end
 	end
 	return total

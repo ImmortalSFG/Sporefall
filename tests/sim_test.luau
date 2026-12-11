@@ -483,6 +483,376 @@ check("speed options validate", Sim.isValidSpeed(Config, 1) and Sim.isValidSpeed
 	and not Sim.isValidSpeed(Config, "2") and not Sim.isValidSpeed(Config, math.huge))
 check("default speed is an option", Sim.isValidSpeed(Config, Config.DefaultSpeed))
 
+-- 19. Phase 3: growth costs (shared by server and client).
+local function coastalNear(sim, lat: number, lon: number): number
+	local c = tileAt(sim, lat, lon)
+	local best, bd = -1, math.huge
+	for i = 0, sim.width * sim.height - 1 do
+		if sim:isCoastal(i) then
+			local d = Sim.dist2(sim, i, c)
+			if d < bd then
+				best, bd = i, d
+			end
+		end
+	end
+	return best
+end
+
+do
+	check("growth order", #Config.GrowthOrder == 3 and Config.GrowthOrder[1] == "fruiting"
+		and Config.GrowthOrder[2] == "wall" and Config.GrowthOrder[3] == "dock")
+	local fb = Config.Growths.fruiting.baseCost
+	check("growth cost formula", Config.GrowthCost("fruiting", 0) == fb
+		and Config.GrowthCost("fruiting", 2) == math.floor(fb * Config.GrowthCostGrowth ^ 2 + 0.5)
+		and Config.GrowthCost("wall", 1) > Config.GrowthCost("wall", 0)
+		and Config.GrowthCost("nope", 0) == math.huge)
+	print(string.format("growth costs (0/1/2/4 owned): fruiting %d/%d/%d/%d, wall %d/%d/%d/%d, dock %d/%d/%d/%d",
+		Config.GrowthCost("fruiting", 0), Config.GrowthCost("fruiting", 1), Config.GrowthCost("fruiting", 2), Config.GrowthCost("fruiting", 4),
+		Config.GrowthCost("wall", 0), Config.GrowthCost("wall", 1), Config.GrowthCost("wall", 2), Config.GrowthCost("wall", 4),
+		Config.GrowthCost("dock", 0), Config.GrowthCost("dock", 1), Config.GrowthCost("dock", 2), Config.GrowthCost("dock", 4)))
+end
+
+-- 20. Building, upgrading and refusals; Fruiting Bodies raise the cap.
+do
+	local e = Sim.new(WorldMap, Config, 11)
+	e:addPlayer(1, "Builder")
+	e:addPlayer(2, "Other")
+	local home = tileAt(e, 55, 60)
+	assert(e:spawn(1, home), "builder spawn failed")
+	assert(e:spawn(2, home + 40), "other spawn failed")
+	local p1 = e.players[1]
+	-- Give the builder a 15x15 block so there is room to spread growths out.
+	for dy = -7, 7 do
+		for dx = -7, 7 do
+			e:setOwner(home + dy * e.width + dx, 1)
+		end
+	end
+	p1.nutrients = 0
+	local ok, why = e:canBuild(1, home, "fruiting")
+	check("build refused without nutrients", not ok and why == "nutrients" and not e:build(1, home, "fruiting"), tostring(why))
+	p1.nutrients = 1e6
+	local cap0 = e:sporeCap(p1)
+	p1.spores = cap0 * 0.5
+	local regrow0 = e:regrowth(p1)
+	local c1 = e:growthCost(1, "fruiting")
+	check("build fruiting body", e:build(1, home, "fruiting") and p1.nutrients == 1e6 - c1
+		and e:growthAt(home) ~= nil and (e:growthAt(home) :: any).level == 1)
+	check("growth change flagged", e:takeGrowthsChanged() and not e:takeGrowthsChanged())
+	local c2 = e:growthCost(1, "fruiting")
+	check("next fruiting costs more", c2 > c1 and c2 == Config.GrowthCost("fruiting", 1))
+	check("upgrade same kind", e:build(1, home, "fruiting") and (e:growthAt(home) :: any).level == 2
+		and p1.growthLevels.fruiting == 2 and p1.nutrients == 1e6 - c1 - c2)
+	local fdef = Config.Growths.fruiting
+	check("fruiting raises spore cap", e:sporeCap(p1) == cap0 + 2 * fdef.capPerLevel,
+		string.format("%d -> %d", cap0, e:sporeCap(p1)))
+	p1.spores = e:sporeCap(p1) * 0.5
+	check("fruiting raises regrowth", e:regrowth(p1) > regrow0 + 2 * fdef.regrowthPerLevel - 1e-9,
+		string.format("%.1f -> %.1f", regrow0, e:regrowth(p1)))
+	ok, why = e:canBuild(1, home, "wall")
+	check("other kind on an occupied tile refused", not ok and why == "occupied", tostring(why))
+	ok, why = e:canBuild(1, home + 2, "wall")
+	check("growth within 2 tiles refused", not ok and why == "spacing", tostring(why))
+	check("growth 3 tiles away allowed", e:build(1, home + 3, "wall"))
+	ok, why = e:canBuild(1, home + 40, "fruiting")
+	check("cannot build on another colony's tile", not ok and why == "tile", tostring(why))
+	ok, why = e:canBuild(1, home - 3 * e.width, "dock")
+	check("dock must be coastal", not ok and why == "coastal", tostring(why))
+	for _ = 1, 3 do
+		e:build(1, home, "fruiting")
+	end
+	ok, why = e:canBuild(1, home, "fruiting")
+	check("upgrade stops at max level", (e:growthAt(home) :: any).level == fdef.maxLevel and not ok and why == "maxed", tostring(why))
+	local snap = e:growthsSnapshot()
+	check("growths snapshot", #snap == 2 and snap[1].tile == home and snap[1].kind == "fruiting"
+		and snap[1].level == 5 and snap[1].owner == 1 and snap[2].kind == "wall")
+
+	-- A coastal dock (Brest) builds.
+	local c = Sim.new(WorldMap, Config, 12)
+	c:addPlayer(1, "Coast")
+	local brest = coastalNear(c, 48.4, -4.5)
+	assert(c:spawn(1, brest), "coast spawn failed")
+	c.players[1].nutrients = 1e5
+	check("dock on a coastal tile", c:isCoastal(brest) and c:build(1, brest, "dock"))
+end
+
+-- 21. Chitin Walls slow an enemy front. Synthetic 80x40 map with water edges:
+-- the attacker owns columns 1..20, the defender 21..78; count ticks until the
+-- attacker reaches column 40, with and without a line of walls at column 30.
+do
+	local W, H = 80, 40
+	local runs = { "1" }
+	for y = 0, H - 1 do
+		table.insert(runs, tostring(W - 2))
+		table.insert(runs, if y == H - 1 then "1" else "2")
+	end
+	local map = { Width = W, Height = H, Runs = table.concat(runs, ",") }
+	local function ticksToReach(walls: boolean): (number, number)
+		local e = Sim.new(map, Config, 3)
+		e:addPlayer(1, "Attacker")
+		e:addPlayer(2, "Defender")
+		assert(e:spawn(1, e:index(6, H // 2)), "attacker spawn failed")
+		assert(e:spawn(2, e:index(60, H // 2)), "defender spawn failed")
+		for y = 0, H - 1 do
+			for x = 1, W - 2 do
+				e:setOwner(e:index(x, y), if x <= 20 then 1 else 2)
+			end
+		end
+		local d = e.players[2]
+		if walls then
+			d.nutrients = 1e30
+			for y = 1, H - 1, 3 do
+				for _ = 1, 5 do
+					e:build(2, e:index(30, y), "wall")
+				end
+			end
+		end
+		local p1 = e.players[1]
+		p1.spores = 30000
+		assert(e:attack(1, e:index(21, 0), 1.0), "attack failed")
+		for t = 1, 3000 do
+			d.spores = 500 -- keep the defender's density fixed so only walls differ
+			e:tick()
+			for y = 0, H - 1 do
+				if e:ownerAt(e:index(40, y)) == 1 then
+					return t, e:sporesInFlight(1)
+				end
+			end
+		end
+		return 3000, 0
+	end
+	local plain, leftPlain = ticksToReach(false)
+	local walled, leftWalled = ticksToReach(true)
+	print(string.format("ticks to push to column 40: no walls %d (%.0f spores left), walls %d (%.0f left)",
+		plain, leftPlain, walled, leftWalled))
+	check("walls slow an enemy front", walled > plain * 1.3, string.format("%d vs %d", walled, plain))
+	check("walls cost the attacker more", leftWalled < leftPlain, string.format("%.0f vs %.0f", leftWalled, leftPlain))
+
+	local e = Sim.new(map, Config, 4)
+	e:addPlayer(1, "A")
+	e:addPlayer(2, "B")
+	e:spawn(2, e:index(40, 20))
+	e.players[2].nutrients = 1e9
+	local wt = e:index(40, 20)
+	local m0, s0 = e:defenseAt(wt)
+	for _ = 1, 5 do
+		e:build(2, wt, "wall")
+	end
+	local m5, s5 = e:defenseAt(wt)
+	local mFar = e:defenseAt(e:index(40 + Config.Growths.wall.radius + 2, 20))
+	check("wall defense multiplier, capped", m0 == 1 and s0 == 1 and m5 > 1 and s5 > 1
+		and m5 <= Config.MaxDefenseMul and mFar == 1, string.format("%.2f %.2f %.2f", m5, s5, mFar))
+end
+
+-- 22. Capturing growths: owner changes and the level drops by one; gone at 0.
+-- Docks are kept (at least level 1).
+do
+	local e = Sim.new(WorldMap, Config, 13)
+	e:addPlayer(1, "A")
+	e:addPlayer(2, "B")
+	local t2 = tileAt(e, 55, 60)
+	assert(e:spawn(2, t2))
+	assert(e:spawn(1, t2 + 30))
+	local a, b = e.players[1], e.players[2]
+	b.nutrients = 1e6
+	e:build(2, t2, "fruiting")
+	e:build(2, t2, "fruiting")
+	e:takeGrowthsChanged()
+	local capB = e:sporeCap(b)
+	e:setOwner(t2, 1)
+	local g = e:growthAt(t2) :: any
+	check("captured growth changes owner, loses a level", g ~= nil and g.owner == 1 and g.level == 1
+		and a.growthLevels.fruiting == 1 and b.growthLevels.fruiting == 0 and #b.growths == 0 and #a.growths == 1)
+	check("loser's cap drops", e:sporeCap(b) < capB)
+	check("capture flags a growth change", e:takeGrowthsChanged())
+	e:setOwner(t2, 2)
+	check("level-1 growth destroyed on capture", e:growthAt(t2) == nil and #a.growths == 0
+		and (a.growthLevels.fruiting or 0) == 0 and #e.growthList == 0)
+
+	local c = Sim.new(WorldMap, Config, 14)
+	c:addPlayer(1, "A")
+	c:addPlayer(2, "B")
+	local brest = coastalNear(c, 48.4, -4.5)
+	assert(c:spawn(2, brest))
+	c.players[2].nutrients = 1e5
+	assert(c:build(2, brest, "dock"))
+	c:setOwner(brest, 1)
+	local dg = c:growthAt(brest) :: any
+	check("capturing a dock gives you the dock", dg ~= nil and dg.owner == 1 and dg.kind == "dock" and dg.level == 1)
+	-- A colony that leaves loses its growths.
+	c:removePlayer(1)
+	check("growths of a leaving colony are removed", c:growthAt(brest) == nil and #c.growthList == 0)
+end
+
+-- 23. Rafts: Brittany to the US east coast, landing and spreading on.
+do
+	local e = Sim.new(WorldMap, Config, 15)
+	e:addPlayer(1, "Sailor")
+	e:addPlayer(2, "Yank")
+	local brest = coastalNear(e, 48.4, -4.5)
+	local ny = coastalNear(e, 40.5, -74.0)
+	assert(e:spawn(1, brest), "sailor spawn failed")
+	local p1 = e.players[1]
+	p1.spores = 5000
+	check("raft refused without a dock", not e:raft(1, ny, 0.5))
+	p1.nutrients = 1e5
+	assert(e:build(1, brest, "dock"), "dock build failed")
+	check("raft refused onto water", not e:raft(1, tileAt(e, 30, -40), 0.5))
+	check("raft refused onto own land", not e:raft(1, brest, 0.5))
+	check("raft refused onto an inland tile", not e:raft(1, tileAt(e, 55, 60), 0.5))
+	local before = p1.spores
+	local t0 = os.clock()
+	check("raft launches", e:raft(1, ny, 0.5))
+	local ms = (os.clock() - t0) * 1000
+	local r = e.rafts[1]
+	check("raft spores deducted", p1.spores == before - math.floor(before * 0.5) and r.spores == math.floor(before * 0.5))
+	check("raft counted in flight", e:sporesInFlight(1) >= r.spores)
+	check("raft path from the dock across the ocean", r.path[1] == brest and r.path[#r.path] == ny and #r.path > 60,
+		tostring(#r.path))
+	local waterOk = true
+	for k = 2, #r.path - 1 do
+		waterOk = waterOk and e:ownerAt(r.path[k]) == Sim.WATER
+	end
+	check("raft path is all water", waterOk)
+	local snap = e:raftsSnapshot()
+	check("raft snapshot", #snap == 1 and snap[1].kind == "raft" and snap[1].owner == 1
+		and math.abs(snap[1].x - (brest % e.width + 0.5)) < 1e-6 and snap[1].spores == r.spores)
+	local maxOk = true
+	for _ = 2, Config.MaxRaftsPerPlayer do
+		maxOk = maxOk and e:raft(1, ny, 0.1)
+	end
+	check("raft limit per player", maxOk and not e:raft(1, ny, 0.1) and e:raftCount(1) == Config.MaxRaftsPerPlayer)
+	local landedAt = -1
+	for t = 1, 400 do
+		e:tick()
+		if #e.rafts == 0 then
+			landedAt = t
+			break
+		end
+	end
+	print(string.format("raft Brest -> New York: %d tiles of path, search %.1f ms, landed after %d ticks",
+		#r.path - 1, ms, landedAt))
+	check("raft lands and claims the tile", landedAt > 0 and e:ownerAt(ny) == 1)
+	local tilesAtLanding = p1.tiles
+	for _ = 1, 30 do
+		e:tick()
+	end
+	check("beachhead keeps spreading", p1.tiles > tilesAtLanding + 5, string.format("%d -> %d", tilesAtLanding, p1.tiles))
+
+	-- A raft into an enemy coast takes the landing tile from them.
+	local e2 = Sim.new(WorldMap, Config, 16)
+	e2:addPlayer(1, "Sailor")
+	e2:addPlayer(2, "Yank")
+	assert(e2:spawn(1, brest))
+	assert(e2:spawn(2, ny))
+	e2.players[1].nutrients = 1e5
+	assert(e2:build(1, brest, "dock"))
+	e2.players[1].spores = 20000
+	e2.players[2].spores = 10
+	check("raft at an enemy launches", e2:raft(1, ny, 1.0))
+	for _ = 1, 400 do
+		e2:tick()
+		if #e2.rafts == 0 then
+			break
+		end
+	end
+	check("raft takes an enemy beach", e2:ownerAt(ny) == 1)
+end
+
+-- 24. Trade: Drift Pods between two colonies' docks pay both owners.
+do
+	local e = Sim.new(WorldMap, Config, 17)
+	e:addPlayer(1, "Brest")
+	e:addPlayer(2, "Lisbon")
+	local t1 = coastalNear(e, 48.4, -4.5)
+	local t2 = coastalNear(e, 38.7, -9.4)
+	assert(e:spawn(1, t1) and e:spawn(2, t2), "trade spawns failed")
+	e.players[1].nutrients = 1e4
+	e.players[2].nutrients = 1e4
+	assert(e:build(1, t1, "dock") and e:build(2, t2, "dock"), "trade docks failed")
+	local sawPod = false
+	for _ = 1, Config.TradeIntervalTicks * 3 do
+		e:tick()
+		for _, r in e.rafts do
+			if r.kind == "trade" then
+				sawPod = true
+			end
+		end
+	end
+	local a, b = e.players[1], e.players[2]
+	check("drift pods launch", sawPod)
+	check("trade nutrients arrive for both owners", a.tradeIncome > 0 and b.tradeIncome > 0,
+		string.format("%.1f / %.1f", a.tradeIncome, b.tradeIncome))
+	print(string.format("trade Brest <-> Lisbon after %d ticks: %.0f / %.0f nutrients", Config.TradeIntervalTicks * 3,
+		a.tradeIncome, b.tradeIncome))
+end
+
+-- 25. 40 wild colonies for 5 minutes with growths, rafts and trade: deterministic and fast.
+do
+	local function runLong(seed: number)
+		local e = Sim.new(WorldMap, Config, seed)
+		local bots = Bots.new(e, Config)
+		bots:spawnAll(40)
+		e:seaComponentAt(0) -- the server builds this at startup
+		local rafts, pods = 0, 0
+		local seen = {}
+		local t0 = os.clock()
+		for _ = 1, 1500 do
+			bots:tick()
+			e:tick()
+			e:takeChanges()
+			for _, r in e.rafts do
+				if not seen[r.id] then
+					seen[r.id] = true
+					if r.kind == "raft" then
+						rafts += 1
+					else
+						pods += 1
+					end
+				end
+			end
+		end
+		local ms = (os.clock() - t0) / 1500 * 1000
+		local parts = {}
+		for _, g in e:growthsSnapshot() do
+			table.insert(parts, string.format("%d:%s:%d:%d", g.tile, g.kind, g.level, g.owner))
+		end
+		for _, r in e:raftsSnapshot() do
+			table.insert(parts, string.format("r%d:%d:%.3f:%.3f", r.id, r.owner, r.x, r.y))
+		end
+		for id = 1, Config.MaxPlayers do
+			local p = e.players[id]
+			if p then
+				table.insert(parts, string.format("p%d:%.3f:%.3f", id, p.spores, p.nutrients))
+			end
+		end
+		return e, table.concat(parts, ","), rafts, pods, ms
+	end
+	local ea, sa, rafts, pods, msA = runLong(21)
+	local eb, sb, _, _, msB = runLong(21)
+	local kinds: { [string]: number } = {}
+	for _, g in ea.growthList do
+		kinds[g.kind] = (kinds[g.kind] or 0) + 1
+	end
+	print(string.format("bots after 5 min: %d growths (%d fruiting, %d wall, %d dock), %d rafts, %d drift pods, avg %.2f ms per tick",
+		#ea.growthList, kinds.fruiting or 0, kinds.wall or 0, kinds.dock or 0, rafts, pods, (msA + msB) / 2))
+	check("bots build growths of every kind", (kinds.fruiting or 0) > 0 and (kinds.wall or 0) > 0 and (kinds.dock or 0) > 0)
+	check("bots trade", pods > 0, tostring(pods))
+	check("deterministic with growths, rafts and bots", sa == sb and buffer.tostring(ea.owner) == buffer.tostring(eb.owner))
+	local listsOk = true
+	for id, p in ea.players do
+		local levels: { [string]: number } = {}
+		for _, g in p.growths do
+			listsOk = listsOk and g.owner == id and ea:growthAt(g.tile) == g and ea:ownerAt(g.tile) == id
+			levels[g.kind] = (levels[g.kind] or 0) + g.level
+		end
+		for k, v in p.growthLevels do
+			listsOk = listsOk and (levels[k] or 0) == v
+		end
+	end
+	check("growth bookkeeping consistent", listsOk)
+	check("avg tick with 40 bots and growths < 10 ms", (msA + msB) / 2 < 10, string.format("%.2f", (msA + msB) / 2))
+end
+
 print(string.format("\n%d passed, %d failed", passed, failed))
 if failed > 0 then
 	error("tests failed")
