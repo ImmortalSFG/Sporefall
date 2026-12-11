@@ -55,10 +55,10 @@ the more land you hold.
   rivers to the sea), and docks fit on their banks. A spawn only claims land it can
   reach over land, so spawning on a river bank stays on that bank.
 - **Rafts**: send a share of your spores by sea to any land tile that is not yours
-  and touches water. No dock needed: the raft leaves from one of your coastal tiles on
-  the same water as the target (the nearest by sea of your `RaftLaunchCandidates`
-  coastal tiles closest in a straight line; A* over water tiles, 8 neighbours, wraps
-  east-west), moves `RaftSpeed` tiles per
+  and touches water (left click across water, or NAVAL INVASION in the right-click
+  menu; right click works on wild coasts too). No dock needed: the raft leaves from
+  your coastal tile on the same water that is closest to the landing spot
+  (`RaftLaunchCandidates` = 1; A* over water tiles, 8 neighbours, wraps east-west), moves `RaftSpeed` tiles per
   tick, then lands: it takes the landing tile (neutral cost, or enemy cost incl.
   walls; too few spores and the raft is lost) and keeps spreading from that
   beachhead as a normal attack. At most `MaxRaftsPerPlayer` at sea per colony.
@@ -150,7 +150,7 @@ trade for determinism and tick time.
 | Input | Action |
 |---|---|
 | Left click land | Plant your colony (first click), then spread into the clicked land. Clicking a pocket you fully surround annexes it at once |
-| 1 / 2 / 3 / 4 / 5 | Place Fruiting Body / Chitin Wall / Spore Dock / Blight Pit / Spore Net (Shift keeps placing, Esc or right click cancels) |
+| 1 / 2 / 3 / 4 / 5 | Place Fruiting Body / Chitin Wall / Spore Dock / Blight Pit / Spore Net (placement stays on so several can build at once; Esc, right click or the same key stops) |
 | 6 / 7 / 8 / 9 or the bottom buttons | Pick how many of your spores to send (10 / 25 / 50 / 100 %) |
 | Z / X / C | Aim Wither Pod / Great Wither / Spore Burst |
 | W A S D or arrow keys | Move the camera |

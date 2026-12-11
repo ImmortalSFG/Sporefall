@@ -1920,7 +1920,7 @@ function Sim.raft(self: SimState, id: number, target: number, share: number, max
 	if next(goalComps) == nil then
 		return false -- the target is not on any water
 	end
-	local coasts = launchCoasts(self, p, target, goalComps, self.config.RaftLaunchCandidates or 24)
+	local coasts = launchCoasts(self, p, target, goalComps, self.config.RaftLaunchCandidates or 1)
 	if #coasts == 0 then
 		return false
 	end

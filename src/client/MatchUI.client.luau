@@ -801,6 +801,14 @@ local function placeLeft()
 	end
 	local cp = colonyPanel
 	local bottom = if cp then cp.AbsolutePosition.Y + cp.AbsoluteSize.Y else 300
+	if cp then
+		-- AutomaticSize can lag behind its content: go by the lowest visible child.
+		for _, d in cp:GetDescendants() do
+			if d:IsA("GuiObject") and d.Visible then
+				bottom = math.max(bottom, d.AbsolutePosition.Y + d.AbsoluteSize.Y)
+			end
+		end
+	end
 	local k = if #scales > 0 then scales[1].Scale else 1
 	leftBar.Position = UDim2.fromOffset(12, bottom + math.floor(8 * k))
 	local top = bottom + math.floor(44 * k)
@@ -1256,7 +1264,7 @@ do
 	type Option = { text: string, color: Color3, run: (b: TextButton) -> boolean? }
 	local function options(t: number): { Option }
 		local list: { Option } = {}
-		table.insert(list, {
+		if t ~= 0 then table.insert(list, {
 			text = "INFO",
 			color = ACCENT,
 			run = function()
@@ -1264,11 +1272,32 @@ do
 				localPlayer:SetAttribute("SporefallSelectedAt", os.clock())
 				return true
 			end,
-		})
+		}) end
 		if myId == nil or t == myId then
 			return list
 		end
 		local playing = matchState.phase == "playing"
+		-- Naval invasion: a raft to the clicked coastal tile, from your nearest coast.
+		if not allies[t] and localPlayer:GetAttribute("SporefallRadialCoastal") == true then
+			table.insert(list, {
+				text = "NAVAL\nINVASION",
+				color = ACCENT,
+				run = function()
+					if not playing then
+						return false
+					end
+					localPlayer:SetAttribute("SporefallNavalTile", localPlayer:GetAttribute("SporefallRadialTile"))
+					localPlayer:SetAttribute("SporefallNavalAt", os.clock())
+					return true
+				end,
+			})
+		end
+		if t == 0 then
+			table.insert(list, { text = "CLOSE", color = MUTED, run = function()
+				return true
+			end })
+			return list
+		end
 		if allies[t] then
 			table.insert(list, {
 				text = "BETRAY",
@@ -1345,7 +1374,9 @@ do
 		end
 		uiScale.Scale = if #scales > 0 then scales[1].Scale else 1
 		radial.Position = UDim2.fromOffset(x, y)
-		center.Text = string.format('<font color="#%s">%s</font>', colorOf(t):ToHex(), string.upper(nameOf(t)))
+		center.Text = if t == 0
+			then string.format('<font color="#%s">WILDERNESS</font>', MUTED:ToHex())
+			else string.format('<font color="#%s">%s</font>', colorOf(t):ToHex(), string.upper(nameOf(t)))
 		local list = options(t)
 		local n = #list
 		for k, opt in list do

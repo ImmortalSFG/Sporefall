@@ -864,6 +864,16 @@ do
 	check("raft counted in flight", e:sporesInFlight(1) >= r.spores)
 	check("raft path from own coast across the ocean", e:ownerAt(r.path[1]) == 1 and e:isCoastal(r.path[1]) and r.path[#r.path] == ny and #r.path > 60,
 		tostring(#r.path))
+	local nearest, nd = -1, math.huge
+	for _, t in p1.tileList do
+		if e:isCoastal(t) then
+			local d = Sim.dist2(e, t, ny)
+			if d < nd then
+				nearest, nd = t, d
+			end
+		end
+	end
+	check("raft leaves from the coast nearest the landing spot", Sim.dist2(e, r.path[1], ny) == nd)
 	local waterOk = true
 	for k = 2, #r.path - 1 do
 		waterOk = waterOk and e:ownerAt(r.path[k]) == Sim.WATER
