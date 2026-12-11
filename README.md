@@ -230,7 +230,7 @@ on the win screen nothing is.
 
 - **Blight Pit** (build key R): launch site, one launch slot per level. **Spore Net** (T): fires once at each enemy bomb passing within its radius (50/70/85% by level), then reloads.
 - Weapons (bottom-right panel, keys Z / X / C, nutrients): **Wither Pod** (small blast), **Great Wither** (large blast, destroys growths), **Spore Burst** (splits into 8 scattered blasts). Locked for the first `LaunchGraceSeconds` (90 s) of a match.
-- Blasts turn land into **withered land** (owner code 254): nobody can spread into or build on it; it recovers to neutral after about `WitherTicks`, edges first.
+- Blasts turn land into **wilderness** (neutral land): its buildings are destroyed and anyone can spread back into it. (Before batch 5 it became withered land, owner code 254, which nobody could enter for a while.)
 - `Action("launch", tile, weaponIndex)`; remotes `Bombs` (list of `{id, owner, kind, sx, sy, tx, ty, t}`, ≤10/s) and `Blasts` (`{x, y, radius, kind, intercepted}` per blast).
 - Tests: `luau tests/weapons_test.luau`. Bots don't use weapons yet.
 
@@ -333,3 +333,21 @@ on the win screen nothing is.
 - **Allies**: clicking an ally explains you must break the pact first. A betrayer's attacks
   (and raft landings) cost `BetrayerAttackCostMul` (1.5x) while they are a Parasite, on top of
   their own land being cheaper for everyone (`ParasiteCostMul`).
+
+## Feedback batch 5: controls, win rule, UI rework
+
+- **Win rule:** holding 80% of the land (`WinLandShare`) is the only way to win. No time limit, no last-colony or alliance win.
+- **Restart:** a wiped-out colony gets a card with RESTART (random spot), or can click open land to replant there. This sends `Action("respawn", tile, 0)`, handled by `Sim.respawnPlayer`, which gives fresh spores and nutrients with no pacts or buildings.
+- **Controls:**
+  - Left click attacks any colony that isn't an ally. Left click on an ally or on yourself opens the info panel.
+  - Right click (without dragging) opens a radial menu with INFO, ASK PACT, ACCEPT/DECLINE and BETRAY. BETRAY needs a second click, and betrayal only happens here.
+- **Wilderness:** nuked land (Wither Pod, Great Wither, Spore Burst) becomes neutral and can be retaken.
+- **HUD rework:**
+  - The top-left panel is compact, with SPORES and NUTRIENTS side by side as the two big numbers plus their per-second rates.
+  - The SYMBIOSIS and FLAG buttons sit under it. The Symbiosis panel shrinks to fit the screen, and the Studio debug panel moved to the bottom-left.
+- **Send slider:** a drag slider (1-100%) replaces the send % buttons. It shows how many spores one click sends, and 6-9 jump to the presets.
+- **Look and feel:**
+  - Panels use a navy-to-violet gradient with a cyan-to-magenta outline and fade in when shown.
+  - Buttons grow on hover and squash on press. Notices pop in and fade out.
+  - Spore and nutrient numbers count smoothly.
+- **Attack numbers:** the floating count follows a smoothed front point with a damped spring. It has a fixed width so it doesn't shift sideways, its numbers count up and down smoothly, and it fades in and out.
