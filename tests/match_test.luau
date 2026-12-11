@@ -322,6 +322,87 @@ do
 	check("attacking a bot angers it", bots2:mood(victim.id, 1) < 0, tostring(bots2:mood(victim.id, 1)))
 end
 
+
+-- 9. Build times, no level cap, launching as soon as a pit is done
+do
+	local sim = Sim.new(WorldMap, Config, 7)
+	sim:addPlayer(1, "Alice")
+	sim:addPlayer(2, "Bob")
+	assert(sim:spawn(1, tileAt(sim, 48.0, 2.5)))
+	assert(sim:spawn(2, tileAt(sim, 52.0, 13.0)))
+	sim.players[1].nutrients = 1e7
+	local home = sim.players[1].tileList[1]
+	check("build starts", sim:build(1, home, "fruiting"))
+	check("not built yet", sim:growthAt(home) == nil and #sim:constructionSnapshot() == 1)
+	local ok, why = sim:canBuild(1, home, "fruiting")
+	check("tile busy while building", not ok and why == "building", tostring(why))
+	local ticks = sim:buildTicks("fruiting")
+	check("build time from config", ticks == math.floor(Config.Growths.fruiting.buildSeconds / Config.TickSeconds + 0.5))
+	for _ = 1, ticks do
+		sim:tick()
+	end
+	check("built after its time", sim:growthAt(home) ~= nil and #sim:constructionSnapshot() == 0)
+	for _ = 1, 6 do
+		sim:build(1, home, "fruiting")
+		for _ = 1, ticks do
+			sim:tick()
+		end
+	end
+	check("no level cap", (sim:growthAt(home) :: any).level == 7, tostring((sim:growthAt(home) :: any).level))
+	-- a pit can launch the moment it is finished
+	local pitTile = sim.players[1].tileList[#sim.players[1].tileList]
+	check("pit build starts", sim:build(1, pitTile, "pit"))
+	local target = sim.players[2].tileList[1]
+	check("cannot launch before the pit is done", not sim:launch(1, target, "wither"))
+	for _ = 1, sim:buildTicks("pit") do
+		sim:tick()
+	end
+	check("launch right after the pit is done", (sim:launch(1, target, "wither")))
+	-- losing the tile loses the build
+	local spot = sim.players[1].tileList[math.floor(#sim.players[1].tileList / 2)]
+	if sim:canBuild(1, spot, "wall") then
+		sim:build(1, spot, "wall")
+		sim:setOwner(spot, 0)
+		sim:tick()
+		check("build lost with its tile", sim:growthAt(spot) == nil and #sim:constructionSnapshot() == 0)
+	end
+end
+
+-- 10. Betrayers' attacks cost more while they are Parasites
+do
+	local sim = neighbours()
+	sim:requestPact(1, 2)
+	sim:requestPact(2, 1)
+	local t = tileTouching(sim, 1, 2)
+	check("cannot attack an ally", not sim:attack(1, t, 0.5))
+	sim:breakPact(1, 2)
+	check("can attack after betraying", sim:attack(1, t, 0.5))
+	-- compare the spores one tick of the betrayer's attack spends with an honest colony's
+	local function spentPerTile(parasite: boolean): number
+		local s2 = neighbours()
+		if parasite then
+			s2:requestPact(1, 2)
+			s2:requestPact(2, 1)
+			s2:breakPact(1, 2)
+		end
+		local tile = tileTouching(s2, 1, 2)
+		s2.players[1].spores = 50000
+		s2:attack(1, tile, 1.0)
+		local before = s2.players[1].tiles
+		local a0 = s2.attacks[1].spores
+		s2:tick()
+		local a = s2.attacks[1]
+		local taken = s2.players[1].tiles - before
+		return if a and taken > 0 then (a0 - a.spores) / taken else 0
+	end
+	local honest, betrayer = spentPerTile(false), spentPerTile(true)
+	check(
+		"betrayer pays more per tile",
+		betrayer > honest * 1.2,
+		string.format("%.1f vs %.1f", betrayer, honest)
+	)
+end
+
 print(string.format("\n%d passed, %d failed", passed, failed))
 if failed > 0 then
 	error("tests failed")

@@ -2,6 +2,7 @@
 local Config = require("../src/shared/Config")
 local WorldMap = require("../src/shared/WorldMap")
 local Sim = require("../src/shared/Sim")
+Config.BuildTimeScale = 0 -- build instantly here
 
 local passed, failed = 0, 0
 local function check(name: string, ok: boolean, detail: string?)

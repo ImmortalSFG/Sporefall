@@ -315,3 +315,21 @@ on the win screen nothing is.
 - Your land inside your Chitin Walls' radius is shaded darker; Spore Nets show a dashed range
   circle (and so do walls and nets while you place them).
 - Spore Burst's blasts skip the launcher's own and allied land and buildings (`blastAt(..., spare)`).
+
+## Feedback batch 4
+
+- **Build times**: every growth has `buildSeconds` (Fruiting Body 8, Chitin Wall 6, Spore Dock 10,
+  Blight Pit 15, Spore Net 10; upgrades take the same). Nutrients are paid up front; the growth
+  (or its next level) appears when the time is up, if you still hold the tile, and is lost
+  otherwise. While building, the tile is busy and the next build of that kind already costs
+  more. Remote `Construction`: `{ {tile, kind, owner, progress, upgrade} }`. `BuildTimeScale`
+  scales all build times (sim and weapons tests use 0).
+- **No level cap** on growths. Pits: one launch slot per level, reload never below
+  `minReloadMul` (40%). Nets past level 3: +3% intercept per level, at most 95%.
+- **No launch grace**: a Blight Pit can launch the moment it is finished (`LaunchGraceSeconds = 0`).
+- **Icons**: every building has its own glyph (`tools/make_icons.py` -> `src/shared/Icons.luau`,
+  `IconArt.luau`): mushroom, chitin bricks, anchor, launch pit, web; linked rings mark allies'
+  names on the map; a hammer and progress bar mark buildings under construction.
+- **Allies**: clicking an ally explains you must break the pact first. A betrayer's attacks
+  (and raft landings) cost `BetrayerAttackCostMul` (1.5x) while they are a Parasite, on top of
+  their own land being cheaper for everyone (`ParasiteCostMul`).

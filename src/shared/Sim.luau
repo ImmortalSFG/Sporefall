@@ -40,6 +40,17 @@ export type Growth = {
 	ready: number?, -- Spore Net: the first tick it can fire again
 }
 
+-- A building being built or upgraded: it takes effect at doneAt, as long as
+-- the owner still holds the tile (otherwise it is lost).
+export type Construction = {
+	tile: number,
+	kind: string,
+	owner: number,
+	startAt: number,
+	doneAt: number,
+	upgrade: boolean,
+}
+
 -- A superweapon in flight (phase 4). It flies straight from its Blight Pit
 -- (sx, sy) to the target tile centre (tx, ty) in tile coordinates, without
 -- wrapping east-west; t runs from 0 to 1 by `step` per tick.
@@ -155,6 +166,10 @@ export type SimState = typeof(setmetatable(
 		pactRequests: { [number]: { [number]: number } }, -- from -> to -> tick it expires
 		parasiteUntil: { [number]: number }, -- pact breaker -> tick the mark wears off
 		pactsDirty: boolean,
+		-- Buildings under construction (see Sim.build)
+		construction: { Construction },
+		constructionAt: { [number]: Construction },
+		constructionDirty: boolean,
 	},
 	Sim
 ))
@@ -299,6 +314,9 @@ function Sim.new(map: any, config: any, seed: number?): SimState
 		pactRequests = {},
 		parasiteUntil = {},
 		pactsDirty = false,
+		construction = {},
+		constructionAt = {},
+		constructionDirty = false,
 	}, Sim)
 	if self.rngState <= 0 then
 		self.rngState += 2147483646
@@ -726,6 +744,14 @@ function Sim.removePlayer(self: SimState, id: number)
 		end
 	end
 	self:dropPacts(id)
+	for k = #self.construction, 1, -1 do
+		local c = self.construction[k]
+		if c.owner == id then
+			table.remove(self.construction, k)
+			self.constructionAt[c.tile] = nil
+			self.constructionDirty = true
+		end
+	end
 	self.players[id] = nil
 end
 
@@ -1129,6 +1155,9 @@ local function stepAttack(self: SimState, atk: Attack): boolean -- returns false
 	end
 
 	local baseCost = self:tileCost(atk.target)
+	if self:isParasite(atk.attacker) then
+		baseCost *= self.config.BetrayerAttackCostMul or 1 -- betrayers' attacks are weaker for a while
+	end
 	local owner = self.owner
 	local terrain = self.terrain
 	local target = atk.target
@@ -1270,6 +1299,11 @@ end
 function Sim.growthCost(self: SimState, id: number, kind: string): number
 	local p = self.players[id]
 	local owned = if p then p.growthLevels[kind] or 0 else 0
+	for _, c in self.construction do
+		if c.owner == id and c.kind == kind then
+			owned += 1 -- levels being built count too
+		end
+	end
 	local f = self.config.GrowthCost :: ((string, number) -> number)?
 	if f then
 		return f(kind, owned)
@@ -1306,12 +1340,15 @@ function Sim.canBuild(self: SimState, id: number, i: number, kind: string): (boo
 	if type(i) ~= "number" or i % 1 ~= 0 or i < 0 or i >= self.width * self.height or self:ownerAt(i) ~= id then
 		return false, "tile", 0
 	end
+	if self.constructionAt[i] then
+		return false, "building", 0
+	end
 	local existing = self.growthByTile[i]
 	if existing then
 		if existing.kind ~= kind then
 			return false, "occupied", 0
 		end
-		if existing.level >= (def.maxLevel or 1) then
+		if existing.level >= (def.maxLevel or math.huge) then
 			return false, "maxed", 0
 		end
 	else
@@ -1323,8 +1360,10 @@ function Sim.canBuild(self: SimState, id: number, i: number, kind: string): (boo
 			local y = cy + dy
 			if y >= 0 and y < self.height then
 				for dx = -s, s do
-					local g = self.growthByTile[y * w + (cx + dx) % w]
-					if g and g.owner == id then
+					local j = y * w + (cx + dx) % w
+					local g = self.growthByTile[j]
+					local c = self.constructionAt[j]
+					if (g and g.owner == id) or (c and c.owner == id) then
 						return false, "spacing", 0
 					end
 				end
@@ -1343,13 +1382,17 @@ end
 
 -- Build a growth of `kind` on your tile i, or upgrade the one there.
 -- Spends nutrients. Returns true on success.
-function Sim.build(self: SimState, id: number, i: number, kind: string): boolean
-	local ok, _, cost = self:canBuild(id, i, kind)
-	if not ok then
-		return false
-	end
+-- Ticks it takes to build (or upgrade) a growth of `kind`:
+-- Growths[kind].buildSeconds * BuildTimeScale (0 = instant).
+function Sim.buildTicks(self: SimState, kind: string): number
+	local def = growthDef(self, kind) or {}
+	local secs = (def.buildSeconds or 0) * (self.config.BuildTimeScale or 1)
+	return math.max(0, math.floor(secs / (self.config.TickSeconds or 0.1) + 0.5))
+end
+
+-- Finish a growth now (a new one at level 1, or one level up).
+local function completeGrowth(self: SimState, id: number, i: number, kind: string)
 	local p = self.players[id]
-	p.nutrients -= cost
 	local g = self.growthByTile[i]
 	if g then
 		g.level += 1
@@ -1361,7 +1404,82 @@ function Sim.build(self: SimState, id: number, i: number, kind: string): boolean
 		linkGrowth(self, ng)
 	end
 	self.growthsDirty = true
+end
+
+-- Start building a growth of `kind` on your tile i, or upgrading the one
+-- there. Spends nutrients now; the growth (or its next level) appears after
+-- buildTicks(kind) if you still hold the tile. Returns true if started.
+function Sim.build(self: SimState, id: number, i: number, kind: string): boolean
+	local ok, _, cost = self:canBuild(id, i, kind)
+	if not ok then
+		return false
+	end
+	local p = self.players[id]
+	p.nutrients -= cost
+	local ticks = self:buildTicks(kind)
+	if ticks <= 0 then
+		completeGrowth(self, id, i, kind)
+		return true
+	end
+	local c: Construction = {
+		tile = i,
+		kind = kind,
+		owner = id,
+		startAt = self.tickCount,
+		doneAt = self.tickCount + ticks,
+		upgrade = self.growthByTile[i] ~= nil,
+	}
+	table.insert(self.construction, c)
+	self.constructionAt[i] = c
+	self.constructionDirty = true
 	return true
+end
+
+-- Finish (or drop) constructions. A tile that changed hands loses its build.
+local function stepConstruction(self: SimState)
+	if #self.construction == 0 then
+		return
+	end
+	local now = self.tickCount
+	for k = #self.construction, 1, -1 do
+		local c = self.construction[k]
+		local lost = self:ownerAt(c.tile) ~= c.owner or not self.players[c.owner]
+		if not lost and c.upgrade then
+			local g = self.growthByTile[c.tile]
+			lost = g == nil or g.kind ~= c.kind or g.owner ~= c.owner
+		end
+		if lost or now >= c.doneAt then
+			table.remove(self.construction, k)
+			self.constructionAt[c.tile] = nil
+			self.constructionDirty = true
+			if not lost then
+				completeGrowth(self, c.owner, c.tile, c.kind)
+			end
+		end
+	end
+end
+
+-- Everything under construction, { tile, kind, owner, progress (0..1), upgrade }.
+function Sim.constructionSnapshot(self: SimState): { { tile: number, kind: string, owner: number, progress: number, upgrade: boolean } }
+	local out = {}
+	for _, c in self.construction do
+		local total = math.max(1, c.doneAt - c.startAt)
+		table.insert(out, {
+			tile = c.tile,
+			kind = c.kind,
+			owner = c.owner,
+			progress = math.clamp((self.tickCount - c.startAt) / total, 0, 1),
+			upgrade = c.upgrade,
+		})
+	end
+	return out
+end
+
+-- True once after any construction started, finished or was lost.
+function Sim.takeConstructionChanged(self: SimState): boolean
+	local d = self.constructionDirty
+	self.constructionDirty = false
+	return d
 end
 
 -- Every growth as { tile, kind, level, owner } (what the Growths remote sends).
@@ -1762,6 +1880,9 @@ local function landRaft(self: SimState, r: Raft)
 	end
 	local defender = self.players[target]
 	local cost = self:tileCostAt(i, target)
+	if self:isParasite(r.owner) then
+		cost *= self.config.BetrayerAttackCostMul or 1
+	end
 	if r.spores < cost then
 		if defender then
 			defender.spores = math.max(0, defender.spores - r.spores * self.config.DefenderLossShare)
@@ -2066,7 +2187,8 @@ end
 function Sim.pitReloadTicks(self: SimState, level: number): number
 	local def = growthDef(self, "pit") or {}
 	local base = self.config.PitReloadTicks or 200
-	return math.max(1, math.floor(base * (def.reloadMulPerLevel or 1) ^ (math.max(1, level) - 1) + 0.5))
+	local mul = math.max(def.minReloadMul or 0.4, (def.reloadMulPerLevel or 1) ^ (math.max(1, level) - 1))
+	return math.max(1, math.floor(base * mul + 0.5))
 end
 
 -- Free launch slots of a Blight Pit right now (one slot per level).
@@ -2365,7 +2487,11 @@ local function stepBombs(self: SimState)
 				if dx * dx + dy * dy <= nr2 then
 					b.tried[g] = true
 					g.ready = now + reload
+					-- by level; past the table each level adds 3% (at most 95%)
 					local chance = chances[math.min(g.level, #chances)] or 0
+					if g.level > #chances then
+						chance = math.min(0.95, chance + 0.03 * (g.level - #chances))
+					end
 					if self:random() < chance then
 						hit = true
 						break
@@ -2479,6 +2605,9 @@ function Sim.tick(self: SimState)
 
 	-- Docks launch Drift Pods.
 	stepTrade(self)
+
+	-- Buildings finish (or are lost with their tile).
+	stepConstruction(self)
 
 	-- Symbiosis requests and Parasite marks run out.
 	stepPacts(self)

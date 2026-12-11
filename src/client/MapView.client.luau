@@ -1297,38 +1297,26 @@ local nutrients = 0
 -- Icon shapes, shared by the build buttons and the map icons:
 -- fruiting body = round bulb, chitin wall = square plate, spore dock = diamond.
 local function makeShape(kind: string, parent: Instance, color: Color3): (Frame, UIStroke)
+	-- A dark round badge with the building's own glyph (Icons.luau), tinted
+	-- with the stroke colour (owner colour on the map, state on buttons).
 	local shape = Instance.new("Frame")
 	shape.Name = "Shape"
 	shape.AnchorPoint = Vector2.new(0.5, 0.5)
 	shape.Position = UDim2.fromScale(0.5, 0.5)
-	shape.BackgroundColor3 = PANEL
+	shape.Size = UDim2.fromScale(1, 1)
+	shape.BackgroundColor3 = if kind == "pit" then Color3.fromRGB(30, 10, 30) else PANEL
 	shape.BackgroundTransparency = 0.1
 	shape.BorderSizePixel = 0
 	shape.Active = false
 	local corner = Instance.new("UICorner")
-	if kind == "pit" then
-		-- blight pit: a dark pit with a heavy rim
-		shape.Size = UDim2.fromScale(0.85, 0.85)
-		shape.BackgroundColor3 = Color3.fromRGB(30, 10, 30)
-		corner.CornerRadius = UDim.new(0.3, 0)
-	elseif kind == "net" then
-		-- spore net: an open ring
-		shape.Size = UDim2.fromScale(0.95, 0.95)
-		shape.BackgroundTransparency = 1
-		corner.CornerRadius = UDim.new(0.5, 0)
-	elseif kind == "dock" then
-		shape.Size = UDim2.fromScale(0.72, 0.72)
-		shape.Rotation = 45
-		corner.CornerRadius = UDim.new(0.15, 0)
-	elseif kind == "wall" then
-		shape.Size = UDim2.fromScale(0.9, 0.9)
-		corner.CornerRadius = UDim.new(0.12, 0)
-	else
-		shape.Size = UDim2.fromScale(1, 1)
-		corner.CornerRadius = UDim.new(0.5, 0)
-	end
+	corner.CornerRadius = UDim.new(if kind == "wall" then 0.2 else 0.5, 0)
 	corner.Parent = shape
-	local stroke = addStroke(shape, color, if kind == "wall" or kind == "pit" then 2.5 else 2)
+	local stroke = addStroke(shape, color, 2)
+	local glyph = (require(Shared:WaitForChild("IconArt")) :: any).glyph(shape, kind)
+	glyph.ImageColor3 = color
+	stroke:GetPropertyChangedSignal("Color"):Connect(function()
+		glyph.ImageColor3 = stroke.Color
+	end)
 	shape.Parent = parent
 	return shape, stroke
 end
@@ -1872,7 +1860,10 @@ local function makeIcon(kind: string): Icon
 	local label = Instance.new("TextLabel")
 	label.Name = "Level"
 	label.BackgroundTransparency = 1
-	label.Size = UDim2.fromScale(1, 1)
+	-- level number in the bottom-right corner, clear of the glyph
+	label.AnchorPoint = Vector2.new(0.5, 0.5)
+	label.Position = UDim2.fromScale(0.92, 0.9)
+	label.Size = UDim2.fromScale(0.55, 0.55)
 	label.FontFace = FONT
 	label.TextScaled = true
 	label.TextStrokeColor3 = PANEL
@@ -2225,6 +2216,11 @@ local function onClick()
 	elseif o ~= WATER and o ~= me then
 		-- Reachable by land: the tile touches you, or (attacks hit a whole
 		-- colony) its colony / neutral region shares a border with you.
+		local allies = localPlayer:GetAttribute("SporefallAllies")
+		if type(allies) == "string" and string.find("," .. allies .. ",", "," .. o .. ",", 1, true) then
+			showToast("ALLY - BREAK THE PACT FIRST (P) TO ATTACK, AND YOU BECOME A PARASITE", DANGER)
+			return
+		end
 		local byLand = touchesOwner(i, me)
 			or (if o == NEUTRAL then neutralRegionTouches(i, me) else colonyTouches(o, me))
 		if byLand then
@@ -2525,8 +2521,24 @@ RunService.RenderStepped:Connect(function(dt: number)
 			v.spores.TextSize = math.max(8, textPx * 0.7)
 			v.name.Text = nameText
 			v.name.TextColor3 = if mine then MY_LABEL_COLOR elseif allySet[id] then ALLY_LABEL_COLOR else Color3.new(1, 1, 1)
-			v.spores.Text = if allySet[id] then compact(v.shown) .. "  ALLY" else compact(v.shown)
+			v.spores.Text = compact(v.shown)
 			labelFlagHook(v.root, id, textPx, nameText)
+			-- linked-rings ally icon on the right of the name
+			local allyIcon = v.root:FindFirstChild("AllyIcon") :: ImageLabel?
+			if allySet[id] and not allyIcon then
+				local g = (require(Shared:WaitForChild("IconArt")) :: any).glyph(v.root, "ally")
+				g.Name = "AllyIcon"
+				g.ImageColor3 = ALLY_LABEL_COLOR
+				g.ZIndex = 2
+				allyIcon = g
+			end
+			if allyIcon then
+				allyIcon.Visible = allySet[id] == true
+				local side = math.floor(textPx * 1.05 + 0.5)
+				allyIcon.AnchorPoint = Vector2.new(0, 0.5)
+				allyIcon.Size = UDim2.fromOffset(side, side)
+				allyIcon.Position = UDim2.new(0.5, v.name.TextBounds.X / 2 + math.max(3, textPx * 0.25), 0.3, 0)
+			end
 		end
 	end
 end)
@@ -3113,6 +3125,7 @@ end)()
 		button.MouseEnter:Connect(function()
 			title.Text = string.upper(tostring(def.name or ""))
 			body.Text = def.desc
+				.. (if type(def.buildSeconds) == "number" then string.format("\nBUILDS IN %d S (UPGRADES TOO). NO LEVEL CAP.", def.buildSeconds) else "")
 			local p = button.AbsolutePosition
 			info.Position = UDim2.fromOffset(
 				math.floor(p.X + button.AbsoluteSize.X / 2),
@@ -3305,6 +3318,85 @@ end)()
 			end
 		end
 		hideFrom(k + 1)
+	end)
+
+	-- 6. Buildings under construction: a faded icon with a hammer and a
+	-- progress bar that fills until the building is done.
+	type Site = { root: Frame, bar: Frame, fill: Frame, tile: number, progress: number, shown: number }
+	local sites: { Site } = {}
+	local siteRate: { [number]: number } = {} -- tile -> progress per second (estimated)
+	local lastSeen: { [number]: { p: number, t: number } } = {}
+	local function clearSites()
+		for _, st in sites do
+			st.root:Destroy()
+		end
+		table.clear(sites)
+	end
+	hookRemote("Construction", function(list: any)
+		clearSites()
+		if type(list) ~= "table" then
+			return
+		end
+		local now = os.clock()
+		for _, c in list do
+			if type(c) == "table" and type(c.tile) == "number" and type(c.kind) == "string" then
+				local root = Instance.new("Frame")
+				root.AnchorPoint = Vector2.new(0.5, 0.5)
+				root.BackgroundTransparency = 1
+				root.Active = false
+				root.ZIndex = 3
+				root.Parent = overlay
+				local shape, stroke = makeShape(c.kind, root, ownerColor(if type(c.owner) == "number" then c.owner else 0))
+				shape.BackgroundTransparency = 0.45
+				stroke.Transparency = 0.4
+				local glyph = shape:FindFirstChild("Glyph") :: ImageLabel?
+				if glyph then
+					glyph.ImageTransparency = 0.55
+				end
+				local hammer = (require(Shared:WaitForChild("IconArt")) :: any).glyph(root, "build")
+				hammer.AnchorPoint = Vector2.new(1, 0)
+				hammer.Position = UDim2.fromScale(1.15, -0.2)
+				hammer.Size = UDim2.fromScale(0.6, 0.6)
+				hammer.ImageColor3 = GOLD
+				hammer.ZIndex = 4
+				local bar = Instance.new("Frame")
+				bar.AnchorPoint = Vector2.new(0.5, 0)
+				bar.Position = UDim2.new(0.5, 0, 1, 2)
+				bar.Size = UDim2.new(1, 0, 0, 3)
+				bar.BackgroundColor3 = Color3.new(0, 0, 0)
+				bar.BackgroundTransparency = 0.3
+				bar.BorderSizePixel = 0
+				bar.Parent = root
+				local fill = Instance.new("Frame")
+				fill.BackgroundColor3 = GOLD
+				fill.BorderSizePixel = 0
+				fill.Size = UDim2.fromScale(0, 1)
+				fill.Parent = bar
+				local prog = if type(c.progress) == "number" then c.progress else 0
+				local seen = lastSeen[c.tile]
+				if seen and prog > seen.p and now > seen.t then
+					siteRate[c.tile] = (prog - seen.p) / (now - seen.t)
+				end
+				lastSeen[c.tile] = { p = prog, t = now }
+				table.insert(sites, { root = root, bar = bar, fill = fill, tile = c.tile, progress = prog, shown = prog })
+			end
+		end
+	end)
+	RunService.RenderStepped:Connect(function(dt: number)
+		if #sites == 0 then
+			return
+		end
+		local size = imgSize()
+		local cellX = size.X / w
+		local px = math.clamp(cellX * 1.3, ICON_MIN, ICON_MAX)
+		for _, st in sites do
+			-- the bar creeps on between updates at the measured rate
+			st.shown = math.min(1, st.shown + (siteRate[st.tile] or 0) * dt)
+			local p = offset + Vector2.new(((st.tile % w) + 0.5) / w, ((st.tile // w) + 0.5) / h) * size
+			st.root.Position = UDim2.fromOffset(math.floor(p.X + 0.5), math.floor(p.Y + 0.5))
+			st.root.Size = UDim2.fromOffset(px, px)
+			st.fill.Size = UDim2.fromScale(st.shown, 1)
+		end
 	end)
 
 	local lastHoverChange = 0

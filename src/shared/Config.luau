@@ -69,42 +69,42 @@ local Config = {
 	Growths = {
 		fruiting = {
 			name = "Fruiting Body",
+			buildSeconds = 8, -- time to build or upgrade (no level cap)
 			desc = "Raises your spore cap by 3,000 and adds +30 spores/s per level. Build several to grow a bigger army.",
 			baseCost = 1200,
-			maxLevel = 5,
 			capPerLevel = 3000, -- + spore cap per level
 			regrowthPerLevel = 3, -- + spores per tick per level (while below the cap)
 		},
 		wall = {
 			name = "Chitin Wall",
+			buildSeconds = 6, -- time to build or upgrade (no level cap)
 			desc = "Your land within 10 tiles costs attackers more spores and slows their front. Put it on borders you need to hold.",
 			baseCost = 800,
-			maxLevel = 5,
 			radius = 10, -- own tiles within this many tiles are defended
 			defensePerLevel = 0.4, -- enemy cost x (1 + this * level)
 			slowPerLevel = 0.2, -- enemy front speed / (1 + this * level)
 		},
 		dock = {
 			name = "Spore Dock",
+			buildSeconds = 10, -- time to build or upgrade (no level cap)
 			desc = "Coast only. Lets you send rafts across water and launches Drift Pods that trade for nutrients with other docks.",
 			baseCost = 1000,
-			maxLevel = 3,
 			coastal = true, -- land tile touching water (4 neighbours)
 			keepOnCapture = true, -- taking the tile takes the dock (level - 1, but at least 1)
 			tradePerLevel = 0.5, -- trade value x (1 + this * (level - 1))
 		},
 		pit = {
 			name = "Blight Pit",
+			buildSeconds = 15, -- time to build or upgrade (no level cap)
 			desc = "Launch site for weapons (Z / X / C). Each level adds a launch slot and reloads a little faster.",
 			baseCost = 4000,
-			maxLevel = 3, -- one launch slot per level
 			reloadMulPerLevel = 0.85, -- higher levels reload a little faster
 		},
 		net = {
 			name = "Spore Net",
+			buildSeconds = 10, -- time to build or upgrade (no level cap)
 			desc = "Shoots down enemy weapons flying within 40 tiles: 50% / 70% / 85% chance by level, then reloads.",
 			baseCost = 2500,
-			maxLevel = 3,
 			radius = 40, -- tiles; fires once at each enemy bomb passing within this range
 			interceptChance = { 0.5, 0.7, 0.85 }, -- by level
 		},
@@ -139,7 +139,7 @@ local Config = {
 	},
 	PitReloadTicks = 300, -- a launch slot is busy this long after a launch (30 s at 1x)
 	NetReloadTicks = 60, -- a Spore Net reloads this long after firing
-	LaunchGraceSeconds = 90, -- no launches in the first 90 s of a match
+	LaunchGraceSeconds = 0, -- no grace: a finished Blight Pit can launch at once
 	WitherTicks = 600, -- withered land recovers to neutral after about 60 s
 	WitherJitterTicks = 150, -- edge tiles recover first, by up to this much
 	WitherSpread = 0, -- extra ragged edge on blasts (tiles)
@@ -173,6 +173,8 @@ local Config = {
 	PactRequestSeconds = 30, -- a Symbiosis request runs out after this long
 	ParasiteSeconds = 120, -- breaking a pact marks you a Parasite this long
 	ParasiteCostMul = 0.7, -- ... and everyone pays this share of the usual cost for your land
+	BetrayerAttackCostMul = 1.5, -- ... and your own attacks cost this much more while marked
+	BuildTimeScale = 1, -- multiplies every buildSeconds (0 = instant, used by some tests)
 	-- Wild colonies' mood toward each player (-100 hostile .. 100 friendly)
 	MoodFriendly = 40, -- at or above: never attacks you, almost always accepts a pact
 	MoodHostile = 40, -- at or below minus this: attacks you first, refuses pacts

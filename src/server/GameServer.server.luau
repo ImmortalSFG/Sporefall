@@ -111,6 +111,12 @@ local Pacts = Instance.new("RemoteEvent")
 Pacts.Name = "Pacts"
 Pacts.Parent = net
 
+-- Buildings under construction: { {tile, kind, owner, progress 0..1, upgrade} },
+-- on every change and twice a second while any is being built.
+local ConstructionEvent = Instance.new("RemoteEvent")
+ConstructionEvent.Name = "Construction"
+ConstructionEvent.Parent = net
+
 -- Every colony's flag code, { [tostring(id)] = code } (see Flags.luau), on any change.
 local FlagsEvent = Instance.new("RemoteEvent")
 FlagsEvent.Name = "Flags"
@@ -616,6 +622,7 @@ end
 -- Changes from every tick of a frame go out as one delta (the change log
 -- holds each changed tile once, with its latest owner), tagged with the
 -- latest tick.
+local lastConstructionSend = -math.huge
 local function flush()
 	local changes = sim:takeChanges()
 	if changes then
@@ -629,6 +636,11 @@ local function flush()
 	end
 	if sim:takePactsChanged() then
 		sendPacts()
+	end
+	local now = os.clock()
+	if sim:takeConstructionChanged() or (#sim.construction > 0 and now - lastConstructionSend >= 0.5) then
+		lastConstructionSend = now
+		ConstructionEvent:FireAllClients(sim:constructionSnapshot())
 	end
 	sendStats()
 end
@@ -836,6 +848,7 @@ local function newMatch()
 		TileDelta:FireAllClients(chunk, sim.tickCount)
 	end
 	Growths:FireAllClients(sim:growthsSnapshot())
+	ConstructionEvent:FireAllClients({})
 	Rafts:FireAllClients({})
 	Bombs:FireAllClients({})
 	broadcastNames()
