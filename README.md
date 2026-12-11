@@ -333,3 +333,57 @@ on the win screen nothing is.
 - **Allies**: clicking an ally explains you must break the pact first. A betrayer's attacks
   (and raft landings) cost `BetrayerAttackCostMul` (1.5x) while they are a Parasite, on top of
   their own land being cheaper for everyone (`ParasiteCostMul`).
+
+## World events: Antifungal Rain and Hivefall
+
+Code: `src/shared/WorldEvents.luau` (pure Luau, tested by `luau tests/worldevents_test.luau`),
+hooked into `GameServer` (ticked after every sim tick, so it follows game speed) and drawn by
+`src/client/WorldEvents.client.luau`. Tunables: `Config.Rain` and `Config.Hivefall`.
+
+### Antifungal Rain (random, free, anti-snowball)
+
+Every 240-420 game seconds (first one 300 s in) a 15 s warning appears, then it rains for 12 s.
+Each colony's severity comes from its share `s` of the world's land:
+
+```
+severity(s) = 0                                   if s < SafeShare (1%)
+            = MaxLoss * min(1, s / FullShare)^Power   (0.6, 25%, 2)
+```
+
+| land share | 1% | 5% | 10% | 15% | 20% | 25%+ |
+|---|---|---|---|---|---|---|
+| severity | 0.1% | 2.4% | 9.6% | 21.6% | 38.4% | 60% |
+
+A colony with severity `f` loses `f` of its spores (drained over the rain), `f * 0.5` of its
+nutrients, `f * 0.2` of its land (outer edge back to wilderness) and regrows at `(1 - f)` speed
+during the rain and 20 s after. Small colonies are almost untouched; the leaders near the 80%
+win are hit hardest. The warning shows each player their own severity; the screen fills with
+falling rain while it lasts.
+
+### Hivefall (Robux developer product)
+
+A swarm of seed pods that lands on **every** living colony at once, the buyer's too. Everyone
+loses the same share: 50% of their spores (and of spores in attacks in flight) and 25% of their
+land, outer edge first. Equal shares keep everyone's rank, so it is a shake-up, not a win
+button. Safeguards (defaults in `Config.Hivefall`):
+
+- `MaxPerMatch = 1`, `MinMatchSeconds = 180` (locked for the first 3 minutes)
+- `BlockAboveShare = 0.6`: locked while any colony holds 60% of the land, so a losing player
+  cannot pay to deny someone's 80% win at the last moment
+- `WarnSeconds = 10`: the whole server sees "HIVEFALL FROM <name> IN 10s"
+- `PrivateOnly = false`: set true to allow it only in private servers; `Enabled = false` turns it off
+
+If a purchase goes through but the strike can't fall (the match just ended, it was used
+meanwhile), it is saved to the buyer's account (DataStore `SporefallHivefall`) and the
+HIVEFALL button launches it free later. `GameServer` owns the game's only
+`MarketplaceService.ProcessReceipt`: add any future developer products there.
+
+### Setting up the Hivefall product on Roblox
+
+1. Publish the place (File > Publish to Roblox).
+2. Creator Hub > your experience > Monetization > Developer Products > Create a Developer
+   Product, name it "Hivefall", give it an image (icon idea: one seed pod bursting into a ring
+   of six smaller pods, as drawn on the in-game button) and a price.
+3. Copy the product id into `Hivefall.ProductId` in `src/shared/Config.luau` and rebuild the place.
+4. Game Settings > Security: turn on **Enable Studio Access to API Services** (for the saved-strike
+   DataStore). With `ProductId = 0` the button launches free, in Studio only, for testing.

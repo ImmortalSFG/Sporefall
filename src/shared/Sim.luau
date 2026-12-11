@@ -27,6 +27,7 @@ export type Player = {
 	growths: { Growth }, -- growths this colony owns, in build/capture order
 	growthLevels: { [string]: number }, -- total levels owned per growth kind
 	tradeIncome: number, -- nutrients earned from Drift Pods so far
+	regrowthMul: number?, -- WorldEvents: Antifungal Rain slows regrowth (nil = 1)
 }
 
 -- A building on one land tile (phase 3). kind is a key of config.Growths.
@@ -2643,7 +2644,7 @@ end
 -- Spores regrown this tick for player p (see regrowthPerTick).
 function Sim.regrowth(self: SimState, p: Player): number
 	local bonus = (p.growthLevels.fruiting or 0) * self.fruitRegrowth
-	return Sim.regrowthPerTick(self.config, p.spores, self:sporeCap(p), bonus)
+	return Sim.regrowthPerTick(self.config, p.spores, self:sporeCap(p), bonus) * (p.regrowthMul or 1)
 end
 
 -- Net spores gained per tick right now (regrowth, never past the cap).

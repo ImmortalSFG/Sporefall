@@ -14,6 +14,7 @@ local Bots = require(Shared:WaitForChild("Bots"))
 local Labels = require(Shared:WaitForChild("Labels"))
 local Match = require(Shared:WaitForChild("Match"))
 local Flags = require(Shared:WaitForChild("Flags"))
+local WorldEvents = require(Shared:WaitForChild("WorldEvents"))
 local MarketplaceService = game:GetService("MarketplaceService")
 local DataStoreService = game:GetService("DataStoreService")
 
@@ -30,6 +31,9 @@ local botCount = bots:spawnAll(Config.BotCount or 0)
 print(string.format("[Sporefall] spawned %d wild colonies", botCount))
 sim:seaComponentAt(0) -- build the sea map now, not in the first raft's tick
 local labels = Labels.new(sim)
+local worldEvents = WorldEvents.new(sim, Config, LAND_TILES, Config.Seed)
+local hivefallCredits: { [number]: number } = {} -- userId -> banked Hivefall strikes
+local hivefallPrompted: { [Player]: number } = {} -- purchase prompt open since
 
 -- Match flow (phase 5):
 --   "waiting"      no players in the server; the map sits frozen
@@ -453,6 +457,8 @@ Players.PlayerRemoving:Connect(function(plr)
 	releaseId(plr)
 	chosenFlag[plr.UserId] = nil
 	passOwned[plr.UserId] = nil
+	hivefallCredits[plr.UserId] = nil
+	hivefallPrompted[plr] = nil
 	sendMatch(nil)
 end)
 
@@ -578,6 +584,166 @@ handlePact = function(id: number, other: number, op: number)
 	end
 end
 
+----------------------------------------------------------------------------
+-- World events (WorldEvents.luau): Antifungal Rain and the Hivefall strike.
+--
+-- WorldEvent remote, to each player about once a second and on every change:
+-- WorldEvents.state() with times converted to real seconds (game seconds /
+-- speed). Hivefall remote, client -> server: a request to buy / launch.
+
+local WorldEventRemote = Instance.new("RemoteEvent")
+WorldEventRemote.Name = "WorldEvent"
+WorldEventRemote.Parent = net
+local HivefallRemote = Instance.new("RemoteEvent")
+HivefallRemote.Name = "Hivefall"
+HivefallRemote.Parent = net
+
+local lastWorldSend = -math.huge
+local function sendWorld()
+	lastWorldSend = os.clock()
+	for plr, id in idOf do
+		local st = worldEvents:state(id)
+		st.rainLeft /= gameSpeed
+		st.hivefallLeft /= gameSpeed
+		st.playing = phase == "playing"
+		st.credits = hivefallCredits[plr.UserId] or 0
+		WorldEventRemote:FireClient(plr, st)
+	end
+end
+
+local function labelPositions(): { [number]: { x: number, y: number } }
+	local out = {}
+	for _, l in labels:list() do
+		out[l.id] = { x = l.x, y = l.y }
+	end
+	return out
+end
+
+-- Called after every sim tick.
+local function tickWorld()
+	if worldEvents:tick(Config.TickSeconds, labelPositions) then
+		sendWorld()
+	end
+	for _, m in worldEvents:takeMessages() do
+		if m.to then
+			notify(m.to, m.text, m.kind)
+		else
+			Notice:FireAllClients(m.text, m.kind)
+		end
+	end
+	for _, b in worldEvents:takeBlasts() do
+		Blasts:FireAllClients({ x = b.x, y = b.y, radius = 14, kind = "hivefall", intercepted = false })
+	end
+end
+
+local function hivefallProductId(): number
+	local id = (Config.Hivefall :: any).ProductId
+	return if type(id) == "number" then id else 0
+end
+
+local function isPrivateServer(): boolean
+	return game.PrivateServerId ~= "" and game.PrivateServerOwnerId ~= 0
+end
+
+local hivefallStore = (function()
+	local ok, store = pcall(function()
+		return DataStoreService:GetDataStore("SporefallHivefall")
+	end)
+	return if ok then store else nil
+end)()
+
+-- Paid strikes that could not fire when bought (the match ended, someone
+-- else's was falling...) are banked per account and used free next time.
+local function saveCredits(plr: Player)
+	if hivefallStore then
+		local n = hivefallCredits[plr.UserId] or 0
+		task.spawn(pcall, function()
+			(hivefallStore :: DataStore):SetAsync(tostring(plr.UserId), n)
+		end)
+	end
+end
+
+local function loadCredits(plr: Player)
+	if hivefallCredits[plr.UserId] ~= nil or not hivefallStore then
+		return
+	end
+	local ok, n = pcall(function()
+		return (hivefallStore :: DataStore):GetAsync(tostring(plr.UserId))
+	end)
+	hivefallCredits[plr.UserId] = if ok and type(n) == "number" then n else 0
+end
+
+local function tryLaunchHivefall(plr: Player): (boolean, string?)
+	local id = idOf[plr]
+	if phase ~= "playing" or not id then
+		return false, "Hivefall can only fall during a match"
+	end
+	local ok, why = worldEvents:canHivefall(id, isPrivateServer())
+	if not ok then
+		return false, why
+	end
+	worldEvents:launchHivefall(id, plr.Name)
+	sendWorld()
+	return true, nil
+end
+
+HivefallRemote.OnServerEvent:Connect(function(plr: Player)
+	if not allowAction(plr) then
+		return
+	end
+	local id = idOf[plr]
+	local ok, why = false, nil
+	if phase == "playing" and id then
+		ok, why = worldEvents:canHivefall(id, isPrivateServer())
+	else
+		why = "Hivefall can only fall during a match"
+	end
+	if not ok then
+		Notice:FireClient(plr, why or "Hivefall is locked", "bad")
+		return
+	end
+	loadCredits(plr)
+	if (hivefallCredits[plr.UserId] or 0) > 0 then
+		hivefallCredits[plr.UserId] -= 1
+		saveCredits(plr)
+		tryLaunchHivefall(plr)
+	elseif hivefallProductId() > 0 then
+		hivefallPrompted[plr] = os.clock()
+		MarketplaceService:PromptProductPurchase(plr, hivefallProductId())
+	elseif RunService:IsStudio() then
+		tryLaunchHivefall(plr) -- no product yet: free in Studio for testing
+	else
+		Notice:FireClient(plr, "Hivefall is not set up yet", "bad")
+	end
+end)
+
+-- The one ProcessReceipt for the whole game (Roblox allows only one): add
+-- other developer products here.
+local grantedReceipts: { [string]: boolean } = {}
+MarketplaceService.ProcessReceipt = function(info: any)
+	if grantedReceipts[info.PurchaseId] then
+		return Enum.ProductPurchaseDecision.PurchaseGranted
+	end
+	local plr = Players:GetPlayerByUserId(info.PlayerId)
+	if not plr then
+		return Enum.ProductPurchaseDecision.NotProcessedYet -- Roblox retries when they come back
+	end
+	if info.ProductId == hivefallProductId() then
+		hivefallPrompted[plr] = nil
+		local ok, why = tryLaunchHivefall(plr)
+		if not ok then
+			loadCredits(plr)
+			hivefallCredits[plr.UserId] = (hivefallCredits[plr.UserId] or 0) + 1
+			saveCredits(plr)
+			Notice:FireClient(plr, (why or "Hivefall could not fall") .. ": saved, press HIVEFALL later", "info")
+			sendWorld()
+		end
+		grantedReceipts[info.PurchaseId] = true
+		return Enum.ProductPurchaseDecision.PurchaseGranted
+	end
+	return Enum.ProductPurchaseDecision.NotProcessedYet
+end
+
 local function step()
 	applyDebug()
 	local actions = queue
@@ -617,6 +783,7 @@ local function step()
 	end
 	bots:tick()
 	sim:tick()
+	tickWorld()
 end
 
 -- Changes from every tick of a frame go out as one delta (the change log
@@ -834,6 +1001,7 @@ local function newMatch()
 	bots = Bots.new(sim, Config)
 	bots:spawnAll(Config.BotCount or 0)
 	labels = Labels.new(sim)
+	worldEvents = WorldEvents.new(sim, Config, LAND_TILES, (Config.Seed or 1) + matchNumber * 104729)
 	debugSpores = {}
 	debugNutrients = {}
 	queue = {}
@@ -937,6 +1105,9 @@ local function updateMatch(dt: number)
 		if phaseLeft <= 0 then
 			newMatch()
 		end
+	end
+	if os.clock() - lastWorldSend >= 1 then
+		sendWorld()
 	end
 	if os.clock() - lastMatchSend >= 1 then
 		sendMatch(nil)
