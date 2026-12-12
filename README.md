@@ -361,3 +361,8 @@ When your spore pool is inside the optimal band (`Config.OptimalFill`, the green
 - Your land costs attackers `ThriveDefenseBonus` more (+15%).
 
 The band glows and reads THRIVING, and the hint line lists the perks. This is `Sim.isThriving`.
+
+## Conquest bonus and invasion warning
+
+- **Conquest:** taking a colony's last tile pays you its nutrients plus `ConquestBonusBase` (1000) and `ConquestBonusPerTile` (2) for each tile it held at its biggest. The winner gets a notice with the total, and the loser is told who wiped them out (`Sim.takeConquests`).
+- **Invasion warning:** a yellow border flashes around the screen while any land attack or raft is coming at you. This comes from Stats arg 15, `Sim.incomingSpores`.
