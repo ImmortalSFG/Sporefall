@@ -18,6 +18,14 @@ local Config = {
 	RegrowthLowWidth = 0.31, -- Gaussian width of the falloff below the peak
 	MinRegrowth = 0.5,
 	OptimalFill = { low = 0.32, high = 0.6 }, -- recomputed from the curve at the bottom of this file
+	-- Thriving (spore pool inside OptimalFill, the green zone): real perks on
+	-- top of the peak regrowth there.
+	ThriveNutrientBonus = 0.3, -- +30% nutrients from land
+	ThriveAttackDiscount = 0.1, -- your attacks cost 10% fewer spores per tile
+	ThriveDefenseBonus = 0.15, -- your land costs attackers 15% more spores
+	-- Conquest: taking a colony's last tile pays its nutrients plus this bonus.
+	ConquestBonusBase = 1000,
+	ConquestBonusPerTile = 2, -- per tile at the colony's biggest
 
 	-- Spreading (attacks)
 	NeutralTileCost = 2, -- spores spent per neutral tile taken
@@ -69,37 +77,42 @@ local Config = {
 	Growths = {
 		fruiting = {
 			name = "Fruiting Body",
+			buildSeconds = 8, -- time to build or upgrade (no level cap)
+			desc = "Raises your spore cap by 3,000 and adds +30 spores/s per level. Build several to grow a bigger army.",
 			baseCost = 1200,
-			maxLevel = 5,
 			capPerLevel = 3000, -- + spore cap per level
 			regrowthPerLevel = 3, -- + spores per tick per level (while below the cap)
 		},
 		wall = {
 			name = "Chitin Wall",
+			buildSeconds = 6, -- time to build or upgrade (no level cap)
+			desc = "Your land within 10 tiles costs attackers more spores and slows their front. Put it on borders you need to hold.",
 			baseCost = 800,
-			maxLevel = 5,
 			radius = 10, -- own tiles within this many tiles are defended
 			defensePerLevel = 0.4, -- enemy cost x (1 + this * level)
 			slowPerLevel = 0.2, -- enemy front speed / (1 + this * level)
 		},
 		dock = {
 			name = "Spore Dock",
+			buildSeconds = 10, -- time to build or upgrade (no level cap)
+			desc = "Coast only. Lets you send rafts across water and launches Drift Pods that trade for nutrients with other docks.",
 			baseCost = 1000,
-			maxLevel = 3,
 			coastal = true, -- land tile touching water (4 neighbours)
 			keepOnCapture = true, -- taking the tile takes the dock (level - 1, but at least 1)
 			tradePerLevel = 0.5, -- trade value x (1 + this * (level - 1))
 		},
 		pit = {
 			name = "Blight Pit",
+			buildSeconds = 15, -- time to build or upgrade (no level cap)
+			desc = "Launch site for weapons (Z / X / C). Each level adds a launch slot and reloads a little faster.",
 			baseCost = 4000,
-			maxLevel = 3, -- one launch slot per level
 			reloadMulPerLevel = 0.85, -- higher levels reload a little faster
 		},
 		net = {
 			name = "Spore Net",
+			buildSeconds = 10, -- time to build or upgrade (no level cap)
+			desc = "Shoots down enemy weapons flying within 40 tiles: 50% / 70% / 85% chance by level, then reloads.",
 			baseCost = 2500,
-			maxLevel = 3,
 			radius = 40, -- tiles; fires once at each enemy bomb passing within this range
 			interceptChance = { 0.5, 0.7, 0.85 }, -- by level
 		},
@@ -107,13 +120,34 @@ local Config = {
 	-- Phase 4: superweapons. Launched from a Blight Pit; any tile is a target.
 	WeaponOrder = { "wither", "great", "burst" },
 	Weapons = {
-		wither = { name = "Wither Pod", cost = 3000, radius = 12, flightSpeed = 4 },
-		great = { name = "Great Wither", cost = 12000, radius = 30, flightSpeed = 3, destroysGrowths = true },
-		burst = { name = "Spore Burst", cost = 20000, radius = 9, flightSpeed = 3, count = 8, scatter = 45 },
+		wither = {
+			name = "Wither Pod",
+			cost = 3000,
+			radius = 12,
+			flightSpeed = 4,
+			desc = "A small blast that withers land for about a minute. Nobody can take or build on withered land.",
+		},
+		great = {
+			name = "Great Wither",
+			cost = 12000,
+			radius = 30,
+			flightSpeed = 3,
+			destroysGrowths = true,
+			desc = "A huge blast that withers land and destroys every building it hits.",
+		},
+		burst = {
+			name = "Spore Burst",
+			cost = 20000,
+			radius = 9,
+			flightSpeed = 3,
+			count = 8,
+			scatter = 45,
+			desc = "Splits into 8 smaller blasts scattered around the target. Hard for Spore Nets to stop.",
+		},
 	},
 	PitReloadTicks = 300, -- a launch slot is busy this long after a launch (30 s at 1x)
 	NetReloadTicks = 60, -- a Spore Net reloads this long after firing
-	LaunchGraceSeconds = 90, -- no launches in the first 90 s of a match
+	LaunchGraceSeconds = 0, -- no grace: a finished Blight Pit can launch at once
 	WitherTicks = 600, -- withered land recovers to neutral after about 60 s
 	WitherJitterTicks = 150, -- edge tiles recover first, by up to this much
 	WitherSpread = 0, -- extra ragged edge on blasts (tiles)
@@ -136,6 +170,35 @@ local Config = {
 	TradePathfindsPerTick = 1, -- new (uncached) trade routes searched per tick
 
 	MaxPlayers = 250, -- ids 1..250; 0 = neutral land, 255 = water
+
+	-- Phase 5: match flow and Symbiosis pacts
+	GerminationSeconds = 30, -- spawn-picking phase at the start of each match (the map is frozen)
+	GerminationReadySeconds = 3, -- once every player has planted, start this soon instead
+	AutoSpawnDistance = 12, -- players who did not pick get a random spot at least this far from others
+	WinLandShare = 0.8, -- a colony holding this share of all land wins
+	MatchMaxMinutes = 0, -- unused: holding WinLandShare of the land is the only way a match ends
+	EndScreenSeconds = 15, -- the win screen stays this long, then a new match starts
+	PactRequestSeconds = 30, -- a Symbiosis request runs out after this long
+	ParasiteSeconds = 120, -- breaking a pact marks you a Parasite this long
+	ParasiteCostMul = 0.7, -- ... and everyone pays this share of the usual cost for your land
+	BetrayerAttackCostMul = 1.5, -- ... and your own attacks cost this much more while marked
+	BuildTimeScale = 1, -- multiplies every buildSeconds (0 = instant, used by some tests)
+	-- Wild colonies' mood toward each player (-100 hostile .. 100 friendly)
+	MoodFriendly = 40, -- at or above: never attacks you, almost always accepts a pact
+	MoodHostile = 40, -- at or below minus this: attacks you first, refuses pacts
+	MoodAskPact = 25, -- at or above: may ask you for a pact (once a minute at most)
+	MoodAttackedPerSecond = 4, -- lost each second you are attacking it
+	MoodAlliedPerSecond = 1, -- gained each second in a pact with it
+	MoodPactBonus = 30, -- gained when a pact forms
+	MoodBetrayalOthers = 15, -- lost by every other wild colony when you break a pact
+	MoodDecayPerSecond = 0.5, -- drift back toward 0 otherwise
+	BotPactAskSeconds = 60,
+	HostOnlySpeed = true,
+	-- Flags (cosmetic only, no gameplay effect). Wild colonies fly their country's
+	-- flag; players pick a free Sporefall flag, or any country flag with the
+	-- World Flags game pass. Set this to the pass id once the game is published
+	-- (0 = not set up: only unlocked when testing in Studio).
+	FlagPassId = 0, -- only the host (longest in the server) may change the game speed
 
 	-- Map colours (R, G, B in 0..255). The map uses WorldMap.Palette (natural
 	-- terrain colours); WaterColor / NeutralColor are only the fallback if the
@@ -161,7 +224,7 @@ local Config = {
 
 	-- HUD (R, G, B in 0..255)
 	UiPanelColor = { 6, 10, 32 },
-	UiPanelTransparency = 0.25,
+	UiPanelTransparency = 0.1,
 	UiAccentColor = { 0, 240, 255 }, -- neon cyan strokes, selected buttons, title
 	UiTextColor = { 220, 250, 255 },
 	UiTextStrokeColor = { 0, 60, 160 }, -- deep blue "glow" behind text

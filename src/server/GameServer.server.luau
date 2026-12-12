@@ -12,12 +12,17 @@ local WorldMap = require(Shared:WaitForChild("WorldMap"))
 local Sim = require(Shared:WaitForChild("Sim"))
 local Bots = require(Shared:WaitForChild("Bots"))
 local Labels = require(Shared:WaitForChild("Labels"))
+local Match = require(Shared:WaitForChild("Match"))
+local Flags = require(Shared:WaitForChild("Flags"))
+local MarketplaceService = game:GetService("MarketplaceService")
+local DataStoreService = game:GetService("DataStoreService")
 
 -- The game is a 2D map; nobody needs a character walking around.
 Players.CharacterAutoLoads = false
 
 local sim = Sim.new(WorldMap, Config, Config.Seed)
 local TILE_COUNT = sim.width * sim.height
+local LAND_TILES = Match.landTiles(sim)
 
 -- Wild colonies take ids from MaxPlayers downward; players take free ids from 1 up.
 local bots = Bots.new(sim, Config)
@@ -26,8 +31,23 @@ print(string.format("[Sporefall] spawned %d wild colonies", botCount))
 sim:seaComponentAt(0) -- build the sea map now, not in the first raft's tick
 local labels = Labels.new(sim)
 
--- The match stays frozen (bots placed but idle) until a human plants a colony.
+-- Match flow (phase 5):
+--   "waiting"      no players in the server; the map sits frozen
+--   "germination"  GerminationSeconds to plant a colony (the map is frozen);
+--                  ends early once every player has planted; latecomers are
+--                  planted at a random spot
+--   "playing"      the sim runs; checked once a second for a winner (Match.check)
+--   "ended"        win screen for EndScreenSeconds, then a fresh match
+-- `started` is true only while playing (Stats arg 13).
+local phase = "waiting"
+local phaseLeft = 0 -- seconds left in germination / ended
 local started = false
+local matchNumber = 1
+local matchClock = 0 -- real seconds of play this match
+local anyHumanEver = false
+local result: Match.Result? = nil
+local finalStandings: { Match.Standing }? = nil
+local nextWinCheck = 0
 local debugSpores: { [number]: boolean } = {}
 local debugNutrients: { [number]: boolean } = {}
 
@@ -81,6 +101,32 @@ local Names = Instance.new("RemoteEvent")
 Names.Name = "Names"
 Names.Parent = net
 
+-- Phase 5: match phase / timer / host / result (see sendMatch) and each
+-- player's Symbiosis pacts (see sendPacts).
+local MatchEvent = Instance.new("RemoteEvent")
+MatchEvent.Name = "Match"
+MatchEvent.Parent = net
+
+local Pacts = Instance.new("RemoteEvent")
+Pacts.Name = "Pacts"
+Pacts.Parent = net
+
+-- Buildings under construction: { {tile, kind, owner, progress 0..1, upgrade} },
+-- on every change and twice a second while any is being built.
+local ConstructionEvent = Instance.new("RemoteEvent")
+ConstructionEvent.Name = "Construction"
+ConstructionEvent.Parent = net
+
+-- Every colony's flag code, { [tostring(id)] = code } (see Flags.luau), on any change.
+local FlagsEvent = Instance.new("RemoteEvent")
+FlagsEvent.Name = "Flags"
+FlagsEvent.Parent = net
+
+-- Short messages for one player: (text, kind) with kind "info" | "good" | "bad".
+local Notice = Instance.new("RemoteEvent")
+Notice.Name = "Notice"
+Notice.Parent = net
+
 net.Parent = ReplicatedStorage
 
 ----------------------------------------------------------------------------
@@ -92,12 +138,93 @@ local function namesMap(): { [string]: string }
 	return sim:namesMap()
 end
 
+----------------------------------------------------------------------------
+-- Flags (cosmetic only). Wild colonies fly their country's flag. Players
+-- fly a free Sporefall flag, or any country flag once they own the World
+-- Flags game pass (Config.FlagPassId; in Studio with id 0 everything is
+-- unlocked for testing). A player's pick is saved per Roblox account.
+
+local flagStore = (function()
+	local ok, store = pcall(function()
+		return DataStoreService:GetDataStore("SporefallFlags")
+	end)
+	return if ok then store else nil
+end)()
+local chosenFlag: { [number]: string } = {} -- userId -> flag code
+local passOwned: { [number]: boolean } = {} -- userId -> owns the World Flags pass
+
+local function flagPassId(): number
+	local id = Config.FlagPassId
+	return if type(id) == "number" then id else 0
+end
+
+local function ownsPass(plr: Player): boolean
+	if passOwned[plr.UserId] ~= nil then
+		return passOwned[plr.UserId]
+	end
+	local owned = false
+	if flagPassId() > 0 then
+		local ok, res = pcall(function()
+			return MarketplaceService:UserOwnsGamePassAsync(plr.UserId, flagPassId())
+		end)
+		owned = ok and res == true
+	else
+		owned = RunService:IsStudio() -- no pass set up yet: unlocked only for testing in Studio
+	end
+	passOwned[plr.UserId] = owned
+	plr:SetAttribute("SporefallFlagPass", owned)
+	return owned
+end
+
+local function canFly(plr: Player, code: string): boolean
+	return Flags.Data[code] ~= nil and (Flags.isFree(code) or ownsPass(plr))
+end
+
+local playerOfIdRef: { [number]: Player } = {} -- set below (playerOfId)
+
+local function flagsMap(): { [string]: string }
+	local out: { [string]: string } = {}
+	for id, p in sim.players do
+		local code: string? = nil
+		if p.isBot then
+			code = Flags.Country[p.name]
+		else
+			local plr = playerOfIdRef[id]
+			code = if plr then chosenFlag[plr.UserId] else nil
+			code = code or Flags.Default
+		end
+		if code then
+			out[tostring(id)] = code
+		end
+	end
+	return out
+end
+
+local function loadFlag(plr: Player)
+	if chosenFlag[plr.UserId] or not flagStore then
+		return
+	end
+	local ok, code = pcall(function()
+		return (flagStore :: DataStore):GetAsync(tostring(plr.UserId))
+	end)
+	if ok and type(code) == "string" and canFly(plr, code) then
+		chosenFlag[plr.UserId] = code
+	end
+end
+
 local function broadcastNames()
 	Names:FireAllClients(namesMap())
+	FlagsEvent:FireAllClients(flagsMap())
 end
 
 local idOf: { [Player]: number } = {}
-local playerOfId: { [number]: Player } = {}
+local playerOfId: { [number]: Player } = playerOfIdRef
+
+-- The host is whoever has been in the server longest; only they may change the speed.
+local joinOrder: { Player } = {}
+local function hostPlayer(): Player?
+	return joinOrder[1]
+end
 
 local function assignId(plr: Player): number?
 	local existing = idOf[plr]
@@ -140,6 +267,7 @@ end
 type QueuedAction = { id: number, kind: string, tile: number, share: number, growth: string? }
 
 local queue: { QueuedAction } = {}
+local handlePact: (number, number, number) -> () -- defined above step()
 
 local RATE_PER_SECOND = 10
 local BURST = 10
@@ -176,6 +304,11 @@ local function isFiniteNumber(v: any): boolean
 	return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge
 end
 
+-- A small whole number (colony ids, pact ops).
+local function op_ok(v: any): boolean
+	return isFiniteNumber(v) and v % 1 == 0 and v >= 0 and v <= 255
+end
+
 -- Current game speed (one of Config.SpeedOptions): ticks run TickSeconds / speed apart.
 local gameSpeed = if Sim.isValidSpeed(Config, Config.DefaultSpeed) then Config.DefaultSpeed else 1
 
@@ -194,12 +327,59 @@ Action.OnServerEvent:Connect(function(plr: Player, kind: any, tileIndex: any, sh
 	end
 	if kind == "speed" then
 		-- Action("speed", speedValue): tileIndex carries the speed multiplier.
-		-- TODO phase 5 (multiplayer): make this host-only or a vote; for now
-		-- any player may change it.
+		-- Host only (Config.HostOnlySpeed), except in Studio.
+		if Config.HostOnlySpeed ~= false and plr ~= hostPlayer() and not RunService:IsStudio() then
+			Notice:FireClient(plr, "Only the host can change the speed", "bad")
+			return
+		end
 		if Sim.isValidSpeed(Config, tileIndex) and allowAction(plr) then
 			gameSpeed = tileIndex
 		end
 		return
+	end
+	if kind == "flag" then
+		-- Action("flag", orderIndex): fly Flags.Order[orderIndex] (free, or with the pass).
+		local code = if op_ok(tileIndex) then Flags.Order[tileIndex] else nil
+		if code and allowAction(plr) then
+			task.spawn(function()
+				if canFly(plr, code) then
+					chosenFlag[plr.UserId] = code
+					broadcastNames()
+					if flagStore then
+						pcall(function()
+							(flagStore :: DataStore):SetAsync(tostring(plr.UserId), code)
+						end)
+					end
+				else
+					Notice:FireClient(plr, "That flag needs the World Flags pass", "bad")
+				end
+			end)
+		end
+		return
+	end
+	if kind == "pact" then
+		-- Action("pact", colonyId, op): op 1 = request / accept, 2 = decline, 3 = break.
+		if (op_ok(tileIndex) and op_ok(share)) and allowAction(plr) then
+			table.insert(queue, { id = id, kind = "pact", tile = tileIndex, share = share })
+		end
+		return
+	end
+	if kind == "respawn" then
+		-- Action("respawn", tile, 0): a wiped-out colony plants again while
+		-- playing, at tile if it is neutral land, otherwise at a random spot.
+		if phase == "playing" and allowAction(plr) then
+			local t = if isFiniteNumber(tileIndex) and tileIndex % 1 == 0 and tileIndex >= 0 and tileIndex < TILE_COUNT
+				then tileIndex
+				else -1
+			table.insert(queue, { id = id, kind = "respawn", tile = t, share = 0 })
+		end
+		return
+	end
+	if phase == "ended" or phase == "waiting" then
+		return
+	end
+	if phase == "germination" and (kind :: any) ~= "spawn" then
+		return -- only planting while the map is frozen
 	end
 	if kind ~= "spawn" and kind ~= "attack" and kind ~= "build" and kind ~= "raft" and kind ~= "launch" then
 		return
@@ -251,19 +431,49 @@ GetSnapshot.OnServerInvoke = function(plr: Player)
 	return sim.width, sim.height, sim:snapshotRLE(), id, sim.tickCount, sim:growthsSnapshot(), namesMap()
 end
 
-Players.PlayerAdded:Connect(function(plr)
+local sendMatch: (Player?) -> () -- defined with the match flow below
+local sendPacts: () -> ()
+
+local function onJoin(plr: Player)
+	if not table.find(joinOrder, plr) then
+		table.insert(joinOrder, plr)
+	end
+	task.spawn(function()
+		ownsPass(plr)
+		loadFlag(plr)
+		broadcastNames()
+	end)
 	assignId(plr)
 	Growths:FireClient(plr, sim:growthsSnapshot())
-end)
-for _, plr in Players:GetPlayers() do
-	assignId(plr)
-	Growths:FireClient(plr, sim:growthsSnapshot())
+	FlagsEvent:FireClient(plr, flagsMap())
+	if phase == "waiting" then
+		phase = "germination"
+		phaseLeft = Config.GerminationSeconds or 30
+	end
+	sendMatch(nil) -- the host may have changed, and the new player needs the phase
+	sendPacts()
 end
 
 Players.PlayerRemoving:Connect(function(plr)
 	buckets[plr] = nil
 	raftBuckets[plr] = nil
+	local k = table.find(joinOrder, plr)
+	if k then
+		table.remove(joinOrder, k)
+	end
 	releaseId(plr)
+	chosenFlag[plr.UserId] = nil
+	passOwned[plr.UserId] = nil
+	sendMatch(nil)
+end)
+
+-- Buying the World Flags pass in game unlocks every flag at once.
+MarketplaceService.PromptGamePassPurchaseFinished:Connect(function(plr: Player, passId: number, bought: boolean)
+	if bought and passId == flagPassId() then
+		passOwned[plr.UserId] = true
+		plr:SetAttribute("SporefallFlagPass", true)
+		Notice:FireClient(plr, "World Flags unlocked! Pick one in the FLAG menu", "good")
+	end
 end)
 
 ----------------------------------------------------------------------------
@@ -274,12 +484,12 @@ local lastBoardTime = -math.huge
 -- Sent once per frame that advanced the sim (not per tick, so 5x speed does
 -- not multiply network traffic).
 local function sendStats()
-	-- Leaderboard: top 5 colonies by tiles, about once per real second (nil otherwise).
+	-- Leaderboard: top 8 colonies by tiles, about once per real second (nil otherwise).
 	local now = os.clock()
 	local colonies = nil
 	if now - lastBoardTime >= 1 then
 		lastBoardTime = now
-		colonies = sim:topColonies(5)
+		colonies = sim:topColonies(8)
 	end
 	-- Rates per real second at the current game speed.
 	local perSecond = gameSpeed / Config.TickSeconds
@@ -300,8 +510,9 @@ local function sendStats()
 				gameSpeed,
 				sim:netRegrowth(p) * perSecond, -- 11: sporesPerSecond
 				sim:income(p) * perSecond, -- 12: nutrientsPerSecond (land income; trade comes on top)
-				started, -- 13: false until a human has planted a colony
-				sim:attacksOf(id) -- 14: your attacks { target, spores, enemy } for the battle indicator
+				started, -- 13: true only while the match is being played (phase 5)
+				sim:attacksOf(id), -- 14: your attacks { target, spores, enemy } for the battle indicator
+				sim:incomingSpores(id) -- 15: spores invading you (land attacks + rafts), for the warning border
 			)
 		end
 	end
@@ -324,6 +535,78 @@ local function applyDebug()
 	end
 end
 
+-- Symbiosis (Action "pact"): op 1 = request / accept, 2 = decline, 3 = break.
+-- Wild colonies answer a request on the spot (Bots.answerPact).
+local function colonyName(id: number): string
+	local p = sim.players[id]
+	return if p then p.name else "?"
+end
+
+local function notify(id: number, text: string, kind: string)
+	local plr = playerOfId[id]
+	if plr then
+		Notice:FireClient(plr, text, kind)
+	end
+end
+
+handlePact = function(id: number, other: number, op: number)
+	if phase ~= "playing" or not sim.players[other] then
+		return
+	end
+	if op == 1 then
+		local res, why = sim:requestPact(id, other)
+		if res == "formed" then
+			bots:adjustMood(other, id, Config.MoodPactBonus or 30)
+			notify(id, "Symbiosis with " .. colonyName(other), "good")
+			notify(other, "Symbiosis with " .. colonyName(id), "good")
+		elseif res == "sent" then
+			local target = sim.players[other]
+			if target and target.isBot then
+				if bots:answerPact(other, id) then
+					sim:requestPact(other, id)
+					bots:adjustMood(other, id, Config.MoodPactBonus or 30)
+					notify(id, colonyName(other) .. " accepted Symbiosis", "good")
+				else
+					sim:declinePact(other, id)
+					notify(id, colonyName(other) .. " refused Symbiosis", "bad")
+				end
+			else
+				notify(id, "Symbiosis request sent to " .. colonyName(other), "info")
+				notify(other, colonyName(id) .. " asks for Symbiosis", "info")
+			end
+		elseif why == "dead" then
+			notify(id, "Plant your colony first", "bad")
+		end
+	elseif op == 2 then
+		if sim:declinePact(id, other) then
+			notify(other, colonyName(id) .. " refused Symbiosis", "bad")
+		end
+	elseif op == 3 then
+		if sim:breakPact(id, other) then
+			bots:onBetrayal(id, other)
+			notify(id, "You broke the pact: you are a PARASITE", "bad")
+			notify(other, colonyName(id) .. " betrayed you!", "bad")
+		end
+	end
+end
+
+-- Action "respawn": a colony that was planted and wiped out plants again
+-- (fresh spores and nutrients, no pacts or buildings), only while playing.
+local function handleRespawn(id: number, tile: number)
+	local p = sim.players[id]
+	if phase ~= "playing" or not p or not p.spawned or (p.alive and p.tiles > 0) then
+		return
+	end
+	if tile < 0 or tile >= TILE_COUNT or sim:ownerAt(tile) ~= Sim.NEUTRAL then
+		tile = Match.autoSpawnTile(sim, Config.AutoSpawnDistance)
+	end
+	if tile >= 0 and sim:respawnPlayer(id, tile) then
+		notify(id, "Your colony sprouts again!", "good")
+	else
+		notify(id, "No room to replant here, try another spot", "bad")
+	end
+end
+
 local function step()
 	applyDebug()
 	local actions = queue
@@ -331,11 +614,23 @@ local function step()
 	for _, a in actions do
 		if sim.players[a.id] then -- player may have left since queueing
 			if a.kind == "spawn" then
-				sim:spawn(a.id, a.tile)
 				local p = sim.players[a.id]
-				if p and p.spawned and not p.isBot then
-					started = true
+				if p and p.spawned and phase == "germination" and sim:ownerAt(a.tile) == Sim.NEUTRAL then
+					-- While germinating you may move your colony: clear the old patch first.
+					local list = p.tileList
+					while #list > 0 do
+						sim:setOwner(list[#list], Sim.NEUTRAL)
+					end
+					p.spawned = false
 				end
+				sim:spawn(a.id, a.tile)
+				if p and p.spawned and not p.isBot then
+					anyHumanEver = true
+				end
+			elseif a.kind == "respawn" then
+				handleRespawn(a.id, a.tile)
+			elseif a.kind == "pact" then
+				handlePact(a.id, a.tile, a.share)
 			elseif a.kind == "launch" then
 				sim:launch(a.id, a.tile, a.growth :: string)
 			elseif a.kind == "build" then
@@ -349,7 +644,7 @@ local function step()
 	end
 
 	if not started then
-		return -- frozen until the first human colony is planted
+		return -- frozen outside the playing phase
 	end
 	bots:tick()
 	sim:tick()
@@ -358,6 +653,7 @@ end
 -- Changes from every tick of a frame go out as one delta (the change log
 -- holds each changed tile once, with its latest owner), tagged with the
 -- latest tick.
+local lastConstructionSend = -math.huge
 local function flush()
 	local changes = sim:takeChanges()
 	if changes then
@@ -368,6 +664,22 @@ local function flush()
 	end
 	if sim:takeGrowthsChanged() then
 		Growths:FireAllClients(sim:growthsSnapshot())
+	end
+	if sim:takePactsChanged() then
+		sendPacts()
+	end
+	for _, c in sim:takeConquests() do
+		notify(
+			c.winner,
+			string.format("You conquered %s! +%d nutrients", colonyName(c.loser), c.bonus + c.loot),
+			"good"
+		)
+		notify(c.loser, string.format("%s wiped out your colony", colonyName(c.winner)), "bad")
+	end
+	local now = os.clock()
+	if sim:takeConstructionChanged() or (#sim.construction > 0 and now - lastConstructionSend >= 0.5) then
+		lastConstructionSend = now
+		ConstructionEvent:FireAllClients(sim:constructionSnapshot())
 	end
 	sendStats()
 end
@@ -426,10 +738,258 @@ local function sendLabels()
 	LabelsEvent:FireAllClients(labels:list())
 end
 
+----------------------------------------------------------------------------
+-- Match flow (phase 5)
+
+-- Match remote, to everyone on every phase change and about once a second:
+-- { phase, timeLeft, match, hostId, hostName, elapsed, hostOnlySpeed,
+-- colonies = { {id, name, tiles} }, result? } where result
+-- (only when phase == "ended") is { winner, winners, reason, winnerName,
+-- standings = { {id, name, tiles, alive, bot, place} } } (top 10 + every player).
+local lastMatchSend = -math.huge
+sendMatch = function(plr: Player?)
+	lastMatchSend = os.clock()
+	local host = hostPlayer()
+	local msg: { [string]: any } = {
+		phase = phase,
+		timeLeft = math.max(0, math.ceil(phaseLeft)),
+		match = matchNumber,
+		hostId = if host then idOf[host] else nil,
+		hostName = if host then host.Name else nil,
+		elapsed = math.floor(matchClock),
+		hostOnlySpeed = Config.HostOnlySpeed ~= false,
+		colonies = (function()
+			-- every living colony { id, name, tiles, spores, nutrients, bot, personality? }, biggest first
+			local list: { any } = sim:topColonies(Config.MaxPlayers)
+			for _, c in list do
+				local b = bots.byId[c.id]
+				if b then
+					c.personality = b.personality
+				end
+			end
+			return list
+		end)(),
+		landTiles = LAND_TILES,
+	}
+	if phase == "ended" and result then
+		msg.result = {
+			winner = result.winner,
+			winners = result.winners,
+			reason = result.reason,
+			winnerName = if finalStandings then (function()
+				for _, st in finalStandings do
+					if st.id == result.winner then
+						return st.name
+					end
+				end
+				return "?"
+			end)() else "?",
+			standings = if finalStandings then Match.summary(finalStandings, 10) else {},
+		}
+	end
+	if plr then
+		MatchEvent:FireClient(plr, msg)
+	else
+		MatchEvent:FireAllClients(msg)
+	end
+end
+
+-- Pacts remote, to each player: { allies, incoming, outgoing, parasites }
+-- (id lists; parasites = { [tostring(id)] = seconds left }), on every change.
+sendPacts = function()
+	local parasites = sim:parasites()
+	for id, plr in playerOfId do
+		local mine = sim:pactsOf(id)
+		Pacts:FireClient(plr, {
+			allies = mine.allies,
+			incoming = mine.incoming,
+			outgoing = mine.outgoing,
+			parasites = parasites,
+			moods = bots:moodsFor(id), -- { [tostring(botId)] = -100..100 }
+		})
+	end
+end
+
+local function humansInServer(): number
+	local n = 0
+	for _ in playerOfId do
+		n += 1
+	end
+	return n
+end
+
+local function allHumansPlanted(): boolean
+	for id in playerOfId do
+		local p = sim.players[id]
+		if p and not p.spawned then
+			return false
+		end
+	end
+	return true
+end
+
+-- Everything that differs between two owner grids, as TileDelta buffers of
+-- at most DIFF_CHUNK tiles each (a big winner can mean ~100k changed tiles;
+-- smaller remotes arrive more smoothly).
+local DIFF_CHUNK = 20000
+local function gridDiff(old: buffer, new: buffer): { buffer }
+	local changed = {}
+	for i = 0, buffer.len(new) - 1 do
+		if buffer.readu8(old, i) ~= buffer.readu8(new, i) then
+			table.insert(changed, i)
+		end
+	end
+	local out = {}
+	for first = 1, #changed, DIFF_CHUNK do
+		local n = math.min(DIFF_CHUNK, #changed - first + 1)
+		local b = buffer.create(n * 5)
+		for k = 0, n - 1 do
+			local i = changed[first + k]
+			buffer.writeu32(b, k * 5, i)
+			buffer.writeu8(b, k * 5 + 4, buffer.readu8(new, i))
+		end
+		table.insert(out, b)
+	end
+	return out
+end
+
+-- Fresh world: new Sim and wild colonies, every player keeps their colony id
+-- but starts unplanted. Clients get the change as one TileDelta plus fresh
+-- Growths / Names / Rafts / Bombs, so they need no new snapshot.
+local function newMatch()
+	matchNumber += 1
+	local old = sim
+	sim = Sim.new(WorldMap, Config, (Config.Seed or 1) + matchNumber * 7919)
+	-- Water never changes: keep the sea caches.
+	sim.seaComp = old.seaComp
+	sim.seasAt = old.seasAt
+	sim.pathCache = old.pathCache
+	sim.pathCacheSize = old.pathCacheSize
+	sim.tickCount = old.tickCount -- keeps TileDelta tick tags increasing for clients
+	sim.graceTicks += sim.tickCount
+	for id, plr in playerOfId do
+		sim:addPlayer(id, plr.Name)
+	end
+	bots = Bots.new(sim, Config)
+	bots:spawnAll(Config.BotCount or 0)
+	labels = Labels.new(sim)
+	debugSpores = {}
+	debugNutrients = {}
+	queue = {}
+	result = nil
+	finalStandings = nil
+	started = false
+	anyHumanEver = false
+	matchClock = 0
+	gameSpeed = if Sim.isValidSpeed(Config, Config.DefaultSpeed) then Config.DefaultSpeed else 1
+	sim:takeChanges() -- spawns of the new bots: covered by the diff below
+	for _, chunk in gridDiff(old.owner, sim.owner) do
+		TileDelta:FireAllClients(chunk, sim.tickCount)
+	end
+	Growths:FireAllClients(sim:growthsSnapshot())
+	ConstructionEvent:FireAllClients({})
+	Rafts:FireAllClients({})
+	Bombs:FireAllClients({})
+	broadcastNames()
+	if humansInServer() > 0 then
+		phase = "germination"
+		phaseLeft = Config.GerminationSeconds or 30
+	else
+		phase = "waiting"
+		phaseLeft = 0
+	end
+	sendPacts()
+	sendMatch(nil)
+	print(string.format("[Sporefall] match %d: %s", matchNumber, phase))
+end
+
+local function startPlaying()
+	-- Anyone still unplanted gets a random spot.
+	for id in playerOfId do
+		local p = sim.players[id]
+		if p and not p.spawned then
+			local tile = Match.autoSpawnTile(sim, Config.AutoSpawnDistance)
+			if tile >= 0 and sim:spawn(id, tile) then
+				notify(id, "You were planted at a random spot", "info")
+			end
+		end
+		if p and p.spawned then
+			anyHumanEver = true
+		end
+	end
+	phase = "playing"
+	phaseLeft = 0
+	started = true
+	matchClock = 0
+	nextWinCheck = 1
+	sendMatch(nil)
+end
+
+local function endMatch(res: Match.Result)
+	result = res
+	finalStandings = Match.standings(sim)
+	phase = "ended"
+	phaseLeft = Config.EndScreenSeconds or 15
+	started = false
+	sim.attacks = {} -- frozen; nothing spreads on the win screen
+	sendMatch(nil)
+	print(string.format("[Sporefall] match %d won by %s (%s)", matchNumber, tostring(res.winner), res.reason))
+end
+
+local function updateMatch(dt: number)
+	if phase == "waiting" then
+		if humansInServer() > 0 then
+			phase = "germination"
+			phaseLeft = Config.GerminationSeconds or 30
+			sendMatch(nil)
+		end
+	elseif phase == "germination" then
+		if humansInServer() == 0 then
+			phase = "waiting"
+			sendMatch(nil)
+			return
+		end
+		phaseLeft -= dt
+		if allHumansPlanted() then
+			phaseLeft = math.min(phaseLeft, Config.GerminationReadySeconds or 3)
+		end
+		if phaseLeft <= 0 then
+			startPlaying()
+		end
+	elseif phase == "playing" then
+		matchClock += dt
+		if humansInServer() == 0 then
+			newMatch() -- everyone left: start over (waiting)
+			return
+		end
+		nextWinCheck -= dt
+		if nextWinCheck <= 0 then
+			nextWinCheck = 1
+			local res = Match.check(sim, Config, LAND_TILES, matchClock, anyHumanEver)
+			if res then
+				endMatch(res)
+				return
+			end
+		end
+	elseif phase == "ended" then
+		phaseLeft -= dt
+		if phaseLeft <= 0 then
+			newMatch()
+		end
+	end
+	if os.clock() - lastMatchSend >= 1 then
+		sendMatch(nil)
+		if phase == "playing" then
+			sendPacts() -- moods drift every second
+		end
+	end
+end
+
 local MAX_STEPS_PER_FRAME = 20 -- enough for 5x speed (50 ticks/s) through frame hitches; avoids a death spiral
 local accumulator = 0
 
 RunService.Heartbeat:Connect(function(dt: number)
+	updateMatch(dt)
 	local tickLen = Config.TickSeconds / gameSpeed
 	accumulator += dt
 	local steps = 0
@@ -448,3 +1008,9 @@ RunService.Heartbeat:Connect(function(dt: number)
 	sendLabels()
 	sendBombs(math.clamp(accumulator / tickLen, 0, 1))
 end)
+
+-- Players: connected last, so the match flow above exists when the first one arrives.
+Players.PlayerAdded:Connect(onJoin)
+for _, plr in Players:GetPlayers() do
+	onJoin(plr)
+end

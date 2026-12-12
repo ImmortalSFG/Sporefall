@@ -2,6 +2,7 @@
 local Config = require("../src/shared/Config")
 local WorldMap = require("../src/shared/WorldMap")
 local Sim = require("../src/shared/Sim")
+Config.BuildTimeScale = 0 -- build instantly here
 
 local passed, failed = 0, 0
 local function check(name: string, ok: boolean, detail: string?)
@@ -94,23 +95,39 @@ gsim:build(1, ownTile(gsim, 1), "pit")
 ok, why = gsim:launch(1, ownTile(gsim, 2), "wither")
 check("launch refused in grace period", not ok and why == "grace", tostring(why))
 
--- Launch and blast
+-- Launch and blast: hit land becomes neutral wilderness
 a.nutrients = 1e6
 local bTilesBefore, bSporesBefore = b.tiles, b.spores
+local bOwned: { [number]: boolean } = {}
+for _, i in b.tileList do bOwned[i] = true end
 ok, why = sim:launch(1, target, "wither")
 check("launch ok", ok == true, tostring(why))
 check("bomb in flight", #sim:bombsSnapshot() == 1)
+sim:takeChanges()
 local blasts = {}
-local maxWithered = 0
 for _ = 1, 400 do
 	sim:tick()
 	for _, e in sim:takeBlasts() do table.insert(blasts, e) end
 	if #sim:bombsSnapshot() == 0 then break end
 end
-local withered = 0
-for i = 0, sim.width * sim.height - 1 do if sim:ownerAt(i) == Sim.WITHERED then withered += 1 end end
+local withered, wild = 0, 0
+for i = 0, sim.width * sim.height - 1 do
+	local o = sim:ownerAt(i)
+	if o == Sim.WITHERED then withered += 1 end
+	if bOwned[i] and o == 0 then wild += 1 end
+end
 check("blast event", #blasts == 1 and blasts[1].intercepted == false)
-check("tiles withered", withered > 50, tostring(withered))
+check("no withered tiles", withered == 0, tostring(withered))
+check("blasted land turned neutral", wild > 50, tostring(wild))
+check("target tile neutral", sim:ownerAt(target) == 0)
+local delta = sim:takeChanges()
+local deltaHasTarget = false
+if delta then
+	for o = 0, buffer.len(delta) - 5, 5 do
+		if buffer.readu32(delta, o) == target and buffer.readu8(delta, o + 4) == 0 then deltaHasTarget = true end
+	end
+end
+check("blast emits deltas", deltaHasTarget)
 check("victim lost tiles", b.tiles < bTilesBefore, bTilesBefore .. " -> " .. b.tiles)
 check("victim lost spores", b.spores < bSporesBefore + 1e-6)
 -- tile counts still match the grid
@@ -118,17 +135,22 @@ local count = { [1] = 0, [2] = 0 }
 for i = 0, sim.width * sim.height - 1 do local o = sim:ownerAt(i); if count[o] then count[o] += 1 end end
 check("tile counts match grid", count[1] == a.tiles and count[2] == b.tiles)
 
--- Withered tiles cannot be attacked or built on
+-- Wilderness can be retaken by normal expansion
 local wt = -1
-for i = 0, sim.width * sim.height - 1 do if sim:ownerAt(i) == Sim.WITHERED then wt = i; break end end
-check("cannot attack withered", not sim:attack(1, wt, 0.5))
-check("cannot build on withered", not sim:build(1, wt, "fruiting"))
-
--- Recovery to neutral
-for _ = 1, (cfg.WitherTicks or 600) + (cfg.WitherJitterTicks or 0) + 50 do sim:tick() end
-withered = 0
-for i = 0, sim.width * sim.height - 1 do if sim:ownerAt(i) == Sim.WITHERED then withered += 1 end end
-check("withered land recovers", withered == 0, tostring(withered))
+for i = 0, sim.width * sim.height - 1 do
+	if bOwned[i] and sim:ownerAt(i) == 0 then
+		local l, r, u, d = sim:neighbors(i)
+		for _, n in { l, r, u, d } do
+			if n >= 0 and sim:ownerAt(n) == 2 then wt = i; break end
+		end
+		if wt >= 0 then break end
+	end
+end
+check("found wilderness next to the victim", wt >= 0)
+b.spores = math.max(b.spores, 5000)
+check("victim can attack wilderness", sim:attack(2, wt, 0.5))
+for _ = 1, 100 do sim:tick() end
+check("wilderness retaken", sim:ownerAt(wt) == 2, tostring(sim:ownerAt(wt)))
 
 -- Interception with a certain net
 local isim = setup(cfgWith({ LaunchGraceSeconds = 0 }))
@@ -148,9 +170,7 @@ for _ = 1, 400 do
 	for _, e in isim:takeBlasts() do table.insert(ib, e) end
 	if #isim:bombsSnapshot() == 0 then break end
 end
-local iw = 0
-for i = 0, isim.width * isim.height - 1 do if isim:ownerAt(i) == Sim.WITHERED then iw += 1 end end
-check("net intercepts", #ib >= 1 and ib[1].intercepted == true and iw == 0, #ib .. " events, " .. iw .. " withered")
+check("net intercepts", #ib >= 1 and ib[1].intercepted == true and isim:ownerAt(netTile) == 2, #ib .. " events, net tile owner " .. isim:ownerAt(netTile))
 
 -- Great Wither destroys growths; Spore Burst makes several blasts
 local gsim2 = setup(cfgWith({ LaunchGraceSeconds = 0 }))
@@ -172,6 +192,23 @@ local fbLeft = 0
 for _, g in gsim2.players[2].growths do if g.kind == "fruiting" then fbLeft += 1 end end
 check("great wither destroys growths", fbLeft == 0)
 check("spore burst makes several blasts", #gb >= 1 + (Config.Weapons.burst.count or 8), tostring(#gb))
+
+
+-- Spore Burst never hits the launcher's own land or buildings
+local ssim = setup(cfgWith({ LaunchGraceSeconds = 0 }))
+ssim.players[1].nutrients = 1e6
+local pitTile = ownTile(ssim, 1)
+ssim:build(1, pitTile, "pit")
+local myTiles = ssim.players[1].tiles
+local target = ssim.players[1].tileList[math.floor(#ssim.players[1].tileList / 2) + 1]
+check("burst on own land launches", (ssim:launch(1, target, "burst")))
+for _ = 1, 600 do
+	ssim:tick()
+	ssim:takeBlasts()
+	if #ssim:bombsSnapshot() == 0 then break end
+end
+check("burst spared own land", ssim.players[1].tiles >= myTiles, myTiles .. " -> " .. ssim.players[1].tiles)
+check("burst spared own pit", ssim:growthAt(pitTile) ~= nil)
 
 print(string.format("\n%d passed, %d failed", passed, failed))
 if failed > 0 then error("tests failed") end

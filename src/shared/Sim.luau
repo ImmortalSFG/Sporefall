@@ -27,6 +27,7 @@ export type Player = {
 	growths: { Growth }, -- growths this colony owns, in build/capture order
 	growthLevels: { [string]: number }, -- total levels owned per growth kind
 	tradeIncome: number, -- nutrients earned from Drift Pods so far
+	peakTiles: number, -- most tiles it ever held (sizes the conquest bonus)
 }
 
 -- A building on one land tile (phase 3). kind is a key of config.Growths.
@@ -38,6 +39,17 @@ export type Growth = {
 	slot: number, -- index in sim.growthList
 	busy: { number }?, -- Blight Pit: the tick each launch slot in use is free again
 	ready: number?, -- Spore Net: the first tick it can fire again
+}
+
+-- A building being built or upgraded: it takes effect at doneAt, as long as
+-- the owner still holds the tile (otherwise it is lost).
+export type Construction = {
+	tile: number,
+	kind: string,
+	owner: number,
+	startAt: number,
+	doneAt: number,
+	upgrade: boolean,
 }
 
 -- A superweapon in flight (phase 4). It flies straight from its Blight Pit
@@ -97,6 +109,7 @@ export type Attack = {
 	fBkt: { [number]: number }, -- live tile -> the bucket holding its valid entry
 	fSeed: { [number]: number }, -- live tile -> seed tile
 	fOff: { [number]: number }, -- live tile -> start level + terrain delays so far
+	mark: number, -- a front tile near where it was aimed, for the floating spore count (-1 = none)
 }
 
 local Sim = {}
@@ -149,6 +162,16 @@ export type SimState = typeof(setmetatable(
 		witherUntil: { [number]: number }, -- withered tile -> tick it recovers
 		witherQueue: { [number]: { number } }, -- tick -> tiles that may recover then
 		graceTicks: number, -- no launches before this tick
+		-- Phase 5: Symbiosis pacts
+		pacts: { [number]: { [number]: boolean } }, -- id -> set of allies (symmetric)
+		pactRequests: { [number]: { [number]: number } }, -- from -> to -> tick it expires
+		parasiteUntil: { [number]: number }, -- pact breaker -> tick the mark wears off
+		pactsDirty: boolean,
+		-- Buildings under construction (see Sim.build)
+		construction: { Construction },
+		constructionAt: { [number]: Construction },
+		constructionDirty: boolean,
+		conquests: { { winner: number, loser: number, bonus: number, loot: number } },
 	},
 	Sim
 ))
@@ -289,6 +312,14 @@ function Sim.new(map: any, config: any, seed: number?): SimState
 		witherUntil = {},
 		witherQueue = {},
 		graceTicks = math.floor((config.LaunchGraceSeconds or 0) / (config.TickSeconds or 0.1) + 0.5),
+		pacts = {},
+		pactRequests = {},
+		parasiteUntil = {},
+		pactsDirty = false,
+		construction = {},
+		constructionAt = {},
+		constructionDirty = false,
+		conquests = {},
 	}, Sim)
 	if self.rngState <= 0 then
 		self.rngState += 2147483646
@@ -435,13 +466,22 @@ function Sim.setOwner(self: SimState, i: number, newOwner: number)
 		buffer.writeu32(tilePos, last * 4, slot)
 		list[#list] = nil
 		if oldP.tiles == 0 and newP and oldP.spawned then
-			-- Whoever takes the last tile takes the colony's nutrients.
-			newP.nutrients += oldP.nutrients
+			-- Whoever takes the last tile takes the colony's nutrients, plus a
+			-- conquest bonus that grows with the biggest it ever was.
+			local loot = oldP.nutrients
+			local bonus = math.floor(
+				(self.config.ConquestBonusBase or 0) + (self.config.ConquestBonusPerTile or 0) * oldP.peakTiles + 0.5
+			)
+			newP.nutrients += loot + bonus
 			oldP.nutrients = 0
+			table.insert(self.conquests, { winner = newOwner, loser = old, bonus = bonus, loot = loot })
 		end
 	end
 	if newP then
 		newP.tiles += 1
+		if newP.tiles > newP.peakTiles then
+			newP.peakTiles = newP.tiles
+		end
 		local list = newP.tileList
 		local slot = #list + 1
 		list[slot] = i
@@ -464,6 +504,198 @@ function Sim.sporeCap(self: SimState, p: Player): number
 end
 
 ----------------------------------------------------------------------------
+-- Phase 5: Symbiosis pacts
+--
+-- Two colonies in a pact cannot attack, raft into or launch at each other.
+-- A pact forms when one colony requests it and the other requests it back
+-- (accepting = requesting back) before the request runs out after
+-- PactRequestSeconds. Breaking a pact marks the breaker a Parasite for
+-- ParasiteSeconds: everyone pays ParasiteCostMul of the usual price for its land.
+
+local function pactTicks(self: SimState, seconds: number?): number
+	return math.floor((seconds or 0) / (self.config.TickSeconds or 0.1) + 0.5)
+end
+
+local function canPact(self: SimState, id: number): boolean
+	local p = self.players[id]
+	return p ~= nil and p.alive and p.spawned
+end
+
+function Sim.isAllied(self: SimState, a: number, b: number): boolean
+	local set = self.pacts[a]
+	return set ~= nil and set[b] == true
+end
+
+function Sim.isParasite(self: SimState, id: number): boolean
+	local u = self.parasiteUntil[id]
+	return u ~= nil and self.tickCount < u
+end
+
+-- Ticks left on a Parasite mark (0 = none).
+function Sim.parasiteTicksLeft(self: SimState, id: number): number
+	local u = self.parasiteUntil[id]
+	return if u then math.max(0, u - self.tickCount) else 0
+end
+
+local function formPact(self: SimState, a: number, b: number)
+	self.pacts[a] = self.pacts[a] or {}
+	self.pacts[b] = self.pacts[b] or {}
+	self.pacts[a][b] = true
+	self.pacts[b][a] = true
+	if self.pactRequests[a] then
+		self.pactRequests[a][b] = nil
+	end
+	if self.pactRequests[b] then
+		self.pactRequests[b][a] = nil
+	end
+	-- Attacks between them stop; the spores go home.
+	for k = #self.attacks, 1, -1 do
+		local atk = self.attacks[k]
+		if (atk.attacker == a and atk.target == b) or (atk.attacker == b and atk.target == a) then
+			local p = self.players[atk.attacker]
+			if p then
+				p.spores = math.min(self:sporeCap(p), p.spores + atk.spores)
+			end
+			table.remove(self.attacks, k)
+		end
+	end
+	self.pactsDirty = true
+end
+
+-- Ask `to` for a pact (or accept its request). Returns "formed", "sent", or
+-- nil and a reason ("self", "dead", "allied").
+function Sim.requestPact(self: SimState, from: number, to: number): (string?, string?)
+	if from == to then
+		return nil, "self"
+	end
+	if not canPact(self, from) or not canPact(self, to) then
+		return nil, "dead"
+	end
+	if self:isAllied(from, to) then
+		return nil, "allied"
+	end
+	local back = self.pactRequests[to]
+	if back and back[from] and back[from] > self.tickCount then
+		formPact(self, from, to)
+		return "formed", nil
+	end
+	self.pactRequests[from] = self.pactRequests[from] or {}
+	self.pactRequests[from][to] = self.tickCount + math.max(1, pactTicks(self, self.config.PactRequestSeconds or 30))
+	self.pactsDirty = true
+	return "sent", nil
+end
+
+-- `id` turns down `from`'s request. Returns true if there was one.
+function Sim.declinePact(self: SimState, id: number, from: number): boolean
+	local reqs = self.pactRequests[from]
+	if reqs and reqs[id] then
+		reqs[id] = nil
+		self.pactsDirty = true
+		return true
+	end
+	return false
+end
+
+-- `id` breaks its pact with `other` and becomes a Parasite for a while.
+function Sim.breakPact(self: SimState, id: number, other: number): boolean
+	if not self:isAllied(id, other) then
+		return false
+	end
+	self.pacts[id][other] = nil
+	self.pacts[other][id] = nil
+	self.parasiteUntil[id] = self.tickCount + pactTicks(self, self.config.ParasiteSeconds or 120)
+	self.pactsDirty = true
+	return true
+end
+
+-- Forget every pact and request of a colony that left or died.
+function Sim.dropPacts(self: SimState, id: number)
+	local set = self.pacts[id]
+	if set then
+		for other in set do
+			if self.pacts[other] then
+				self.pacts[other][id] = nil
+			end
+		end
+		self.pacts[id] = nil
+	end
+	self.pactRequests[id] = nil
+	for _, reqs in self.pactRequests do
+		reqs[id] = nil
+	end
+	self.parasiteUntil[id] = nil
+	self.pactsDirty = true
+end
+
+local function stepPacts(self: SimState)
+	local now = self.tickCount
+	for _, reqs in self.pactRequests do
+		for to, untilTick in reqs do
+			if untilTick <= now then
+				reqs[to] = nil
+				self.pactsDirty = true
+			end
+		end
+	end
+	for id, untilTick in self.parasiteUntil do
+		if untilTick <= now then
+			self.parasiteUntil[id] = nil
+			self.pactsDirty = true
+		end
+	end
+end
+
+-- One colony's diplomacy, as the Pacts remote sends it: allies, requests
+-- it got (incoming) and sent (outgoing), each a list of ids, sorted.
+function Sim.pactsOf(self: SimState, id: number): { allies: { number }, incoming: { number }, outgoing: { number } }
+	local allies, incoming, outgoing = {}, {}, {}
+	local set = self.pacts[id]
+	if set then
+		for other in set do
+			table.insert(allies, other)
+		end
+	end
+	local now = self.tickCount
+	local mine = self.pactRequests[id]
+	if mine then
+		for to, untilTick in mine do
+			if untilTick > now then
+				table.insert(outgoing, to)
+			end
+		end
+	end
+	for from, reqs in self.pactRequests do
+		local untilTick = reqs[id]
+		if untilTick and untilTick > now then
+			table.insert(incoming, from)
+		end
+	end
+	table.sort(allies)
+	table.sort(incoming)
+	table.sort(outgoing)
+	return { allies = allies, incoming = incoming, outgoing = outgoing }
+end
+
+-- Every current Parasite with the seconds (at 1x) its mark has left, keyed by tostring(id).
+function Sim.parasites(self: SimState): { [string]: number }
+	local out = {}
+	local tps = 1 / (self.config.TickSeconds or 0.1)
+	for id, untilTick in self.parasiteUntil do
+		if untilTick > self.tickCount then
+			out[tostring(id)] = math.ceil((untilTick - self.tickCount) / tps)
+		end
+	end
+	return out
+end
+
+-- True once after any pact, request or Parasite mark changed.
+function Sim.takePactsChanged(self: SimState): boolean
+	local d = self.pactsDirty
+	self.pactsDirty = false
+	return d
+end
+
+----------------------------------------------------------------------------
 -- Players and actions
 
 function Sim.addPlayer(self: SimState, id: number, name: string, isBot: boolean?): Player
@@ -482,20 +714,16 @@ function Sim.addPlayer(self: SimState, id: number, name: string, isBot: boolean?
 		growths = {},
 		growthLevels = {},
 		tradeIncome = 0,
+		peakTiles = 0,
 	}
 	self.players[id] = p
 	return p
 end
 
-function Sim.removePlayer(self: SimState, id: number)
-	-- Their land goes back to neutral.
-	local p = self.players[id]
-	if p then
-		local list = p.tileList
-		while #list > 0 do
-			self:setOwner(list[#list], NEUTRAL)
-		end
-	end
+-- Stop everything a colony has going: attacks by or at it (spores sent at
+-- it go home), rafts and pods, superweapons in flight, pacts and buildings
+-- under construction. Used when a colony leaves or replants.
+local function clearActivity(self: SimState, id: number)
 	for k = #self.attacks, 1, -1 do
 		local a = self.attacks[k]
 		if a.attacker == id or a.target == id then
@@ -523,7 +751,57 @@ function Sim.removePlayer(self: SimState, id: number)
 			table.remove(self.bombs, k)
 		end
 	end
+	self:dropPacts(id)
+	for k = #self.construction, 1, -1 do
+		local c = self.construction[k]
+		if c.owner == id then
+			table.remove(self.construction, k)
+			self.constructionAt[c.tile] = nil
+			self.constructionDirty = true
+		end
+	end
+end
+
+function Sim.removePlayer(self: SimState, id: number)
+	-- Their land goes back to neutral.
+	local p = self.players[id]
+	if p then
+		local list = p.tileList
+		while #list > 0 do
+			self:setOwner(list[#list], NEUTRAL)
+		end
+	end
+	clearActivity(self, id)
 	self.players[id] = nil
+end
+
+-- A colony that was wiped out plants again at neutral tile i, starting fresh:
+-- StartSpores, StartNutrients, no pacts, no buildings or construction.
+-- Only for a colony that was planted and now holds no land. Returns true on
+-- success (false if it cannot respawn or tile i is not neutral land).
+function Sim.respawnPlayer(self: SimState, id: number, i: number): boolean
+	local p = self.players[id]
+	if not p or not p.spawned or (p.alive and p.tiles > 0) then
+		return false
+	end
+	if i < 0 or i >= self.width * self.height or self:ownerAt(i) ~= NEUTRAL then
+		return false
+	end
+	-- Any land left (a dead colony should have none) goes back to neutral.
+	local list = p.tileList
+	while #list > 0 do
+		self:setOwner(list[#list], NEUTRAL)
+	end
+	clearActivity(self, id)
+	p.spores = self.config.StartSpores
+	p.nutrients = self.config.StartNutrients or 0
+	p.tradeIncome = 0
+	p.peakTiles = 0
+	p.growths = {}
+	p.growthLevels = {}
+	p.alive = true
+	p.spawned = false
+	return self:spawn(id, i)
 end
 
 -- Claim a small patch of neutral land around tile i. Returns true on success.
@@ -580,6 +858,7 @@ local function newAttack(attacker: number, target: number, spores: number): Atta
 		fBkt = {},
 		fSeed = {},
 		fOff = {},
+		mark = -1,
 	}
 end
 
@@ -700,6 +979,9 @@ function Sim.attack(self: SimState, id: number, i: number, share: number): boole
 	if target == WATER or target == WITHERED or target == id then
 		return false
 	end
+	if self:isAllied(id, target) then
+		return false -- Symbiosis: allies cannot attack each other
+	end
 	if share ~= share then
 		return false -- NaN
 	end
@@ -721,12 +1003,14 @@ function Sim.attack(self: SimState, id: number, i: number, share: number): boole
 		if a.attacker == id and a.target == target then
 			p.spores -= send
 			a.spores += send
+			a.mark = i
 			buildFront(self, a, i)
 			return true
 		end
 	end
 
 	local atk = newAttack(id, target, send)
+	atk.mark = i
 	buildFront(self, atk, i)
 	if atk.size == 0 then
 		return false -- no shared border
@@ -791,7 +1075,9 @@ end
 
 -- Your attacks in progress, for the battle indicator: { target, spores,
 -- enemy } where enemy is the defender's spores at home (0 for neutral land).
-function Sim.attacksOf(self: SimState, id: number): { { target: number, spores: number, enemy: number } }
+-- tile: a front tile near where the attack was aimed (-1 before the first
+-- tile is taken), where the client floats the spore count.
+function Sim.attacksOf(self: SimState, id: number): { { target: number, spores: number, enemy: number, tile: number } }
 	local out = {}
 	for _, a in self.attacks do
 		if a.attacker == id then
@@ -800,10 +1086,28 @@ function Sim.attacksOf(self: SimState, id: number): { { target: number, spores: 
 				target = a.target,
 				spores = math.floor(a.spores),
 				enemy = if d then math.floor(d.spores) else 0,
+				tile = a.mark,
 			})
 		end
 	end
 	return out
+end
+
+-- Spores coming at colony `id` right now: land attacks on it plus rafts
+-- (naval invasions) headed for its land. 0 when nobody is invading.
+function Sim.incomingSpores(self: SimState, id: number): number
+	local n = 0
+	for _, a in self.attacks do
+		if a.target == id then
+			n += a.spores
+		end
+	end
+	for _, r in self.rafts do
+		if r.kind == "raft" and buffer.readu8(self.owner, r.dest) == id then
+			n += r.spores
+		end
+	end
+	return math.floor(n)
 end
 
 ----------------------------------------------------------------------------
@@ -864,6 +1168,36 @@ function Sim.defenseAt(self: SimState, i: number): (number, number)
 	return wallCostMul(self, tm, lvl), 1 + self.wallSlow * lvl
 end
 
+-- Thriving: a colony whose spore pool sits in the optimal band
+-- (Config.OptimalFill, the green zone on the spore bar) earns
+-- ThriveNutrientBonus more nutrients, attacks for ThriveAttackDiscount less
+-- and is ThriveDefenseBonus harder to take.
+function Sim.isThriving(self: SimState, id: number): boolean
+	local p = self.players[id]
+	if not p or not p.alive or not p.spawned or p.tiles <= 0 then
+		return false
+	end
+	local cap = self:sporeCap(p)
+	if cap <= 0 then
+		return false
+	end
+	local band = self.config.OptimalFill
+	local fill = p.spores / cap
+	return band ~= nil and fill >= (band.low or 0) and fill <= (band.high or 1)
+end
+
+-- Cost multiplier from the Thriving perks of the attacker and the defender.
+local function thriveMul(self: SimState, attacker: number, target: number): number
+	local mul = 1
+	if self:isThriving(attacker) then
+		mul *= 1 - (self.config.ThriveAttackDiscount or 0)
+	end
+	if target ~= NEUTRAL and self:isThriving(target) then
+		mul *= 1 + (self.config.ThriveDefenseBonus or 0)
+	end
+	return mul
+end
+
 -- Spores it costs to take tile i from `target`: tileCost scaled by terrain
 -- (neutral: 1/speed; enemy: defense/sqrt(speed)) and, for enemy land the
 -- target still owns, its Chitin Walls.
@@ -876,6 +1210,9 @@ function Sim.tileCostAt(self: SimState, i: number, target: number): number
 	local d = self.players[target]
 	if d and buffer.readu8(self.owner, i) == target then
 		mul = wallCostMul(self, mul, wallLevelAt(self, i, d))
+	end
+	if self:isParasite(target) then
+		mul *= self.config.ParasiteCostMul or 1 -- pact breakers are easier to take
 	end
 	return self:tileCost(target) * mul
 end
@@ -914,6 +1251,10 @@ local function stepAttack(self: SimState, atk: Attack): boolean -- returns false
 	end
 
 	local baseCost = self:tileCost(atk.target)
+	if self:isParasite(atk.attacker) then
+		baseCost *= self.config.BetrayerAttackCostMul or 1 -- betrayers' attacks are weaker for a while
+	end
+	baseCost *= thriveMul(self, atk.attacker, atk.target)
 	local owner = self.owner
 	local terrain = self.terrain
 	local target = atk.target
@@ -926,6 +1267,9 @@ local function stepAttack(self: SimState, atk: Attack): boolean -- returns false
 	local fBkt, fSeed, fOff = atk.fBkt, atk.fSeed, atk.fOff
 	local taken, reads = 0, 0
 	local skipped: { number }? = nil -- live tiles we cannot afford right now
+	local mark = atk.mark
+	local markX, markY = mark % self.width, mark // self.width
+	local bestMark, bestD = -1, math.huge
 	local w = self.width
 	local h = self.height
 
@@ -982,6 +1326,17 @@ local function stepAttack(self: SimState, atk: Attack): boolean -- returns false
 		self:setOwner(i, atk.attacker)
 		-- Neighbours join the front: key = delays so far + distance from the seed.
 		local x = i % w
+		if mark >= 0 then
+			local mdx = math.abs(x - markX)
+			if w - mdx < mdx then
+				mdx = w - mdx
+			end
+			local mdy = i // w - markY
+			local md = mdx * mdx + mdy * mdy
+			if md < bestD then
+				bestMark, bestD = i, md
+			end
+		end
 		local sx, sy = seed % w, seed // w
 		for k = 1, 4 do
 			local n
@@ -1004,6 +1359,10 @@ local function stepAttack(self: SimState, atk: Attack): boolean -- returns false
 				setFront(atk, n, noff + math.sqrt(dx * dx + dy * dy), seed, noff)
 			end
 		end
+	end
+
+	if bestMark >= 0 then
+		atk.mark = bestMark -- the floating count follows the front near where it was aimed
 	end
 
 	-- Tiles we could not afford stay on the front, at the end of their layer.
@@ -1037,6 +1396,11 @@ end
 function Sim.growthCost(self: SimState, id: number, kind: string): number
 	local p = self.players[id]
 	local owned = if p then p.growthLevels[kind] or 0 else 0
+	for _, c in self.construction do
+		if c.owner == id and c.kind == kind then
+			owned += 1 -- levels being built count too
+		end
+	end
 	local f = self.config.GrowthCost :: ((string, number) -> number)?
 	if f then
 		return f(kind, owned)
@@ -1073,12 +1437,15 @@ function Sim.canBuild(self: SimState, id: number, i: number, kind: string): (boo
 	if type(i) ~= "number" or i % 1 ~= 0 or i < 0 or i >= self.width * self.height or self:ownerAt(i) ~= id then
 		return false, "tile", 0
 	end
+	if self.constructionAt[i] then
+		return false, "building", 0
+	end
 	local existing = self.growthByTile[i]
 	if existing then
 		if existing.kind ~= kind then
 			return false, "occupied", 0
 		end
-		if existing.level >= (def.maxLevel or 1) then
+		if existing.level >= (def.maxLevel or math.huge) then
 			return false, "maxed", 0
 		end
 	else
@@ -1090,8 +1457,10 @@ function Sim.canBuild(self: SimState, id: number, i: number, kind: string): (boo
 			local y = cy + dy
 			if y >= 0 and y < self.height then
 				for dx = -s, s do
-					local g = self.growthByTile[y * w + (cx + dx) % w]
-					if g and g.owner == id then
+					local j = y * w + (cx + dx) % w
+					local g = self.growthByTile[j]
+					local c = self.constructionAt[j]
+					if (g and g.owner == id) or (c and c.owner == id) then
 						return false, "spacing", 0
 					end
 				end
@@ -1110,13 +1479,17 @@ end
 
 -- Build a growth of `kind` on your tile i, or upgrade the one there.
 -- Spends nutrients. Returns true on success.
-function Sim.build(self: SimState, id: number, i: number, kind: string): boolean
-	local ok, _, cost = self:canBuild(id, i, kind)
-	if not ok then
-		return false
-	end
+-- Ticks it takes to build (or upgrade) a growth of `kind`:
+-- Growths[kind].buildSeconds * BuildTimeScale (0 = instant).
+function Sim.buildTicks(self: SimState, kind: string): number
+	local def = growthDef(self, kind) or {}
+	local secs = (def.buildSeconds or 0) * (self.config.BuildTimeScale or 1)
+	return math.max(0, math.floor(secs / (self.config.TickSeconds or 0.1) + 0.5))
+end
+
+-- Finish a growth now (a new one at level 1, or one level up).
+local function completeGrowth(self: SimState, id: number, i: number, kind: string)
 	local p = self.players[id]
-	p.nutrients -= cost
 	local g = self.growthByTile[i]
 	if g then
 		g.level += 1
@@ -1128,7 +1501,90 @@ function Sim.build(self: SimState, id: number, i: number, kind: string): boolean
 		linkGrowth(self, ng)
 	end
 	self.growthsDirty = true
+end
+
+-- Start building a growth of `kind` on your tile i, or upgrading the one
+-- there. Spends nutrients now; the growth (or its next level) appears after
+-- buildTicks(kind) if you still hold the tile. Returns true if started.
+function Sim.build(self: SimState, id: number, i: number, kind: string): boolean
+	local ok, _, cost = self:canBuild(id, i, kind)
+	if not ok then
+		return false
+	end
+	local p = self.players[id]
+	p.nutrients -= cost
+	local ticks = self:buildTicks(kind)
+	if ticks <= 0 then
+		completeGrowth(self, id, i, kind)
+		return true
+	end
+	local c: Construction = {
+		tile = i,
+		kind = kind,
+		owner = id,
+		startAt = self.tickCount,
+		doneAt = self.tickCount + ticks,
+		upgrade = self.growthByTile[i] ~= nil,
+	}
+	table.insert(self.construction, c)
+	self.constructionAt[i] = c
+	self.constructionDirty = true
 	return true
+end
+
+-- Finish (or drop) constructions. A tile that changed hands loses its build.
+local function stepConstruction(self: SimState)
+	if #self.construction == 0 then
+		return
+	end
+	local now = self.tickCount
+	for k = #self.construction, 1, -1 do
+		local c = self.construction[k]
+		local lost = self:ownerAt(c.tile) ~= c.owner or not self.players[c.owner]
+		if not lost and c.upgrade then
+			local g = self.growthByTile[c.tile]
+			lost = g == nil or g.kind ~= c.kind or g.owner ~= c.owner
+		end
+		if lost or now >= c.doneAt then
+			table.remove(self.construction, k)
+			self.constructionAt[c.tile] = nil
+			self.constructionDirty = true
+			if not lost then
+				completeGrowth(self, c.owner, c.tile, c.kind)
+			end
+		end
+	end
+end
+
+-- Everything under construction, { tile, kind, owner, progress (0..1), upgrade }.
+function Sim.constructionSnapshot(self: SimState): { { tile: number, kind: string, owner: number, progress: number, upgrade: boolean } }
+	local out = {}
+	for _, c in self.construction do
+		local total = math.max(1, c.doneAt - c.startAt)
+		table.insert(out, {
+			tile = c.tile,
+			kind = c.kind,
+			owner = c.owner,
+			progress = math.clamp((self.tickCount - c.startAt) / total, 0, 1),
+			upgrade = c.upgrade,
+		})
+	end
+	return out
+end
+
+-- True once after any construction started, finished or was lost.
+-- Colonies wiped out since the last call: who took the last tile, the
+-- conquest bonus and the nutrients looted.
+function Sim.takeConquests(self: SimState): { { winner: number, loser: number, bonus: number, loot: number } }
+	local list = self.conquests
+	self.conquests = {}
+	return list
+end
+
+function Sim.takeConstructionChanged(self: SimState): boolean
+	local d = self.constructionDirty
+	self.constructionDirty = false
+	return d
 end
 
 -- Every growth as { tile, kind, level, owner } (what the Growths remote sends).
@@ -1469,7 +1925,7 @@ function Sim.raft(self: SimState, id: number, target: number, share: number, max
 		return false
 	end
 	local o = self:ownerAt(target)
-	if o == WATER or o == WITHERED or o == id then
+	if o == WATER or o == WITHERED or o == id or self:isAllied(id, o) then
 		return false
 	end
 	if share ~= share then
@@ -1523,12 +1979,16 @@ local function landRaft(self: SimState, r: Raft)
 	if target == WATER then
 		return
 	end
-	if target == WITHERED then
-		p.spores += r.spores -- blasted land: the raft turns back
+	if target == WITHERED or self:isAllied(r.owner, target) then
+		p.spores += r.spores -- blasted or allied land: the raft turns back
 		return
 	end
 	local defender = self.players[target]
 	local cost = self:tileCostAt(i, target)
+	if self:isParasite(r.owner) then
+		cost *= self.config.BetrayerAttackCostMul or 1
+	end
+	cost *= thriveMul(self, r.owner, target)
 	if r.spores < cost then
 		if defender then
 			defender.spores = math.max(0, defender.spores - r.spores * self.config.DefenderLossShare)
@@ -1556,6 +2016,7 @@ local function landRaft(self: SimState, r: Raft)
 	end
 	local fresh = atk == nil
 	local a: Attack = atk or newAttack(r.owner, target, 0)
+	a.mark = i
 	local base = math.max(0, a.limit - 1)
 	local n1, n2, n3, n4 = self:neighbors(i)
 	for _, n in { n1, n2, n3, n4 } do
@@ -1832,7 +2293,8 @@ end
 function Sim.pitReloadTicks(self: SimState, level: number): number
 	local def = growthDef(self, "pit") or {}
 	local base = self.config.PitReloadTicks or 200
-	return math.max(1, math.floor(base * (def.reloadMulPerLevel or 1) ^ (math.max(1, level) - 1) + 0.5))
+	local mul = math.max(def.minReloadMul or 0.4, (def.reloadMulPerLevel or 1) ^ (math.max(1, level) - 1))
+	return math.max(1, math.floor(base * mul + 0.5))
 end
 
 -- Free launch slots of a Blight Pit right now (one slot per level).
@@ -1892,6 +2354,9 @@ function Sim.canLaunch(self: SimState, id: number, target: number, kind: string)
 		return false, "tile", 0, nil
 	end
 	local cost = def.cost or 0
+	if self:isAllied(id, self:ownerAt(target)) then
+		return false, "ally", cost, nil
+	end
 	if self.tickCount < self.graceTicks then
 		return false, "grace", cost, nil
 	end
@@ -1967,26 +2432,33 @@ local function pushBlastEvent(self: SimState, ev: BlastEvent)
 	table.insert(list, ev)
 end
 
--- Wither every land tile within `radius` of tile (cx, cy). Colonies lose the
--- tiles and spores (in proportion to the tiles lost, plus a flat amount per
--- tile of theirs in the radius). Growths in the radius are destroyed
--- (destroyGrowths) or lose a level; a tile whose growth survives does not
--- wither. Withered tiles recover to neutral land after about WitherTicks,
--- the edge of the blast first.
-local function blastAt(self: SimState, cx: number, cy: number, radius: number, kind: string, destroyGrowths: boolean)
+-- Blast every land tile within `radius` of tile (cx, cy) back to neutral
+-- wilderness, which anyone can retake by normal attacks and expansion.
+-- Colonies lose the tiles and spores (in proportion to the tiles lost, plus a
+-- flat amount per tile of theirs in the radius). Growths in the radius are
+-- destroyed (destroyGrowths) or lose a level; a tile whose growth survives
+-- stands. (WITHERED land is no longer made; stepWither only recovers any
+-- left over.)
+-- spare: a colony whose land (and its allies' land) the blast skips: Spore
+-- Burst never hits its own launcher.
+local function blastAt(
+	self: SimState,
+	cx: number,
+	cy: number,
+	radius: number,
+	kind: string,
+	destroyGrowths: boolean,
+	spare: number?
+)
 	local cfg = self.config
 	local w, h = self.width, self.height
 	local r = math.max(0, math.floor(radius))
 	local r2 = radius * radius + radius -- a rounder disc than r^2
 	local owner = self.owner
-	local base = cfg.WitherTicks or 400
-	local spread = cfg.WitherSpread or 0
-	local jitter = cfg.WitherJitterTicks or 0
 	local before: { [number]: number } = {}
 	local ownedIn: { [number]: number } = {}
 	local lost: { [number]: number } = {}
 	local victims: { number } = {}
-	local now = self.tickCount
 	for dy = -r, r do
 		local y = cy + dy
 		if y < 0 or y >= h then
@@ -2001,6 +2473,9 @@ local function blastAt(self: SimState, cx: number, cy: number, radius: number, k
 			local o = buffer.readu8(owner, i)
 			if o == WATER then
 				continue
+			end
+			if spare and (o == spare or self:isAllied(spare, o)) then
+				continue -- your own and your allies' land are left alone
 			end
 			local victim = if o ~= NEUTRAL and o ~= WITHERED then self.players[o] else nil
 			if victim and before[o] == nil then
@@ -2023,28 +2498,12 @@ local function blastAt(self: SimState, cx: number, cy: number, radius: number, k
 					end
 				end
 			end
-			if o ~= WITHERED then
-				self:setOwner(i, WITHERED)
+			-- The land turns into neutral wilderness that anyone can retake.
+			if o ~= NEUTRAL then
+				self:setOwner(i, NEUTRAL)
 				if victim then
 					lost[o] += 1
 				end
-			end
-			-- Recovery: the centre takes longest, so the scar heals edge-first.
-			local edge = math.sqrt(d2) / math.max(1, radius)
-			local dur = base * (1 + spread * (1 - 2 * math.min(1, edge)))
-			if jitter > 0 then
-				dur += math.floor(self:random() * (jitter + 1)) - jitter // 2
-			end
-			local at = now + math.max(1, math.floor(dur))
-			local cur = self.witherUntil[i]
-			if cur == nil or at > cur then
-				self.witherUntil[i] = at
-				local q = self.witherQueue[at]
-				if not q then
-					q = {}
-					self.witherQueue[at] = q
-				end
-				table.insert(q, i)
 			end
 		end
 	end
@@ -2075,7 +2534,7 @@ local function explode(self: SimState, b: Bomb)
 			local dist = scatter * math.sqrt(self:random())
 			local x = math.floor(cx + 0.5 + math.cos(ang) * dist) % w
 			local y = math.clamp(math.floor(cy + 0.5 + math.sin(ang) * dist), 0, h - 1)
-			blastAt(self, x, y, def.radius or 1, b.kind, def.destroysGrowths == true)
+			blastAt(self, x, y, def.radius or 1, b.kind, def.destroysGrowths == true, b.owner)
 		end
 	else
 		blastAt(self, cx, cy, def.radius or 1, b.kind, def.destroysGrowths == true)
@@ -2115,7 +2574,11 @@ local function stepBombs(self: SimState)
 				if dx * dx + dy * dy <= nr2 then
 					b.tried[g] = true
 					g.ready = now + reload
+					-- by level; past the table each level adds 3% (at most 95%)
 					local chance = chances[math.min(g.level, #chances)] or 0
+					if g.level > #chances then
+						chance = math.min(0.95, chance + 0.03 * (g.level - #chances))
+					end
 					if self:random() < chance then
 						hit = true
 						break
@@ -2219,6 +2682,7 @@ function Sim.tick(self: SimState)
 		if p.spawned and p.alive and p.tiles == 0 then
 			p.alive = false
 			p.spores = 0
+			self:dropPacts(p.id)
 		end
 		if p.alive and p.spawned then
 			p.spores = math.min(self:sporeCap(p), p.spores + self:regrowth(p))
@@ -2228,6 +2692,12 @@ function Sim.tick(self: SimState)
 
 	-- Docks launch Drift Pods.
 	stepTrade(self)
+
+	-- Buildings finish (or are lost with their tile).
+	stepConstruction(self)
+
+	-- Symbiosis requests and Parasite marks run out.
+	stepPacts(self)
 end
 
 -- Spores regrown per tick for a pool of `spores` out of `cap`, plus a flat
@@ -2276,7 +2746,11 @@ function Sim.income(self: SimState, p: Player): number
 	if not p.alive or not p.spawned then
 		return 0
 	end
-	return self.config.BaseNutrients + self.config.NutrientsPerTile * p.tiles
+	local base = self.config.BaseNutrients + self.config.NutrientsPerTile * p.tiles
+	if self:isThriving(p.id) then
+		base *= 1 + (self.config.ThriveNutrientBonus or 0)
+	end
+	return base
 end
 
 -- A random tile owned by `id` (or -1). Deterministic via sim:random().
@@ -2290,7 +2764,10 @@ function Sim.randomTileOf(self: SimState, id: number): number
 end
 
 -- The n biggest living colonies, as { id, name, tiles }, ties broken by id.
-function Sim.topColonies(self: SimState, n: number): { { id: number, name: string, tiles: number } }
+function Sim.topColonies(
+	self: SimState,
+	n: number
+): { { id: number, name: string, tiles: number, spores: number, nutrients: number, bot: boolean } }
 	local all: { Player } = {}
 	for _, p in self.players do
 		if p.alive and p.spawned and p.tiles > 0 then
@@ -2306,7 +2783,14 @@ function Sim.topColonies(self: SimState, n: number): { { id: number, name: strin
 	local out = {}
 	for k = 1, math.min(n, #all) do
 		local p = all[k]
-		out[k] = { id = p.id, name = p.name, tiles = p.tiles }
+		out[k] = {
+			id = p.id,
+			name = p.name,
+			tiles = p.tiles,
+			spores = math.floor(p.spores),
+			nutrients = math.floor(p.nutrients),
+			bot = p.isBot == true,
+		}
 	end
 	return out
 end

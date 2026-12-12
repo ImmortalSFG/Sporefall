@@ -28,10 +28,21 @@ export type Bot = {
 local Bots = {}
 Bots.__index = Bots
 
-export type BotsState = typeof(setmetatable({} :: { sim: any, config: any, list: { Bot } }, Bots))
+export type BotsState = typeof(setmetatable(
+	{} :: {
+		sim: any,
+		config: any,
+		list: { Bot },
+		-- Mood of each wild colony toward each player colony, -100 (hostile) .. 100 (friendly).
+		moods: { [number]: { [number]: number } },
+		byId: { [number]: Bot },
+		lastAsk: { [number]: number }, -- bot -> tick it last asked someone for a pact
+	},
+	Bots
+))
 
 function Bots.new(sim: any, config: any): BotsState
-	return setmetatable({ sim = sim, config = config, list = {} }, Bots)
+	return setmetatable({ sim = sim, config = config, list = {}, moods = {}, byId = {}, lastAsk = {} }, Bots)
 end
 
 ----------------------------------------------------------------------------
@@ -177,7 +188,9 @@ function Bots.spawnAll(self: BotsState, count: number): number
 		if sim:spawn(id, i) then
 			usedNames[name] = true
 			table.insert(spawns, i)
-			table.insert(self.list, makeBot(sim, id, period, spawned))
+			local bot = makeBot(sim, id, period, spawned)
+			table.insert(self.list, bot)
+			self.byId[id] = bot
 			spawned += 1
 			id -= 1
 			return true
@@ -399,19 +412,31 @@ local function think(self: BotsState, b: Bot)
 		return
 	end
 
-	-- Weakest neighbouring colony we are not scared of.
+	-- Weakest neighbouring colony we are not scared of. Friendly players are
+	-- left alone; a hostile one is the first target, even when a bit stronger.
 	local myDensity = p.spores / p.tiles
 	local weakest, weakestDensity = -1, math.huge
+	local grudge, grudgeMood = -1, 0
+	local friendlyAt = self.config.MoodFriendly or 40
+	local hostileAt = -(self.config.MoodHostile or 40)
 	for _, o in owners do
-		if o ~= NEUTRAL then
+		if o ~= NEUTRAL and not sim:isAllied(b.id, o) then
 			local d = sim.players[o]
-			if d and d.alive and d.tiles > 0 then
+			local mood = self:mood(b.id, o)
+			if d and d.alive and d.tiles > 0 and mood < friendlyAt then
 				local density = d.spores / d.tiles
 				if density <= myDensity * b.avoidRatio and density < weakestDensity then
 					weakest, weakestDensity = o, density
 				end
+				if mood <= hostileAt and mood < grudgeMood and density <= myDensity * b.avoidRatio * 2 then
+					grudge, grudgeMood = o, mood
+				end
 			end
 		end
+	end
+	if grudge >= 0 and sim:random() < 0.7 then
+		sim:attack(b.id, tileOf[grudge], b.share)
+		return
 	end
 
 	local neutralTile = tileOf[NEUTRAL]
@@ -425,9 +450,155 @@ local function think(self: BotsState, b: Bot)
 end
 
 -- Call once per tick, before sim:tick().
+-- A colony asked wild colony `botId` for a Symbiosis pact: does it say yes?
+-- Turtles like company, greedy colonies side with anyone at least half their
+-- size, aggressive ones only with someone clearly bigger. Nobody trusts a
+-- Parasite. Deterministic (uses sim:random()).
+function Bots.answerPact(self: BotsState, botId: number, fromId: number): boolean
+	local sim = self.sim
+	local me, them = sim.players[botId], sim.players[fromId]
+	if not me or not them or not me.alive or not them.alive then
+		return false
+	end
+	if sim:isParasite(fromId) then
+		return false
+	end
+	local bot = self.byId[botId]
+	if not bot then
+		return false
+	end
+	local ratio = them.tiles / math.max(1, me.tiles)
+	local roll = sim:random()
+	local mood = self:mood(botId, fromId)
+	if mood <= -(self.config.MoodHostile or 40) * 0.75 then
+		return false -- holds a grudge
+	elseif mood >= (self.config.MoodFriendly or 40) * 0.75 then
+		return roll < 0.95
+	end
+	if bot.personality == "turtle" then
+		return roll < 0.85
+	elseif bot.personality == "greedy" then
+		return ratio >= 0.5 and roll < 0.7
+	else
+		return ratio >= 1.5 and roll < 0.6
+	end
+end
+
+----------------------------------------------------------------------------
+-- Moods: how each wild colony feels about each player colony (-100..100).
+-- Attacking a colony angers it, a pact and time together warm it up, a
+-- Parasite is distrusted by everyone, and a betrayed colony never forgets
+-- quickly. Moods drift back toward 0 by MoodDecayPerSecond otherwise.
+
+local function clampMood(v: number): number
+	return math.clamp(v, -100, 100)
+end
+
+function Bots.mood(self: BotsState, botId: number, playerId: number): number
+	local m = self.moods[botId]
+	return if m then m[playerId] or 0 else 0
+end
+
+function Bots.adjustMood(self: BotsState, botId: number, playerId: number, delta: number)
+	if not self.byId[botId] then
+		return
+	end
+	local m = self.moods[botId]
+	if not m then
+		m = {}
+		self.moods[botId] = m
+	end
+	m[playerId] = clampMood((m[playerId] or 0) + delta)
+end
+
+-- Every wild colony's mood toward one player, keyed by tostring(bot id); 0s left out.
+function Bots.moodsFor(self: BotsState, playerId: number): { [string]: number }
+	local out = {}
+	for botId, m in self.moods do
+		local v = m[playerId]
+		if v and math.abs(v) >= 1 then
+			out[tostring(botId)] = math.floor(v + 0.5)
+		end
+	end
+	return out
+end
+
+-- A player broke a pact: the betrayed bot is furious, everyone else wary.
+function Bots.onBetrayal(self: BotsState, breaker: number, victim: number)
+	for _, b in self.list do
+		if b.id == victim then
+			self:adjustMood(b.id, breaker, -200)
+		else
+			self:adjustMood(b.id, breaker, -(self.config.MoodBetrayalOthers or 15))
+		end
+	end
+end
+
+-- Once a game second: update moods from what happened, and let friendly
+-- bots that border a player ask for a pact now and then.
+local function stepMoods(self: BotsState)
+	local sim = self.sim
+	local cfg = self.config
+	local attacked: { [number]: { [number]: boolean } } = {}
+	for _, a in sim.attacks do
+		local atk = sim.players[a.attacker]
+		if atk and not atk.isBot and self.byId[a.target] then
+			attacked[a.target] = attacked[a.target] or {}
+			attacked[a.target][a.attacker] = true
+		end
+	end
+	local decay = cfg.MoodDecayPerSecond or 0.5
+	for _, b in self.list do
+		local me = sim.players[b.id]
+		if me and me.alive then
+			for pid, plr in sim.players do
+				if not plr.isBot and plr.spawned and plr.alive then
+					local m = self:mood(b.id, pid)
+					local d = 0
+					if attacked[b.id] and attacked[b.id][pid] then
+						d -= cfg.MoodAttackedPerSecond or 4
+					elseif sim:isAllied(b.id, pid) then
+						d += cfg.MoodAlliedPerSecond or 1
+					elseif sim:isParasite(pid) then
+						d -= 1
+					elseif b.personality ~= "aggressive" and m < 30 and plr.tiles > me.tiles * 1.5 then
+						d += 0.5 -- peaceful bots warm up to big neighbours that leave them alone
+					elseif m > 0 then
+						d -= math.min(m, decay)
+					elseif m < 0 then
+						d += math.min(-m, decay)
+					end
+					if d ~= 0 then
+						self:adjustMood(b.id, pid, d)
+					end
+				end
+			end
+		end
+	end
+	-- Friendly bots ask their friends for a pact (at most once a minute each).
+	local askEvery = math.floor((cfg.BotPactAskSeconds or 60) / (cfg.TickSeconds or 0.1))
+	for botId, m in self.moods do
+		local me = sim.players[botId]
+		if me and me.alive and sim.tickCount - (self.lastAsk[botId] or -math.huge) >= askEvery then
+			for pid, v in m do
+				if v >= (cfg.MoodAskPact or 25) and not sim:isAllied(botId, pid) and sim.players[pid] and not sim:isParasite(pid) then
+					if sim:requestPact(botId, pid) then
+						self.lastAsk[botId] = sim.tickCount
+						break
+					end
+				end
+			end
+		end
+	end
+end
+
 function Bots.tick(self: BotsState)
 	local sim = self.sim
 	local t = sim.tickCount
+	local tps = math.max(1, math.floor(1 / (self.config.TickSeconds or 0.1) + 0.5))
+	if t % tps == 0 then
+		stepMoods(self)
+	end
 	local period = self.config.BotThinkTicks
 	for _, b in self.list do
 		if t >= b.nextThink then

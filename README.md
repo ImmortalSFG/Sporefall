@@ -146,7 +146,12 @@ trade for determinism and tick time.
 | 6 / 7 / 8 / 9 or the bottom buttons | Pick how many of your spores to send (10 / 25 / 50 / 100 %) |
 | Z / X / C | Aim Wither Pod / Great Wither / Spore Burst |
 | W A S D or arrow keys | Move the camera |
-| , / . | Game speed down / up |
+| , / . | Game speed down / up (host only on live servers) |
+| P or the SYMBIOSIS button | Open the Symbiosis panel (pacts) |
+| F or the FLAG button | Choose your flag |
+| Q / E | Zoom in / out (held) |
+| Click a colony | Open its info panel (and attack it, as before) |
+| Hover a build / weapon button | What it does |
 | Mouse wheel | Zoom around the cursor |
 | Right drag | Pan |
 
@@ -215,13 +220,149 @@ interpolate between updates):
 `Action` kinds: `("spawn", tile)`, `("attack", tile, share)`,
 `("build", tile, kindIndex)` (index into `GrowthOrder`; upgrades if the tile
 already has that kind), `("raft", tile, share)`, and
-`("speed", value)` where `value` must be one of `SpeedOptions` (any player may
-change it for now; phase 5 multiplayer should make it host-only or a vote).
+`("speed", value)` where `value` must be one of `SpeedOptions` (only the host,
+the player longest in the server, unless `HostOnlySpeed = false`; anyone in Studio),
+and `("pact", colonyId, op)` with op 1 = request / accept, 2 = decline, 3 = break.
+During germination only `spawn` is accepted (a second spawn moves your colony);
+on the win screen nothing is.
 
 ## Phase 4: superweapons
 
 - **Blight Pit** (build key R): launch site, one launch slot per level. **Spore Net** (T): fires once at each enemy bomb passing within its radius (50/70/85% by level), then reloads.
 - Weapons (bottom-right panel, keys Z / X / C, nutrients): **Wither Pod** (small blast), **Great Wither** (large blast, destroys growths), **Spore Burst** (splits into 8 scattered blasts). Locked for the first `LaunchGraceSeconds` (90 s) of a match.
-- Blasts turn land into **withered land** (owner code 254): nobody can spread into or build on it; it recovers to neutral after about `WitherTicks`, edges first.
+- Blasts turn land into **wilderness** (neutral land): its buildings are destroyed and anyone can spread back into it. (Before batch 5 it became withered land, owner code 254, which nobody could enter for a while.)
 - `Action("launch", tile, weaponIndex)`; remotes `Bombs` (list of `{id, owner, kind, sx, sy, tx, ty, t}`, ≤10/s) and `Blasts` (`{x, y, radius, kind, intercepted}` per blast).
 - Tests: `luau tests/weapons_test.luau`. Bots don't use weapons yet.
+
+## Phase 5: multiplayer match flow and Symbiosis
+
+- **Rounds** (`GameServer`): `waiting` (empty server) -> `germination` (`GerminationSeconds`,
+  30 s: the map is frozen and everyone picks a spot; clicking open land again moves your
+  colony; ends `GerminationReadySeconds` after every player has planted; anyone who did
+  not pick is planted at a random spot, `Match.autoSpawnTile`) -> `playing` -> `ended`
+  (win screen for `EndScreenSeconds`) -> a fresh world and wild colonies, same players.
+  Players who join mid-match can still plant a colony.
+- **Winning** (`src/shared/Match.luau`, checked once a second): a colony holds
+  `WinLandShare` (80%) of all land; or it is the last colony alive; or every colony
+  left is in Symbiosis with every other (they win together); or every player colony
+  was wiped out (the biggest colony wins); or `MatchMaxMinutes` ran out (biggest wins).
+  The win screen shows the top 10 and every player.
+- **Symbiosis** (`Sim.requestPact` / `declinePact` / `breakPact`): ask a colony for a pact;
+  it forms when they ask you back (Accept) within `PactRequestSeconds`. Allies cannot
+  attack, raft into or launch at each other; attacks between them stop and the spores
+  go home. Breaking a pact makes you a **Parasite** for `ParasiteSeconds`: everyone pays
+  `ParasiteCostMul` (70%) of the usual cost to take your land. Wild colonies answer at
+  once by personality (`Bots.answerPact`: turtles usually yes, greedy ones if you are
+  at least half their size, aggressive ones only if you are 1.5x bigger, nobody trusts
+  a Parasite) and never attack allies.
+- **Host**: the player who has been in the server longest; only they change the speed.
+- **UI** (`src/client/MatchUI.client.luau`, separate from MapView): phase banner with the
+  germination countdown / match clock / host, Parasite warning, notices, request cards
+  with Accept / Decline, the Symbiosis panel (P: every colony, search, Ask / Accept /
+  Break), and the win screen.
+- **Remotes**: `Match` (to all, on changes and once a second): `{ phase, timeLeft, match,
+  hostId, hostName, elapsed, hostOnlySpeed, colonies = { {id, name, tiles} }, result? }`,
+  `result = { winner, winners, reason, winnerName, standings }` while `ended`.
+  `Pacts` (to each player on any change): `{ allies, incoming, outgoing, parasites }`
+  (id lists; `parasites = { [tostring(id)] = seconds left }`). `Notice` (to one player):
+  `(text, "info" | "good" | "bad")`. A new match reaches clients as one `TileDelta` with
+  every changed tile plus fresh `Growths` / `Names` / `Rafts` / `Bombs`, so no new snapshot.
+- Not done yet: a separate lobby place that teleports groups into match servers
+  (needs the game published with two places). Each server runs its own rounds instead.
+- Tests: `luau tests/match_test.luau` (pacts, Parasites, rafts and launches at allies,
+  bot answers, allied bots, every win rule, auto-spawn).
+
+## Feedback batch 2: map and HUD polish, moods, flags
+
+- **Map**: Q / E zoom; colony names never overlap (biggest first, yours always shown; smaller
+  names hide until there is room); hovering a colony makes it glow; land that changes hands
+  flashes and fades into its new colour; allies' names are green with ALLY under them.
+- **Attack counts**: each of your attacks shows its own floating count riding its front, near
+  where you aimed (`Sim.attacksOf` gives `tile`, the attack's `mark`), gliding as it moves.
+- **Info panel** (top centre, `MatchUI`): click any colony for its flag, name, type, land
+  share, spores, nutrients, buildings, mood toward you (wild colonies) and pact buttons.
+- **Leaderboard**: flag, name, land %, spores and nutrients for the top 8, plus your own row.
+- **Explanations**: `desc` on every growth and weapon in Config, shown on hover.
+- **Moods** (`Bots.mood`, `adjustMood`, `moodsFor`, `onBetrayal`; knobs `Mood*` in Config):
+  each wild colony feels -100..100 about each player. Attacking it: -4/s. In a pact: +1/s
+  (+30 when it forms). Breaking a pact: the betrayed colony drops to hostile, every other
+  wild colony -15. Peaceful wild colonies warm up to big neighbours that leave them alone.
+  Drifts back toward 0 otherwise. Hostile (<= -40): attacks you first, refuses pacts.
+  Friendly (>= 40): never attacks you, nearly always accepts. Warm (>= 25): may ask you for a
+  pact (a card appears). Sent per player in `Pacts.moods`.
+- **Flags** (cosmetic only): `src/shared/Flags.luau` (generated by `tools/make_flags.py`:
+  183 flags, 24 x 18 px, country flags from lipis/flag-icons, MIT) and `FlagArt.luau` (one
+  atlas EditableImage, `FlagArt.apply(imageLabel, code)`). Wild colonies fly their country's
+  flag; players pick a free Sporefall flag (Spore, Moss, Bloom, Ember) or, with the **World
+  Flags** game pass (`Config.FlagPassId`), any country flag. Picks are saved per account in the
+  `SporefallFlags` DataStore. Remote `Flags`: `{ [tostring(id)] = code }`; `Action("flag",
+  orderIndex)`. With `FlagPassId = 0` every flag is unlocked in Studio only, for testing.
+- Tests: `luau tests/match_test.luau` (54), `luau tests/flags_test.luau`.
+
+### Setting up the World Flags pass on Roblox
+
+1. Publish the place (File > Publish to Roblox).
+2. Creator Hub > your experience > Monetization > Passes > Create a Pass, name it "World Flags",
+   give it an image, then turn on "Item for sale" and set a price.
+3. Copy the pass id (the number in its URL) into `FlagPassId` in `src/shared/Config.luau`.
+4. Game Settings > Security: turn on **Enable Studio Access to API Services** so the flag
+   DataStore works in Studio.
+
+## Feedback batch 3
+
+- The United States flag is first in the flag menu (`FIRST` in `tools/make_flags.py`).
+- Attack counts are plain outlined text (green when you're winning, red when not), no box.
+- Your land inside your Chitin Walls' radius is shaded darker; Spore Nets show a dashed range
+  circle (and so do walls and nets while you place them).
+- Spore Burst's blasts skip the launcher's own and allied land and buildings (`blastAt(..., spare)`).
+
+## Feedback batch 4
+
+- **Build times**: every growth has `buildSeconds` (Fruiting Body 8, Chitin Wall 6, Spore Dock 10,
+  Blight Pit 15, Spore Net 10; upgrades take the same). Nutrients are paid up front; the growth
+  (or its next level) appears when the time is up, if you still hold the tile, and is lost
+  otherwise. While building, the tile is busy and the next build of that kind already costs
+  more. Remote `Construction`: `{ {tile, kind, owner, progress, upgrade} }`. `BuildTimeScale`
+  scales all build times (sim and weapons tests use 0).
+- **No level cap** on growths. Pits: one launch slot per level, reload never below
+  `minReloadMul` (40%). Nets past level 3: +3% intercept per level, at most 95%.
+- **No launch grace**: a Blight Pit can launch the moment it is finished (`LaunchGraceSeconds = 0`).
+- **Icons**: every building has its own glyph (`tools/make_icons.py` -> `src/shared/Icons.luau`,
+  `IconArt.luau`): mushroom, chitin bricks, anchor, launch pit, web; linked rings mark allies'
+  names on the map; a hammer and progress bar mark buildings under construction.
+- **Allies**: clicking an ally explains you must break the pact first. A betrayer's attacks
+  (and raft landings) cost `BetrayerAttackCostMul` (1.5x) while they are a Parasite, on top of
+  their own land being cheaper for everyone (`ParasiteCostMul`).
+
+## Feedback batch 5: controls, win rule, UI rework
+
+- **Win rule:** holding 80% of the land (`WinLandShare`) is the only way to win. No time limit, no last-colony or alliance win.
+- **Restart:** a wiped-out colony gets a card with RESTART (random spot), or can click open land to replant there. This sends `Action("respawn", tile, 0)`, handled by `Sim.respawnPlayer`, which gives fresh spores and nutrients with no pacts or buildings.
+- **Controls:**
+  - Left click attacks any colony that isn't an ally. Left click on an ally or on yourself opens the info panel.
+  - Right click (without dragging) opens a radial menu with INFO, ASK PACT, ACCEPT/DECLINE and BETRAY. BETRAY needs a second click, and betrayal only happens here.
+- **Wilderness:** nuked land (Wither Pod, Great Wither, Spore Burst) becomes neutral and can be retaken.
+- **HUD rework:**
+  - The top-left panel is compact, with SPORES and NUTRIENTS side by side as the two big numbers plus their per-second rates.
+  - The SYMBIOSIS and FLAG buttons sit under it. The Symbiosis panel shrinks to fit the screen, and the Studio debug panel moved to the bottom-left.
+- **Send slider:** a drag slider (1-100%) replaces the send % buttons. It shows how many spores one click sends, and 6-9 jump to the presets.
+- **Look and feel:**
+  - Panels use a navy-to-violet gradient with a cyan-to-magenta outline and fade in when shown.
+  - Buttons grow on hover and squash on press. Notices pop in and fade out.
+  - Spore and nutrient numbers count smoothly.
+- **Attack numbers:** the floating count follows a smoothed front point with a damped spring. It has a fixed width so it doesn't shift sideways, its numbers count up and down smoothly, and it fades in and out.
+
+## Thriving (green zone bonus)
+
+When your spore pool is inside the optimal band (`Config.OptimalFill`, the green zone on the spore bar), your colony is **Thriving**:
+- Regrowth runs at its peak.
+- Land nutrients go up by `ThriveNutrientBonus` (+30%).
+- Your attacks and naval landings cost `ThriveAttackDiscount` fewer spores per tile (-10%).
+- Your land costs attackers `ThriveDefenseBonus` more (+15%).
+
+The band glows and reads THRIVING, and the hint line lists the perks. This is `Sim.isThriving`.
+
+## Conquest bonus and invasion warning
+
+- **Conquest:** taking a colony's last tile pays you its nutrients plus `ConquestBonusBase` (1000) and `ConquestBonusPerTile` (2) for each tile it held at its biggest. The winner gets a notice with the total, and the loser is told who wiped them out (`Sim.takeConquests`).
+- **Invasion warning:** a yellow border flashes around the screen while any land attack or raft is coming at you. This comes from Stats arg 15, `Sim.incomingSpores`.

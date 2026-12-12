@@ -6,6 +6,7 @@ local Config = require("../src/shared/Config")
 local WorldMap = require("../src/shared/WorldMap")
 local Sim = require("../src/shared/Sim")
 local Bots = require("../src/shared/Bots")
+Config.BuildTimeScale = 0 -- these checks build instantly; tests/match_test.luau covers build times
 
 local passed, failed = 0, 0
 -- Ticks per second (10 at TickSeconds 0.1): time-based checks are written in seconds.
@@ -155,7 +156,8 @@ do
 	local n0, t0 = p1.nutrients, p1.tiles
 	e:tick()
 	local small = p1.nutrients - n0
-	check("nutrients income formula", math.abs(small - (Config.BaseNutrients + Config.NutrientsPerTile * t0)) < 1e-9)
+	local thriveMul = if e:isThriving(1) then 1 + (Config.ThriveNutrientBonus or 0) else 1 -- green-zone bonus
+	check("nutrients income formula", math.abs(small - (Config.BaseNutrients + Config.NutrientsPerTile * t0) * thriveMul) < 1e-9)
 	for t = 1, 60 * TPS do
 		if t % (2 * TPS) == 1 then
 			e:attack(1, neutralNeighbor(e, 1), 0.5)
@@ -719,7 +721,7 @@ do
 		e:build(1, home, "fruiting")
 	end
 	ok, why = e:canBuild(1, home, "fruiting")
-	check("upgrade stops at max level", (e:growthAt(home) :: any).level == fdef.maxLevel and not ok and why == "maxed", tostring(why))
+	check("no level cap", (e:growthAt(home) :: any).level == 5 and ok, tostring(why))
 	local snap = e:growthsSnapshot()
 	check("growths snapshot", #snap == 2 and snap[1].tile == home and snap[1].kind == "fruiting"
 		and snap[1].level == 5 and snap[1].owner == 1 and snap[2].kind == "wall")
