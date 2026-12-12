@@ -562,8 +562,10 @@ local function assignEscorts(self: FleetState)
 		if best then
 			r.escort = best.id
 			best.state = "escort"
-			best.carrying = nil
-			best.huntId = r.id -- the raft it is joining
+			-- Close by: it picks the raft up at once; otherwise it sails to it first.
+			local join = (self.config.EscortJoinRange or 6) ^ 2
+			best.carrying = if bd <= join then r.id else nil
+			best.huntId = if bd <= join then nil else r.id
 			best.repathAt = 0
 		end
 	end
@@ -606,12 +608,12 @@ local function stepShip(self: FleetState, s: Ship)
 		else
 			local rx, ry = raftXY(sim, r)
 			local x0, y0 = pathXY(sim, s.path, s.pos)
-			if d2(sim.width, x0, y0, rx, ry) <= 4 then
+			if d2(sim.width, x0, y0, rx, ry) <= 9 then
 				s.carrying = r.id
 				s.huntId = nil
 			else
 				if t >= s.repathAt then
-					s.repathAt = t + 6
+					s.repathAt = t + 3
 					local tile = raftTile(r)
 					if sim:ownerAt(tile) ~= WATER or not sail(self, s, tile, 6000) then
 						r.escort = nil

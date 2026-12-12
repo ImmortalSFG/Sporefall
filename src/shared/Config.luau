@@ -227,6 +227,7 @@ local Config = {
 	DockRaftDamage = 120, -- ... knocking off this many spores per dock level ...
 	DockRaftReloadTicks = 5, -- ... this often (an escorting Sporeship takes the hit instead)
 	EscortRange = 40, -- a new raft gets your nearest free Sporeship within this many tiles as escort
+	EscortJoinRange = 6, -- within this many tiles the escort picks the raft up at once
 	EscortCatchUpSpeed = 2, -- tiles per tick while the escort sails to the raft
 	EscortDamageShare = 0.5, -- an escort takes this share of the damage meant for its raft
 	ShipPathMaxSearch = 30000,
