@@ -18,6 +18,8 @@ local WorldEvents = require(Shared:WaitForChild("WorldEvents"))
 local Extras = require(script.Parent:WaitForChild("ExtrasServer")) -- recall, aid, emotes, teams, ships, hyphae
 local Cosmetics = require(script.Parent:WaitForChild("CosmeticsServer")) -- Phase 6: territory skins (cosmetic only)
 local ReplayServer = require(script.Parent:WaitForChild("ReplayServer")) -- phase 6: match replays
+local Menu = require(script.Parent:WaitForChild("MenuServer")) -- phase 7: main menu, parties, matchmaking
+local Lobby = require(Shared:WaitForChild("Lobby"))
 local MarketplaceService = game:GetService("MarketplaceService")
 local DataStoreService = game:GetService("DataStoreService")
 
@@ -460,7 +462,7 @@ local function onJoin(plr: Player)
 	FlagsEvent:FireClient(plr, flagsMap())
 	Extras.playerJoined(plr)
 	Cosmetics.playerJoined(plr)
-	if phase == "waiting" then
+	if phase == "waiting" and Menu.autoStart() then -- phase 7: elsewhere the main menu starts matches
 		phase = "germination"
 		phaseLeft = Config.GerminationSeconds or 30
 	end
@@ -1079,6 +1081,7 @@ end
 -- Fresh world: new Sim and wild colonies, every player keeps their colony id
 -- but starts unplanted. Clients get the change as one TileDelta plus fresh
 -- Growths / Names / Rafts / Bombs, so they need no new snapshot.
+local forceStart = false -- phase 7: the main menu asked for this match
 local function newMatch()
 	matchNumber += 1
 	local old = sim
@@ -1093,8 +1096,13 @@ local function newMatch()
 	for id, plr in playerOfId do
 		sim:addPlayer(id, plr.Name)
 	end
-	bots = Bots.new(sim, Config)
-	bots:spawnAll(Config.BotCount or 0)
+	-- Phase 7: the main menu's settings (single player sliders / matchmaking)
+	local settings = Menu.current()
+	if settings then
+		Extras.setDifficulty(settings.difficulty)
+	end
+	bots = Bots.new(sim, Config, if settings then settings.difficulty else nil)
+	bots:spawnAll(if settings then settings.wild else (Config.BotCount or 0))
 	labels = Labels.new(sim)
 	worldEvents = WorldEvents.new(sim, Config, LAND_TILES, (Config.Seed or 1) + matchNumber * 104729)
 	Extras.newMatch()
@@ -1108,6 +1116,9 @@ local function newMatch()
 	anyHumanEver = false
 	matchClock = 0
 	gameSpeed = if Sim.isValidSpeed(Config, Config.DefaultSpeed) then Config.DefaultSpeed else 1
+	if settings and Sim.isValidSpeed(Config, settings.speed) then
+		gameSpeed = settings.speed
+	end
 	sim:takeChanges() -- spawns of the new bots: covered by the diff below
 	for _, chunk in gridDiff(old.owner, sim.owner) do
 		TileDelta:FireAllClients(chunk, sim.tickCount)
@@ -1117,13 +1128,14 @@ local function newMatch()
 	Rafts:FireAllClients({})
 	Bombs:FireAllClients({})
 	broadcastNames()
-	if humansInServer() > 0 then
+	if humansInServer() > 0 and (forceStart or Menu.autoStart()) then
 		phase = "germination"
 		phaseLeft = Config.GerminationSeconds or 30
 	else
-		phase = "waiting"
+		phase = "waiting" -- phase 7: local / hub servers go back to the main menu
 		phaseLeft = 0
 	end
+	Menu.changed()
 	sendPacts()
 	sendMatch(nil)
 	print(string.format("[Sporefall] match %d: %s", matchNumber, phase))
@@ -1141,6 +1153,31 @@ local function startPlaying()
 		end
 		if p and p.spawned then
 			anyHumanEver = true
+		end
+	end
+	-- Phase 7: empty player slots (matchmaking) or the rivals slider (single
+	-- player) become stand-in bots now that every human has planted.
+	local humans = 0
+	for id in playerOfId do
+		local p = sim.players[id]
+		if p and p.spawned then
+			humans += 1
+		end
+	end
+	local fill = Menu.standIns(humans)
+	if fill > 0 then
+		local taken: { [string]: boolean } = {}
+		for _, p in sim.players do
+			taken[p.name] = true
+		end
+		local added = bots:addStandIns(Lobby.standInNames(fill, function()
+			return sim:random()
+		end, taken))
+		if #added > 0 then
+			broadcastNames()
+			for id in playerOfId do
+				notify(id, string.format("%d bot%s joined to fill the match", #added, if #added == 1 then "" else "s"), "info")
+			end
 		end
 	end
 	Extras.startPlaying()
@@ -1167,7 +1204,7 @@ end
 
 local function updateMatch(dt: number)
 	if phase == "waiting" then
-		if humansInServer() > 0 then
+		if humansInServer() > 0 and Menu.autoStart() then
 			phase = "germination"
 			phaseLeft = Config.GerminationSeconds or 30
 			sendMatch(nil)
@@ -1241,6 +1278,26 @@ RunService.Heartbeat:Connect(function(dt: number)
 	sendBombs(math.clamp(accumulator / tickLen, 0, 1))
 	Extras.heartbeat(math.clamp(accumulator / tickLen, 0, 1))
 end)
+
+-- Phase 7: main menu, parties and matchmaking (src/server/MenuServer.luau).
+Menu.init({
+	net = net,
+	getPhase = function()
+		return phase
+	end,
+	hostPlayer = hostPlayer,
+	startMatch = function(_settings: any)
+		forceStart = true
+		newMatch() -- reads Menu.current()
+		forceStart = false
+	end,
+	abandon = function()
+		newMatch()
+	end,
+	notice = function(plr: Player, text: string, kind: string)
+		Notice:FireClient(plr, text, kind)
+	end,
+})
 
 -- Players: connected last, so the match flow above exists when the first one arrives.
 Players.PlayerAdded:Connect(onJoin)

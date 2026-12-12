@@ -555,6 +555,29 @@ Config.Sounds = {
 	AmbientFade = 2.5, -- seconds to cross-fade between phase loops
 }
 
+----------------------------------------------------------------------------
+-- Phase 7: main menu, parties and matchmaking (src/shared/Lobby.luau,
+-- src/server/MenuServer.luau, src/client/Menu.client.luau).
+-- Published game: the start place's public servers are menu hubs; Single
+-- player and Multiplayer teleport into reserved servers of the SAME place
+-- (no second place needed). In Studio and in private (VIP) servers
+-- everything runs inside the one server instead.
+Config.Lobby = {
+	Slots = 8, -- player slots in a matchmade match (humans + stand-in bots); the place's Max Players must be at least this
+	FillSeconds = 45, -- a match that is not full after this long starts anyway; bots take the empty slots
+	StudioFillSeconds = 12, -- the same in Studio / private servers (matchmaking inside the one server)
+	MinHumans = 1,
+	MultiDifficulty = 2, -- Normal: wild colonies in matchmade games
+	MultiWild = 40, -- wild colonies in matchmade games
+	MaxPartySize = 4,
+	InviteSeconds = 60,
+	MaxRivals = 12, -- single player "rival bots" slider
+	WildStep = 5, -- single player "wild colonies" slider step
+	SoloDefaults = { difficulty = 2, wild = 40, rivals = 3, speed = 1 }, -- speed = index into SpeedOptions
+	QueueEntrySeconds = 60, -- MemoryStore queue entries expire unless refreshed (a crashed hub drops out)
+	MatchmakerSeconds = 2, -- how often a hub with queued parties tries to form matches
+}
+
 -- Nutrients for the next growth or upgrade of `kind`, given the total levels
 -- of that kind the player already owns. Used by the server and the client.
 function Config.GrowthCost(kind: string, ownedLevels: number): number

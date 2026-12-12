@@ -278,8 +278,8 @@ on the win screen nothing is.
   (id lists; `parasites = { [tostring(id)] = seconds left }`). `Notice` (to one player):
   `(text, "info" | "good" | "bad")`. A new match reaches clients as one `TileDelta` with
   every changed tile plus fresh `Growths` / `Names` / `Rafts` / `Bombs`, so no new snapshot.
-- Not done yet: a separate lobby place that teleports groups into match servers
-  (needs the game published with two places). Each server runs its own rounds instead.
+- The lobby and teleports into match servers came in phase 7 (see below); it
+  needs only one place.
 - Tests: `luau tests/match_test.luau` (pacts, Parasites, rafts and launches at allies,
   bot answers, allied bots, every win rule, auto-spawn).
 
@@ -623,3 +623,51 @@ The band glows and reads THRIVING, and the hint line lists the perks. This is `S
 
 - **Conquest:** taking a colony's last tile pays you its nutrients plus `ConquestBonusBase` (1000) and `ConquestBonusPerTile` (2) for each tile it held at its biggest. The winner gets a notice with the total, and the loser is told who wiped them out (`Sim.takeConquests`).
 - **Invasion warning:** a yellow border flashes around the screen while any land attack or raft is coming at you. This comes from Stats arg 15, `Sim.incomingSpores`.
+
+## Phase 7: main menu, parties and matchmaking
+
+Players now land in a main menu instead of straight in a match.
+
+- **Single player**: four sliders (bot difficulty Easy to Brutal, wild
+  colonies 0 to 40, rival bots 0 to 12, game speed 1x to 5x), then START.
+  Rival bots are stand-ins that play like extra players: planted anywhere,
+  never turtles, named like `Mosswick [BOT]`. A party leader brings the whole
+  party along.
+- **Multiplayer**: FIND MATCH queues your party. Matches hold
+  `Config.Lobby.Slots` (8) players. A full match starts at once; otherwise,
+  after `FillSeconds` (45 s), it starts with whoever was found and bots take
+  the empty slots. Players who never arrive are filled too: the count is
+  taken when play starts.
+- **Party**: invite anyone in your server (friends sorted first and tagged),
+  accept or decline invites, leader can kick, max 4. INVITE FRIENDS TO THIS
+  SERVER opens Roblox's own invite prompt so friends land in your server.
+- **MENU button** (next to SOUND): leaves a match server for the menu, or in
+  Studio ends the match for everyone (host only). Click twice to confirm.
+
+### How servers are used
+
+| Where | Role | What happens |
+| --- | --- | --- |
+| Studio, private (VIP) servers | local | The menu shows while no match runs; Single player and Multiplayer start the match in this same server, and everyone in it plays. Multiplayer bots fill after `StudioFillSeconds` (12 s). |
+| Public server of the published game | hub | Menu only. Single player and matches teleport into reserved servers of **this same place** (no second place needed). The queue is shared by every hub through MemoryStoreService; one hub at a time holds a short lock and forms matches; MessagingService tells the other hubs whom to teleport. |
+| Reserved server | match | Reads its settings from MemoryStore (keyed by `game.PrivateServerId`, teleport data as backup), plays rounds back to back with them. |
+
+Teleports use the current API: a GUID in `TeleportOptions.ReservedServerId`
+(the older `ReserveServer` access codes are deprecated).
+
+### What to do on Roblox for real matchmaking
+
+1. Publish the place (File > Publish to Roblox).
+2. Game Settings > Places > the place > Server size: at least 8 (the value of `Config.Lobby.Slots`).
+3. Test in the live game, not Studio: teleports never work in Studio. Two
+   accounts (or a friend) queuing at once will meet after up to 45 s.
+
+MemoryStoreService and MessagingService need no setup for published games.
+
+Code: rules in `src/shared/Lobby.luau` (pure), server in
+`src/server/MenuServer.luau`, screen in `src/client/Menu.client.luau`,
+stand-in bots in `Bots.addStandIns`, knobs in `Config.Lobby`.
+Tests: `luau tests/lobby_test.luau` (48) and
+`python tools/make_menu_test.py && luau tests/_menu_harness.luau` (46, MenuServer
+against mocked Roblox services: Studio flow, a reserved match server, two hubs
+sharing one queue).
