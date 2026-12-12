@@ -256,6 +256,65 @@ parasiteTag.LayoutOrder = 2
 local parasiteText = label("Text", parasiteTag, 13, DANGER)
 parasiteText.Size = UDim2.fromScale(1, 1)
 
+-- Map picker, under the banner before a match (and on the win screen, for
+-- the next one): the host steps through Config.Maps; everyone sees the pick.
+do
+	local maps: { any } = if type(CFG.Maps) == "table" and #CFG.Maps > 0 then CFG.Maps else { { name = "World" } }
+	local box = panel("MapPicker", topStack)
+	box.Size = UDim2.fromOffset(460, 34)
+	box.LayoutOrder = 2
+	box.Visible = false
+	local prev = button("Prev", box, "<", ACCENT)
+	prev.Size = UDim2.fromOffset(34, 26)
+	prev.Position = UDim2.fromOffset(6, 4)
+	local nxt = button("Next", box, ">", ACCENT)
+	nxt.Size = UDim2.fromOffset(34, 26)
+	nxt.AnchorPoint = Vector2.new(1, 0)
+	nxt.Position = UDim2.new(1, -6, 0, 4)
+	local text = label("Text", box, 14, TEXT)
+	text.Size = UDim2.new(1, -90, 1, 0)
+	text.Position = UDim2.fromOffset(45, 0)
+	local function current(): number
+		local m = matchState.nextMap or matchState.map
+		return if type(m) == "number" and maps[m] then m else 1
+	end
+	local function step(d: number)
+		local k = (current() - 1 + d) % #maps + 1
+		Action:FireServer("map", k)
+	end
+	prev.Activated:Connect(function()
+		step(-1)
+	end)
+	nxt.Activated:Connect(function()
+		step(1)
+	end)
+	local acc = 0
+	RunService.RenderStepped:Connect(function(dt: number)
+		acc += dt
+		if acc < 0.2 then
+			return
+		end
+		acc = 0
+		local ph = matchState.phase
+		local show = #maps > 1 and (ph == "waiting" or ph == "germination" or ph == "ended")
+		box.Visible = show
+		if not show then
+			return
+		end
+		local isHost = myId ~= nil and matchState.hostId == myId
+		local studio = RunService:IsStudio()
+		prev.Visible = isHost or studio
+		nxt.Visible = isHost or studio
+		local k = current()
+		local playing = if type(matchState.map) == "number" and maps[matchState.map] then maps[matchState.map].name else maps[1].name
+		local pick = string.upper(maps[k].name)
+		text.Text = if ph == "ended" and matchState.nextMap and matchState.nextMap ~= matchState.map
+			then string.format('NEXT MAP  <font color="#%s">%s</font>', GOLD:ToHex(), pick)
+			elseif isHost or studio then string.format('MAP  <font color="#%s">%s</font>  <font color="#%s">(HOST PICKS)</font>', GOLD:ToHex(), pick, MUTED:ToHex())
+			else string.format('MAP  <font color="#%s">%s</font>', GOLD:ToHex(), string.upper(playing))
+	end)
+end
+
 local function updateBanner()
 	local ph = matchState.phase
 	local left = math.max(0, (matchState.timeLeft or 0) - (os.clock() - matchStamp))
@@ -1286,7 +1345,7 @@ do
 	type Option = { text: string, color: Color3, run: (b: TextButton) -> boolean? }
 	local function options(t: number): { Option }
 		local list: { Option } = {}
-		table.insert(list, {
+		if t ~= 0 then table.insert(list, {
 			text = "INFO",
 			color = ACCENT,
 			run = function()
@@ -1294,11 +1353,33 @@ do
 				localPlayer:SetAttribute("SporefallSelectedAt", os.clock())
 				return true
 			end,
-		})
+		}) end
 		if myId == nil or t == myId then
 			return list
 		end
 		local playing = matchState.phase == "playing"
+		-- Naval invasion: always offered on a rival colony (the map finds its
+		-- nearest coast), and on coastal wilderness.
+		if not allies[t] and (t ~= 0 or localPlayer:GetAttribute("SporefallRadialCoastal") == true) then
+			table.insert(list, {
+				text = "NAVAL\nINVASION",
+				color = ACCENT,
+				run = function()
+					if not playing then
+						return false
+					end
+					localPlayer:SetAttribute("SporefallNavalTile", localPlayer:GetAttribute("SporefallRadialTile"))
+					localPlayer:SetAttribute("SporefallNavalAt", os.clock())
+					return true
+				end,
+			})
+		end
+		if t == 0 then
+			table.insert(list, { text = "CLOSE", color = MUTED, run = function()
+				return true
+			end })
+			return list
+		end
 		if allies[t] then
 			table.insert(list, {
 				text = "BETRAY",
@@ -1401,7 +1482,9 @@ do
 		end
 		uiScale.Scale = if #scales > 0 then scales[1].Scale else 1
 		radial.Position = UDim2.fromOffset(x, y)
-		center.Text = string.format('<font color="#%s">%s</font>', colorOf(t):ToHex(), string.upper(nameOf(t)))
+		center.Text = if t == 0
+			then string.format('<font color="#%s">WILDERNESS</font>', MUTED:ToHex())
+			else string.format('<font color="#%s">%s</font>', colorOf(t):ToHex(), string.upper(nameOf(t)))
 		local list = options(t)
 		local n = #list
 		for k, opt in list do

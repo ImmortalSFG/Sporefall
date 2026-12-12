@@ -352,21 +352,33 @@ local function maybeBuild(self: BotsState, b: Bot, p: any)
 	end
 end
 
--- Blocked on land (or an island): ship spores to a nearby coast from a dock.
+-- Blocked on land (or an island): ship spores to a nearby coast (no dock needed).
 local function maybeRaft(self: BotsState, b: Bot, p: any)
 	local sim = self.sim
 	if sim:raftCount(b.id) > 0 then
 		return
 	end
-	local dock = -1
+	-- Aim around an own coastal tile: a dock if there is one, else the last coast seen.
+	local dock = b.coast
 	for _, g in p.growths do
 		if g.kind == "dock" then
 			dock = g.tile
 			break
 		end
 	end
-	if dock < 0 then
-		return
+	if dock < 0 or sim:ownerAt(dock) ~= b.id then
+		dock = -1
+		for _ = 1, 12 do
+			local i = sim:randomTileOf(b.id)
+			if i >= 0 and sim:isCoastal(i) then
+				b.coast = i
+				dock = i
+				break
+			end
+		end
+		if dock < 0 then
+			return
+		end
 	end
 	local w, h = sim.width, sim.height
 	local dx0, dy0 = dock % w, dock // w

@@ -167,6 +167,7 @@ local Config = {
 	MaxRaftsPerPlayer = 3,
 	RaftMaxSearch = 80000, -- A* node cap for a raft path (~2 us per node: Brittany to Japan is ~55k)
 	BotRaftMaxSearch = 16000, -- smaller cap for wild colonies' rafts (they only aim nearby)
+	RaftLaunchCandidates = 1, -- rafts need no dock: they leave from your coastal tile (on the same water) nearest the landing spot
 	SeaPathWeight = 1.5, -- A* heuristic weight (>1: much faster, paths a little longer than shortest)
 	TradeIntervalTicks = 100, -- each dock may launch a Drift Pod this often (10 s at 1x)
 	TradeSpeed = 2, -- tiles per tick
@@ -235,6 +236,19 @@ local Config = {
 	BotShipChance = 0.15, -- each think, a wild colony with a dock and spare nutrients may build a ship
 
 	MaxPlayers = 250, -- ids 1..250; 0 = neutral land, 255 = water
+	MaxPlayers = 250, -- ids 1..250; 0 = neutral land, 253 = void map edge, 254 = withered, 255 = water
+
+	-- Maps the host can pick before a match (module names in Shared, made by
+	-- tools/make_worldmap.py; continent maps: --region NAME). First = default.
+	Maps = {
+		{ module = "WorldMap", name = "World" },
+		{ module = "MapEurope", name = "Europe" },
+		{ module = "MapNorthAmerica", name = "North America" },
+		{ module = "MapSouthAmerica", name = "South America" },
+		{ module = "MapAfrica", name = "Africa" },
+		{ module = "MapAsia", name = "Asia" },
+		{ module = "MapOceania", name = "Oceania" },
+	},
 
 	-- Phase 5: match flow and Symbiosis pacts
 	GerminationSeconds = 30, -- spawn-picking phase at the start of each match (the map is frozen)
