@@ -452,3 +452,43 @@ Kept out of the big files: sim code in `src/shared/Fleet.luau` and `src/shared/H
 - Remotes: `Ships`, `Shots`, `Hyphae`, `Alert`, `Emote`, `Mode` (see the header of ExtrasServer.luau).
   Actions: `recall`, `aid`, `emote`, `chat`, `ship`, `fleet`, `mode`.
 - Tests: `luau tests/extras_test.luau` (42 checks, incl. 6 minutes of 40 bots with ships at ~0.6 ms/tick).
+
+## Phase 6: Territory skins and border effects
+
+Cosmetic only (sold for Robux, zero gameplay effect). A **skin** paints a pattern or a big
+pixel-art picture across your colony's whole interior; a **border effect** recolours its edge
+tiles. Borders stay visible under every skin, the terrain still shows faintly through, and every
+colony's skin is visible to everyone. Wild colonies always stay plain.
+
+- **Catalog** (`src/shared/Skins.luau`, pure, original art): 12 skins. 8 tiling patterns: Spore
+  Stripes (free), Checkercap, Polka Spores, Hex Mycelium, Tidefungus (waves), Lichen Camo, Night
+  Bloom (stars), Zigzag Gills. 4 pictures (16 x 16 palette strings, each pixel 6 x 6 tiles, so one
+  picture is 96 x 96 tiles): Grinning Cap, Spore Skull, Big Heart, Fungal Crown. 4 border
+  effects: Dashed Edge (free), Thick Rind (2 tiles), Pulse Glow and Rainbow Edge (both animated).
+  Everything is laid out in world tile coordinates, so a colony's tiles line up into one big
+  picture and every client draws the same thing. Palette letters `c d l` follow the colony's
+  own colour (colony / dark / light); the rest are fixed colours.
+  `Skins.color(skin, x, y, baseRGB, colonyRGB)` and `Skins.border(effect, x, y, t, baseRGB, colonyRGB)`.
+- **Map** (`MapView` `paint()`): one hook. For a colony listed in `MapBridge.skinOf` /
+  `MapBridge.effectOf` it calls `MapBridge.paintCosmetic` (set by `Cosmetics.client.luau`). When a
+  colony's skin or effect changes, all its tiles are repainted once. Animated / thick borders are
+  refreshed by a row sweep (about 31 rows a frame, the whole map ~4 times a second; every ~3 s
+  if only Thick Rind is in use) that repaints only those colonies' border tiles, and it does
+  nothing while no colony uses one. MapView also shares `MapBridge.ownerBuf` and `markDirty`.
+- **Locker / shop** (`src/client/Cosmetics.client.luau`): the COSMETICS button (its own row in the
+  right column) opens a panel with SKINS / BORDER EFFECTS tabs and a live preview of each item
+  in your colony colour, plus PLAIN cards to unequip. EQUIP, or BUY R$ (real price fetched from
+  the pass / product once its id is set).
+- **Server** (`src/server/CosmeticsServer.luau`, called from a few lines in GameServer): owns the
+  locker, checks ownership, saves owned items and the equipped pair in the `SporefallCosmetics`
+  DataStore (`{ owned = { ids }, skin, effect }` per user id, every call in pcall), and sends every
+  colony's equipped pair to all clients (remote `Cosmetics`: `"map"`, `"you"`; client sends
+  `"hello"`, `"equip"`, `"buy"`). Developer products go through GameServer's one ProcessReceipt.
+- **Selling them**: `Config.Skins.Items[id] = { pass = 0, product = 0 }`. Create either a game pass
+  (permanent, checked with UserOwnsGamePassAsync) or a developer product (one-time unlock saved in
+  the DataStore) per item and paste its id. In Studio everything is owned. While
+  `Config.Skins.FreeWhenUnset = true`, an item whose ids are both 0 counts as owned in live games
+  too: set it to false once the real ids are in. Turn on **Enable Studio Access to API Services**
+  to test saving in Studio.
+- Test: `luau tests/skins_test.luau` (catalog, every skin over a 200 x 120 patch, picture scaling,
+  effects over time, and speed: ~0.2 us per skinned tile).

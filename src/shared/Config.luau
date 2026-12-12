@@ -303,6 +303,36 @@ local Config = {
 		PrivateOnly = false, -- true = only in private servers
 	},
 
+	-- Phase 6: territory skins and border effects (cosmetic only, no gameplay
+	-- effect; catalog in src/shared/Skins.luau). Each item can be sold as a game
+	-- pass (pass) or a one-time developer product (product, saved in the
+	-- SporefallCosmetics DataStore). Fill in the Robux ids once they exist.
+	-- In Studio everything is owned; FreeWhenUnset = an item whose ids are both
+	-- 0 counts as owned in live games too (turn off once the real ids are in).
+	Skins = {
+		Enabled = true,
+		FreeWhenUnset = true,
+		BotsPlain = true, -- wild colonies never wear skins
+		Items = {
+			stripes = { pass = 0, product = 0 },
+			checker = { pass = 0, product = 0 },
+			polka = { pass = 0, product = 0 },
+			hexnet = { pass = 0, product = 0 },
+			waves = { pass = 0, product = 0 },
+			camo = { pass = 0, product = 0 },
+			stars = { pass = 0, product = 0 },
+			zigzag = { pass = 0, product = 0 },
+			grin = { pass = 0, product = 0 },
+			skull = { pass = 0, product = 0 },
+			heart = { pass = 0, product = 0 },
+			crown = { pass = 0, product = 0 },
+			dashed = { pass = 0, product = 0 },
+			thick = { pass = 0, product = 0 },
+			glow = { pass = 0, product = 0 },
+			rainbow = { pass = 0, product = 0 },
+		},
+	},
+
 	-- HUD (R, G, B in 0..255)
 	UiPanelColor = { 6, 10, 32 },
 	UiPanelTransparency = 0.1,

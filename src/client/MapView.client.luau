@@ -416,7 +416,11 @@ local function ownerAt(i: number): number
 	return buffer.readu8(owner, i)
 end
 
-local function paint(i: number)
+-- Phase 6 skins: B.paintCosmetic (set by Cosmetics.client.luau) recolours
+-- tiles of colonies listed in B.skinOf / B.effectOf (see MapBridge.luau).
+local paint = (function()
+local B = require(Shared:WaitForChild("MapBridge")) :: any
+return function(i: number)
 	local o = buffer.readu8(owner, i)
 	local p = i * 4
 	if o == WATER or o == NEUTRAL then
@@ -438,8 +442,18 @@ local function paint(i: number)
 	local right = buffer.readu8(owner, if x == w - 1 then i - w + 1 else i + 1)
 	local up = if i >= w then buffer.readu8(owner, i - w) else o
 	local down = if i + w < tileCount then buffer.readu8(owner, i + w) else o
-	local a = if left ~= o or right ~= o or up ~= o or down ~= o then BORDER_BLEND else INTERIOR_BLEND
+	local edge = left ~= o or right ~= o or up ~= o or down ~= o
+	local a = if edge then BORDER_BLEND else INTERIOR_BLEND
 	local br, bg, bb = buffer.readu8(basePx, p), buffer.readu8(basePx, p + 1), buffer.readu8(basePx, p + 2)
+	local hook = B.paintCosmetic
+	if hook and (B.skinOf[o] or B.effectOf[o]) then
+		buffer.writeu32(
+			pixels,
+			p,
+			pack(hook(o, i, edge, a, br, bg, bb, buffer.readu8(colR, o), buffer.readu8(colG, o), buffer.readu8(colB, o)))
+		)
+		return
+	end
 	buffer.writeu32(
 		pixels,
 		p,
@@ -450,6 +464,7 @@ local function paint(i: number)
 		)
 	)
 end
+end)()
 
 for i = 0, tileCount - 1 do
 	paint(i)
@@ -4041,6 +4056,8 @@ end)()
 	end
 	bridge.mouseTile = tileUnderMouse
 	bridge.ownerAt = ownerAt
+	bridge.ownerBuf = owner -- Phase 6 skins: the live owner grid (u8 per tile, read only)
+	bridge.markDirty = markDirty -- Phase 6 skins: repaint tile i next frame
 	bridge.myId = function(): number?
 		return myId
 	end

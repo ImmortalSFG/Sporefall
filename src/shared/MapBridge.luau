@@ -14,4 +14,12 @@
 --   share() -> number          the send share picked on the HUD (0..1)
 --   colorOf(id) -> Color3      a colony's map colour
 --   toast(text, color?)        MapView's short message line
+-- Phase 6 skins (MapView sets the first two; Cosmetics.client.luau the rest):
+--   ownerBuf: buffer           MapView's live owner grid (u8 per tile), read only
+--   markDirty(i)               repaint tile i next frame
+--   skinOf: { [id]: string }   equipped skin id per colony (Skins.luau)
+--   effectOf: { [id]: string } equipped border effect id per colony
+--   paintCosmetic(o, i, edge, blend, br, bg, bb, cr, cg, cb) -> r, g, b
+--                              MapView's paint() calls it for tiles of colonies in
+--                              skinOf / effectOf (base terrain + colony colour in)
 return {}
