@@ -1286,7 +1286,7 @@ do
 	type Option = { text: string, color: Color3, run: (b: TextButton) -> boolean? }
 	local function options(t: number): { Option }
 		local list: { Option } = {}
-		table.insert(list, {
+		if t ~= 0 then table.insert(list, {
 			text = "INFO",
 			color = ACCENT,
 			run = function()
@@ -1294,11 +1294,33 @@ do
 				localPlayer:SetAttribute("SporefallSelectedAt", os.clock())
 				return true
 			end,
-		})
+		}) end
 		if myId == nil or t == myId then
 			return list
 		end
 		local playing = matchState.phase == "playing"
+		-- Naval invasion: always offered on a rival colony (the map finds its
+		-- nearest coast), and on coastal wilderness.
+		if not allies[t] and (t ~= 0 or localPlayer:GetAttribute("SporefallRadialCoastal") == true) then
+			table.insert(list, {
+				text = "NAVAL\nINVASION",
+				color = ACCENT,
+				run = function()
+					if not playing then
+						return false
+					end
+					localPlayer:SetAttribute("SporefallNavalTile", localPlayer:GetAttribute("SporefallRadialTile"))
+					localPlayer:SetAttribute("SporefallNavalAt", os.clock())
+					return true
+				end,
+			})
+		end
+		if t == 0 then
+			table.insert(list, { text = "CLOSE", color = MUTED, run = function()
+				return true
+			end })
+			return list
+		end
 		if allies[t] then
 			table.insert(list, {
 				text = "BETRAY",
@@ -1401,7 +1423,9 @@ do
 		end
 		uiScale.Scale = if #scales > 0 then scales[1].Scale else 1
 		radial.Position = UDim2.fromOffset(x, y)
-		center.Text = string.format('<font color="#%s">%s</font>', colorOf(t):ToHex(), string.upper(nameOf(t)))
+		center.Text = if t == 0
+			then string.format('<font color="#%s">WILDERNESS</font>', MUTED:ToHex())
+			else string.format('<font color="#%s">%s</font>', colorOf(t):ToHex(), string.upper(nameOf(t)))
 		local list = options(t)
 		local n = #list
 		for k, opt in list do

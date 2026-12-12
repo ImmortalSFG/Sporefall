@@ -159,6 +159,7 @@ local Config = {
 	MaxRaftsPerPlayer = 3,
 	RaftMaxSearch = 80000, -- A* node cap for a raft path (~2 us per node: Brittany to Japan is ~55k)
 	BotRaftMaxSearch = 16000, -- smaller cap for wild colonies' rafts (they only aim nearby)
+	RaftLaunchCandidates = 1, -- rafts need no dock: they leave from your coastal tile (on the same water) nearest the landing spot
 	SeaPathWeight = 1.5, -- A* heuristic weight (>1: much faster, paths a little longer than shortest)
 	TradeIntervalTicks = 100, -- each dock may launch a Drift Pod this often (10 s at 1x)
 	TradeSpeed = 2, -- tiles per tick

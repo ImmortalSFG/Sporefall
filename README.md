@@ -43,14 +43,22 @@ the more land you hold.
   - **Chitin Wall** (800, max 5): your tiles within 10 tiles cost an attacker
     `1 + 0.4 * level` times more (on top of terrain defense, total capped at
     `MaxDefenseMul`) and the attacking wave crosses them `1 + 0.2 * level` times slower.
-  - **Spore Dock** (1000, max 3): only on a coastal land tile. Lets you send rafts and
-    launches Drift Pods (trade).
+  - **Spore Dock** (1000, max 3): only on a coastal land tile (sea, lake or river
+    bank). Launches Drift Pods (trade). Rafts do not need one.
   - When a tile with a growth is taken, the growth goes to the taker one level lower
     and is destroyed at level 0. Docks never drop below level 1, so taking a dock
     gets you the dock. A colony that leaves loses its growths.
+- **Map**: 1000 x 460 square tiles from 84 N to 81.6 S, so Antarctica (unclaimed, no
+  colony) is in. Major rivers (Natural Earth scalerank 1-4: Amazon, Nile, Mississippi,
+  Rhine, Danube, Volga, Yangtze, ...) are one-tile water lines, drawn deeper blue.
+  Rivers are water: land attacks cannot cross them, rafts can (they sail up and down
+  rivers to the sea), and docks fit on their banks. A spawn only claims land it can
+  reach over land, so spawning on a river bank stays on that bank.
 - **Rafts**: send a share of your spores by sea to any land tile that is not yours
-  and touches water. The raft leaves from whichever of your docks is nearest by sea
-  (A* over water tiles, 8 neighbours, wraps east-west), moves `RaftSpeed` tiles per
+  and touches water (left click across water, or NAVAL INVASION in the right-click
+  menu; right click works on wild coasts too). No dock needed: the raft leaves from
+  your coastal tile on the same water that is closest to the landing spot
+  (`RaftLaunchCandidates` = 1; A* over water tiles, 8 neighbours, wraps east-west), moves `RaftSpeed` tiles per
   tick, then lands: it takes the landing tile (neutral cost, or enemy cost incl.
   walls; too few spores and the raft is lost) and keeps spreading from that
   beachhead as a normal attack. At most `MaxRaftsPerPlayer` at sea per colony.
@@ -70,7 +78,7 @@ default.project.json            Rojo project
 src/shared/Config.luau          tuning knobs + colours       -> ReplicatedStorage.Shared.Config
 src/shared/Sim.luau             pure deterministic simulation -> ReplicatedStorage.Shared.Sim
 src/shared/Bots.luau            wild colony AI (pure, uses Sim) -> ReplicatedStorage.Shared.Bots
-src/shared/WorldMap.luau        generated land/water grid (1000x400) -> ReplicatedStorage.Shared.WorldMap
+src/shared/WorldMap.luau        generated land/water grid (1000x460) -> ReplicatedStorage.Shared.WorldMap
 src/server/GameServer.server.luau   authoritative server loop  -> ServerScriptService.Server.GameServer
 src/client/MapView.client.luau      map rendering, input, HUD  -> StarterPlayerScripts.Client.MapView
 tools/make_worldmap.py          regenerates WorldMap.luau
@@ -106,7 +114,7 @@ Then do step 4 above and Play.
 
 ```
 pip install global-land-mask numpy pillow tifffile imagecodecs pyshp shapely
-python tools/make_worldmap.py 1000 400              # the shipped map (1000 x 400, ~120k land tiles, 183 countries)
+python tools/make_worldmap.py 1000 460              # the shipped map (1000 x 460, ~138k land tiles, 183 countries, rivers, Antarctica)
 python tools/make_worldmap.py 600 240               # custom size (EditableImage max is 1024 per side)
 python tools/make_worldmap.py --preview /tmp/prev   # also write colors.png / terrain.png
 ```
@@ -130,7 +138,7 @@ luau tests/sim_test.luau
 `luau` CLI. Time-based checks are written in seconds (ticks = seconds / `TickSeconds`).
 The test also runs 40 wild colonies for 2 minutes and prints a
 balance summary and the average tick time (must stay under 10 ms; ~0.3-1 ms on the
-1000 x 400 map), checks the regrowth curve against `OptimalFill`, that a wave on flat
+1000 x 460 map), checks the regrowth curve against `OptimalFill`, that a wave on flat
 land stays a solid round band, one-bot-per-country names, the names map, the RLE
 snapshot round-trip, growths (build, upgrade,
 refusals, capture), walls slowing a front, a raft from Brittany to New York,
@@ -142,7 +150,7 @@ trade for determinism and tick time.
 | Input | Action |
 |---|---|
 | Left click land | Plant your colony (first click), then spread into the clicked land. Clicking a pocket you fully surround annexes it at once |
-| 1 / 2 / 3 / 4 / 5 | Place Fruiting Body / Chitin Wall / Spore Dock / Blight Pit / Spore Net (Shift keeps placing, Esc or right click cancels) |
+| 1 / 2 / 3 / 4 / 5 | Place Fruiting Body / Chitin Wall / Spore Dock / Blight Pit / Spore Net (placement stays on so several can build at once; Esc, right click or the same key stops) |
 | 6 / 7 / 8 / 9 or the bottom buttons | Pick how many of your spores to send (10 / 25 / 50 / 100 %) |
 | Z / X / C | Aim Wither Pod / Great Wither / Spore Burst |
 | W A S D or arrow keys | Move the camera |
@@ -160,7 +168,7 @@ trade for determinism and tick time.
 
 ## Tuning (src/shared/Config.luau)
 
-- `TickSeconds` – sim step (0.1 = 10 ticks/s). Every per-tick number below is tuned for 10 ticks/s on the 1000 x 400 map
+- `TickSeconds` – sim step (0.1 = 10 ticks/s). Every per-tick number below is tuned for 10 ticks/s on the 1000 x 460 map
 - `StartSpores`, `SpawnRadius` – starting state
 - `BaseSporeCap`, `SporeCapPerTile` – max spores; more land, bigger cap
 - `RegrowthRate`, `RegrowthPeakFill`, `RegrowthLowWidth`, `RegrowthFloor`, `MinRegrowth` – regrowth curve: peak per tick (share of the cap; 0.0022 = 2.2%/s), the fill where it peaks, the width of the falloff below it, the share of the peak with an empty pool, and the minimum per tick
