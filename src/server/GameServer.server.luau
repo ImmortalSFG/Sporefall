@@ -16,6 +16,7 @@ local Match = require(Shared:WaitForChild("Match"))
 local Flags = require(Shared:WaitForChild("Flags"))
 local WorldEvents = require(Shared:WaitForChild("WorldEvents"))
 local Extras = require(script.Parent:WaitForChild("ExtrasServer")) -- recall, aid, emotes, teams, ships, hyphae
+local Cosmetics = require(script.Parent:WaitForChild("CosmeticsServer")) -- Phase 6: territory skins (cosmetic only)
 local MarketplaceService = game:GetService("MarketplaceService")
 local DataStoreService = game:GetService("DataStoreService")
 
@@ -220,6 +221,7 @@ end
 local function broadcastNames()
 	Names:FireAllClients(namesMap())
 	FlagsEvent:FireAllClients(flagsMap())
+	Cosmetics.broadcast() -- Phase 6: colony ids may have changed
 end
 
 local idOf: { [Player]: number } = {}
@@ -456,6 +458,7 @@ local function onJoin(plr: Player)
 	Growths:FireClient(plr, sim:growthsSnapshot())
 	FlagsEvent:FireClient(plr, flagsMap())
 	Extras.playerJoined(plr)
+	Cosmetics.playerJoined(plr)
 	if phase == "waiting" then
 		phase = "germination"
 		phaseLeft = Config.GerminationSeconds or 30
@@ -472,6 +475,7 @@ Players.PlayerRemoving:Connect(function(plr)
 		table.remove(joinOrder, k)
 	end
 	releaseId(plr)
+	Cosmetics.playerLeft(plr)
 	chosenFlag[plr.UserId] = nil
 	passOwned[plr.UserId] = nil
 	hivefallCredits[plr.UserId] = nil
@@ -575,6 +579,14 @@ Extras.init({
 	allow = allowAction,
 	getBots = function() -- phase 6: difficulty and Sporeships for the wild colonies
 		return bots
+	end,
+})
+-- Phase 6: territory skins and border effects (src/server/CosmeticsServer.luau).
+Cosmetics.init({
+	net = net,
+	idOf = idOf,
+	notice = function(plr: Player, text: string, kind: string)
+		Notice:FireClient(plr, text, kind)
 	end,
 })
 
@@ -795,6 +807,15 @@ MarketplaceService.ProcessReceipt = function(info: any)
 		end
 		grantedReceipts[info.PurchaseId] = true
 		return Enum.ProductPurchaseDecision.PurchaseGranted
+	end
+	-- Phase 6: territory skin / border effect developer products.
+	local cosmetic = Cosmetics.processReceipt(info, plr)
+	if cosmetic ~= nil then
+		if cosmetic then
+			grantedReceipts[info.PurchaseId] = true
+			return Enum.ProductPurchaseDecision.PurchaseGranted
+		end
+		return Enum.ProductPurchaseDecision.NotProcessedYet
 	end
 	return Enum.ProductPurchaseDecision.NotProcessedYet
 end
