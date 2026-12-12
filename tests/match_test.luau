@@ -501,6 +501,30 @@ do
 	check("wilderness retaken", retaken, tostring(sim:ownerAt(target)))
 end
 
+-- 13. Thriving: the green zone pays nutrients, cheaper attacks, tougher land
+do
+	print("-- thriving")
+	local sim = Sim.new(WorldMap, Config, 7)
+	sim:addPlayer(1, "Alice")
+	assert(sim:spawn(1, tileAt(sim, 48.0, 2.5)))
+	local p = sim.players[1]
+	local cap = sim:sporeCap(p)
+	local band = Config.OptimalFill
+	p.spores = cap * (band.low + band.high) / 2
+	check("thriving in the band", sim:isThriving(1))
+	local rich = sim:income(p)
+	p.spores = cap * 0.98
+	check("not thriving when too full", not sim:isThriving(1))
+	local plain = sim:income(p)
+	check(
+		"thriving income bonus",
+		math.abs(rich / plain - (1 + Config.ThriveNutrientBonus)) < 1e-6,
+		string.format("%.3f vs %.3f", rich, plain)
+	)
+	p.spores = cap * 0.05
+	check("not thriving when nearly empty", not sim:isThriving(1))
+end
+
 print(string.format("\n%d passed, %d failed", passed, failed))
 if failed > 0 then
 	error("tests failed")

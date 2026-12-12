@@ -350,21 +350,25 @@ end)
 ----------------------------------------------------------------------------
 -- Incoming Symbiosis requests: a card each with Accept / Decline
 
+-- Top centre, under the banner / colony info: at most two cards side by
+-- side, plus a "+N MORE" note (all of them are in the Symbiosis panel, P).
 local requestHolder = Instance.new("Frame")
 requestHolder.Name = "Requests"
 requestHolder.BackgroundTransparency = 1
-requestHolder.AnchorPoint = Vector2.new(1, 0.5)
-requestHolder.Position = UDim2.new(1, -12, 0.55, 0)
-requestHolder.Size = UDim2.fromOffset(260, 300)
-requestHolder.Parent = gui
-scaled(requestHolder)
+requestHolder.Size = UDim2.fromOffset(560, 0)
+requestHolder.AutomaticSize = Enum.AutomaticSize.Y
+requestHolder.LayoutOrder = 5
+requestHolder.Parent = topStack
 do
 	local l = Instance.new("UIListLayout")
+	l.FillDirection = Enum.FillDirection.Horizontal
+	l.HorizontalAlignment = Enum.HorizontalAlignment.Center
+	l.VerticalAlignment = Enum.VerticalAlignment.Center
 	l.Padding = UDim.new(0, 6)
-	l.VerticalAlignment = Enum.VerticalAlignment.Bottom
 	l.SortOrder = Enum.SortOrder.LayoutOrder
 	l.Parent = requestHolder
 end
+local MAX_REQUEST_CARDS = 2
 
 local function sendPact(id: number, op: number)
 	Action:FireServer("pact", id, op)
@@ -372,16 +376,23 @@ end
 
 local function rebuildRequests()
 	for _, c in requestHolder:GetChildren() do
-		if c:IsA("Frame") then
+		if c:IsA("GuiObject") then
 			c:Destroy()
 		end
 	end
+	if #incoming > MAX_REQUEST_CARDS then
+		local more = label("More", requestHolder, 12, ACCENT)
+		more.Size = UDim2.fromOffset(40, 62)
+		more.TextWrapped = true
+		more.LayoutOrder = 99
+		more.Text = string.format("+%d\n(P)", #incoming - MAX_REQUEST_CARDS)
+	end
 	for k, from in incoming do
-		if k > 4 then
+		if k > MAX_REQUEST_CARDS then
 			break
 		end
 		local card = panel("Request", requestHolder)
-		card.Size = UDim2.fromOffset(260, 62)
+		card.Size = UDim2.fromOffset(250, 62)
 		card.LayoutOrder = k
 		local t = label("Text", card, 13, TEXT)
 		t.Position = UDim2.fromOffset(10, 6)
@@ -391,13 +402,13 @@ local function rebuildRequests()
 		t.Text = string.format('<font color="#%s">%s</font> ASKS FOR SYMBIOSIS', colorOf(from):ToHex(), string.upper(nameOf(from)))
 		local yes = button("Accept", card, "ACCEPT", GOOD)
 		yes.Position = UDim2.fromOffset(10, 30)
-		yes.Size = UDim2.fromOffset(115, 24)
+		yes.Size = UDim2.fromOffset(110, 24)
 		yes.Activated:Connect(function()
 			sendPact(from, 1)
 		end)
 		local no = button("Decline", card, "DECLINE", DANGER)
-		no.Position = UDim2.fromOffset(135, 30)
-		no.Size = UDim2.fromOffset(115, 24)
+		no.Position = UDim2.fromOffset(130, 30)
+		no.Size = UDim2.fromOffset(110, 24)
 		no.Activated:Connect(function()
 			sendPact(from, 2)
 		end)
@@ -812,7 +823,6 @@ local function placeLeft()
 		pactPanel.LayoutOrder = 3
 		pactPanel.Size = UDim2.fromOffset(320, 420)
 		pactPanel.Parent = stack
-		requestHolder.Parent = g
 	end
 	local g = hud :: ScreenGui
 	local k = if #scales > 0 then scales[1].Scale else 1
@@ -830,15 +840,6 @@ local function placeLeft()
 		local room = (limit - stack.AbsolutePosition.Y - others - 8) / k
 		pactPanel.Size = UDim2.fromOffset(320, math.clamp(room, 160, 420))
 	end
-	-- Requests: right edge, between the leaderboard and the weapons panel.
-	local right = g:FindFirstChild("RightColumn") :: GuiObject?
-	local weapons = g:FindFirstChild("Weapons") :: GuiObject?
-	local top = if right then right.AbsolutePosition.Y + right.AbsoluteSize.Y + 12 else 300
-	local bottom = if weapons and weapons.Visible then weapons.AbsolutePosition.Y - 12 else limit
-	requestHolder.AnchorPoint = Vector2.new(1, 1)
-	requestHolder.Position = UDim2.new(1, -12, 0, bottom)
-	requestHolder.Size = UDim2.fromOffset(260, math.max(0, (bottom - top) / k))
-	requestHolder.ClipsDescendants = true
 end
 
 ----------------------------------------------------------------------------

@@ -18,6 +18,11 @@ local Config = {
 	RegrowthLowWidth = 0.31, -- Gaussian width of the falloff below the peak
 	MinRegrowth = 0.5,
 	OptimalFill = { low = 0.32, high = 0.6 }, -- recomputed from the curve at the bottom of this file
+	-- Thriving (spore pool inside OptimalFill, the green zone): real perks on
+	-- top of the peak regrowth there.
+	ThriveNutrientBonus = 0.3, -- +30% nutrients from land
+	ThriveAttackDiscount = 0.1, -- your attacks cost 10% fewer spores per tile
+	ThriveDefenseBonus = 0.15, -- your land costs attackers 15% more spores
 
 	-- Spreading (attacks)
 	NeutralTileCost = 2, -- spores spent per neutral tile taken
@@ -274,7 +279,7 @@ local Config = {
 
 	-- HUD (R, G, B in 0..255)
 	UiPanelColor = { 6, 10, 32 },
-	UiPanelTransparency = 0.25,
+	UiPanelTransparency = 0.1,
 	UiAccentColor = { 0, 240, 255 }, -- neon cyan strokes, selected buttons, title
 	UiTextColor = { 220, 250, 255 },
 	UiTextStrokeColor = { 0, 60, 160 }, -- deep blue "glow" behind text

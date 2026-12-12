@@ -391,3 +391,12 @@ Kept out of the big files: sim code in `src/shared/Fleet.luau` and `src/shared/H
 - Remotes: `Ships`, `Shots`, `Hyphae`, `Alert`, `Emote`, `Mode` (see the header of ExtrasServer.luau).
   Actions: `recall`, `aid`, `emote`, `chat`, `ship`, `fleet`, `mode`.
 - Tests: `luau tests/extras_test.luau` (42 checks, incl. 6 minutes of 40 bots with ships at ~0.6 ms/tick).
+## Thriving (green zone bonus)
+
+When your spore pool is inside the optimal band (`Config.OptimalFill`, the green zone on the spore bar), your colony is **Thriving**:
+- Regrowth runs at its peak.
+- Land nutrients go up by `ThriveNutrientBonus` (+30%).
+- Your attacks and naval landings cost `ThriveAttackDiscount` fewer spores per tile (-10%).
+- Your land costs attackers `ThriveDefenseBonus` more (+15%).
+
+The band glows and reads THRIVING, and the hint line lists the perks. This is `Sim.isThriving`.
