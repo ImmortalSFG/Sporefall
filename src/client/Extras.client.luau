@@ -624,6 +624,18 @@ do
 	holder.Position = UDim2.new(0, 12, 0.47, 0)
 	holder.Size = UDim2.fromOffset(460, 10)
 	holder.Parent = gui
+	-- Join MapView's LeftStack (below the colony panel, the SYMBIOSIS / FLAG
+	-- buttons and the Symbiosis panel) so nothing on the left overlaps.
+	task.spawn(function()
+		local mapGui = playerGui:WaitForChild("SporefallGui", 30)
+		local stack = mapGui and mapGui:WaitForChild("LeftStack", 30)
+		if stack then
+			holder.Size = UDim2.fromOffset(460, 0)
+			holder.AutomaticSize = Enum.AutomaticSize.Y
+			holder.LayoutOrder = 4
+			holder.Parent = stack
+		end
+	end)
 	local panel = Instance.new("Frame")
 	panel.Name = "Actions"
 	panel.Position = UDim2.fromOffset(0, 0)
