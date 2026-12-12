@@ -485,3 +485,16 @@ A free, random world event in the world-events system (`src/shared/WorldEvents.l
   down and shows how much of YOUR land is frozen (`myFrozen` in the WorldEvent state).
 - `GameServer` converts `frostLeft`, `frostDuration` and `frostElapsed` to real seconds like the
   other world-event times; the client moves the band smoothly between updates.
+## Phase 6: smarter wild colonies and difficulty
+
+Code: `src/shared/Bots.luau` (tested by `luau tests/bots_test.luau`), knobs in `Config.BotDifficulties`.
+
+- **Difficulty** (host picks before the match in the ACTIONS panel: WILD COLONIES button; everyone sees it):
+  - **Easy**: the old wild colonies. Spread, build, rafts and a couple of basic Sporeships; no weapons.
+  - **Normal** (default): one Blight Pit when big, Wither Pods now and then, a Spore Net when threatened, smart naval invasions, up to 2 Sporeships, Hyphal Nodes.
+  - **Hard**: faster thinking and reactions, up to 2 pits / 2 nets / 4 ships, launches more often, ships retreat to heal.
+  - **Brutal**: fastest, up to 3 pits / 3 nets / 6 ships, launches whenever ready, and +15% regrowth and land income (the only difficulty with a bonus).
+- **Weapons**: bots target the strongest rival nearby, whoever is attacking them, dense enemy growth clusters, and anyone holding `BotLeaderAlarmShare` (45%) of the land becomes everyone's target. They never hit their own land, allies or shielded colonies, and keep a spore/nutrient reserve.
+- **Naval**: invasions pick weakly defended rival coasts, with a cooldown and a cap on rafts in flight.
+- **Sporeships**: built at docks when coastal and rich; they hunt enemy ships and rafts, steal pods, shell coastal growths and go home to heal when damaged (`Fleet.retreat`).
+- Headless 10-minute run (40 bots): Easy 0 launches, Normal 4, Brutal 12; about 1 ms per tick.

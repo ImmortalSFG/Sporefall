@@ -52,6 +52,7 @@ export type FleetState = typeof(setmetatable(
 		blastList: any,
 		blastSeen: number,
 		events: { { to: number, text: string, kind: string } },
+		botsManaged: boolean?, -- Bots.setFleet: the bots build and steer their own ships
 	},
 	Fleet
 ))
@@ -268,8 +269,9 @@ local function sail(self: FleetState, s: Ship, to: number, maxNodes: number?): b
 end
 
 -- Player id sends its ship `shipId` to guard water tile `to`. Returns true
--- if the ship can get there.
-function Fleet.order(self: FleetState, id: number, shipId: number, to: number): boolean
+-- if the ship can get there. maxNodes (optional) caps the path search
+-- (default ShipPathMaxSearch); wild colonies pass a small one.
+function Fleet.order(self: FleetState, id: number, shipId: number, to: number, maxNodes: number?): boolean
 	local sim = self.sim
 	if type(to) ~= "number" or to % 1 ~= 0 or to < 0 or to >= sim.width * sim.height then
 		return false
@@ -289,7 +291,7 @@ function Fleet.order(self: FleetState, id: number, shipId: number, to: number): 
 	if sim:seaComponentAt(to) ~= sim:seaComponentAt(shipTile(s)) then
 		return false -- another sea
 	end
-	if not sail(self, s, to) then
+	if not sail(self, s, to, maxNodes) then
 		return false
 	end
 	s.patrol = to
@@ -341,6 +343,27 @@ local function homeDock(self: FleetState, s: Ship): (number?, number?)
 		end
 	end
 	return best, bestWater
+end
+
+-- Player id sends its ship `shipId` home to the nearest own dock on the
+-- same water to heal (as a ship does by itself below retreatShare). Returns
+-- true if it is on its way (or already repairing).
+function Fleet.retreat(self: FleetState, id: number, shipId: number): boolean
+	local s = shipById(self, shipId)
+	if not s or s.owner ~= id or s.hp <= 0 then
+		return false
+	end
+	if s.state == "repair" then
+		return true
+	end
+	local dock, water = homeDock(self, s)
+	if dock and water and sail(self, s, water) then
+		s.state = "repair"
+		s.dock = dock
+		s.huntId = nil
+		return true
+	end
+	return false
 end
 
 local function sink(self: FleetState, s: Ship, by: number?)
@@ -673,7 +696,7 @@ local function stepBots(self: FleetState)
 	local sim = self.sim
 	local every = (self.config.BotThinkTicks or 20) * 5
 	local chance = self.config.BotShipChance or 0
-	if chance <= 0 then
+	if chance <= 0 or self.botsManaged then
 		return
 	end
 	for id, p in sim.players do
