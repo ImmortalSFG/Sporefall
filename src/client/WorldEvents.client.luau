@@ -200,6 +200,38 @@ buttonSub.Size = UDim2.new(1, 0, 0, 14)
 buttonSub.Position = UDim2.new(0, 0, 0, 72)
 buttonSub.Text = "ROBUX"
 
+-- Layout: the warning banner joins the match UI's top-centre stack (under
+-- the phase banner and colony info, above pact requests) and the Hivefall
+-- button gets its own row in the map HUD's right column (under the
+-- leaderboard), so neither overlaps other panels.
+task.spawn(function()
+	local mg = playerGui:WaitForChild("SporefallMatchGui", 30)
+	local stack = mg and mg:WaitForChild("TopStack", 30)
+	if stack then
+		banner.LayoutOrder = 4
+		banner.Parent = stack
+	end
+end)
+task.spawn(function()
+	local hud = playerGui:WaitForChild("SporefallGui", 30)
+	local col = hud and hud:WaitForChild("RightColumn", 30)
+	if col then
+		local row = Instance.new("Frame")
+		row.Name = "HivefallRow"
+		row.BackgroundTransparency = 1
+		row.Size = UDim2.new(1, 0, 0, 92)
+		row.LayoutOrder = 3
+		row.Visible = button.Visible
+		row.Parent = col
+		button.AnchorPoint = Vector2.new(1, 0)
+		button.Position = UDim2.fromScale(1, 0)
+		button.Parent = row
+		button:GetPropertyChangedSignal("Visible"):Connect(function()
+			row.Visible = button.Visible
+		end)
+	end
+end)
+
 local dialog = box(bannerGui, HIVE)
 dialog.AnchorPoint = Vector2.new(0.5, 0.5)
 dialog.Position = UDim2.fromScale(0.5, 0.5)
