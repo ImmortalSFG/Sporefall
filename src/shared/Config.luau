@@ -444,6 +444,19 @@ local Config = {
 		},
 	},
 
+	-- Phase 6: match replays (src/shared/Replay.luau, ReplayView.client.luau).
+	Replay = {
+		Enabled = true,
+		Interval = 4, -- game seconds between owner-grid snapshots (doubles when thinned)
+		KeyEvery = 16, -- every 16th snapshot is a full RLE key; the rest are deltas
+		MaxBytes = 4 * 1024 * 1024, -- snapshot budget; past it every other snapshot is dropped
+		MaxSnapshots = 480,
+		MaxEvents = 1500, -- weapon launches logged per match (other events: up to 2x this)
+		TopCount = 5,
+		ChunkBytes = 180 * 1024, -- per RemoteFunction reply (Roblox remotes cap payloads)
+		GameSecondsPerSecond = 8, -- playback at 1x; the viewer offers 1x / 2x / 4x / 8x
+	},
+
 	-- HUD (R, G, B in 0..255)
 	UiPanelColor = { 6, 10, 32 },
 	UiPanelTransparency = 0.1,
