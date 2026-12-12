@@ -452,3 +452,45 @@ Kept out of the big files: sim code in `src/shared/Fleet.luau` and `src/shared/H
 - Remotes: `Ships`, `Shots`, `Hyphae`, `Alert`, `Emote`, `Mode` (see the header of ExtrasServer.luau).
   Actions: `recall`, `aid`, `emote`, `chat`, `ship`, `fleet`, `mode`.
 - Tests: `luau tests/extras_test.luau` (42 checks, incl. 6 minutes of 40 bots with ships at ~0.6 ms/tick).
+
+## Phase 6: sound and UI juice
+
+All client-side, in `src/client/Sound.client.luau`. Pure helpers live in `src/shared/SoundLogic.luau`
+and every sound id is in `Config.Sounds`.
+
+- **Sound ids**: the defaults are sounds that ship inside the Roblox client (`rbxasset://sounds/...`:
+  `button.wav`, `clickfast.wav`, `electronicpingshort.wav`, `swoosh.wav`, `snap.mp3`, `bass.mp3`,
+  `collide.wav`, `impact_water.mp3`, `Rocket shot.wav`, `Launching rocket.wav`), so nothing needs
+  uploading. To use catalog sounds, replace an `id` with `"rbxassetid://<number>"`. An entry is
+  `{ id, volume, pitch, vary, gap }` (`vary` = random +- pitch spread, `gap` = min seconds between
+  plays) or `{ seq = { {id, pitch, volume?, delay}, ... } }` for layered sounds and the arpeggio stingers.
+- **Events** (all from remotes the game already sends; nothing new on the server):
+  hover / click on every HUD button (`Hover`, `Click`); `Plant` (MapBridge `emit("plant")` from MapView's
+  click handler, plus Stats `spawned` turning true); `AttackSend` (Stats attack list grows or gains spores);
+  `Capture` (tiles grow while attacking a colony, at most every 1.2 s) and `LostGround`; `Build` (a new
+  construction site of yours), `Grown` (your growth finished / upgraded), `CaptureBuilding` (a growth
+  changed owner to you); `WeaponLaunch`, `RaftLaunch`, `ShipLaunch` (a new bomb / raft / ship of yours
+  in the `Bombs` / `Rafts` / `Ships` lists); `ShipHit` (your ship's hp dropped); `Explosion`,
+  `Intercept` (Spore Net), `HivefallImpact` (`Blasts`; quieter when the blast is not on your land);
+  `Incoming` / `AidIn` (Extras `Alert`); `PactRequest`, `PactAccept`, `Betrayal` (an ally lost) from the
+  `Pacts` diffs; `RainWarn`, `RainStart`, `HivefallWarn` (`WorldEvent`); germination `Tick` /
+  `TickFinal` over the last `CountdownFrom` (5) seconds, `Go` when the match starts, `Win` / `Lose`
+  stingers on the result (team wins count), `Eliminated`; a soft `NoticeGood` / `NoticeBad` for
+  `Notice` messages that no other sound covers.
+- **Ambient**: one quiet looped sound per match phase (`Config.Sounds.Ambient.waiting / germination /
+  playing / ended`), cross-faded over `AmbientFade` s. The defaults are slowed-down client sounds as
+  placeholders: swap them for real ambient tracks.
+- **Mixing**: SoundGroups `SFX` and `Music` in SoundService; at most 24 effects at once; every entry is
+  throttled by its `gap`.
+- **Settings**: a small SOUND button in the right column opens SFX / MUSIC volume (-/+ in 10% steps) and
+  MUTE ALL. Stored as LocalPlayer attributes `SporefallSfxVolume`, `SporefallMusicVolume`,
+  `SporefallMuted` (kept across respawns for the session; defaults `DefaultSfxVolume` / `DefaultMusicVolume`).
+- **UI juice**: panels in the Sporefall ScreenGuis (and in LeftStack / RightColumn / TopStack) get a slow
+  shimmer on their neon outline gradient, plus a subtle stroke, corner and shading gradient if they had
+  none; HUD buttons without a UIScale get hover (1.04) / press (0.95) tweens (slider tracks are skipped).
+  While waiting and during germination an animated SPOREFALL title (wave, colour cycling, glowing
+  outline) with drifting spores floats over the map; it fades out when the match starts. It lives in its
+  own `SporefallSoundGui` (DisplayOrder 1) and takes no input.
+- **MapBridge**: gained a tiny signal, `emit(name, ...)` / `on(fn) -> disconnect`, usable by any client script.
+- Tests: `luau tests/sound_test.luau` (throttle, pitch / volume, id diffing, attack detection, countdown,
+  result, pact diffs, and that every event in `Config.Sounds` has a valid asset id).

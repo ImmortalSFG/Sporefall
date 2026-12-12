@@ -14,4 +14,23 @@
 --   share() -> number          the send share picked on the HUD (0..1)
 --   colorOf(id) -> Color3      a colony's map colour
 --   toast(text, color?)        MapView's short message line
-return {}
+-- Phase 6 (sound): a tiny event signal any client script may use. MapView
+-- emits "plant" when you click to plant / move / replant your colony; Sound.client
+-- listens. emit(name, ...) / on(fn(name, ...)) -> disconnect function.
+local MapBridge: { [string]: any } = {}
+local listeners: { [number]: (string, ...any) -> () } = {}
+local nextListener = 0
+MapBridge.emit = function(name: string, ...: any)
+	for _, fn in listeners do
+		task.spawn(fn, name, ...)
+	end
+end
+MapBridge.on = function(fn: (string, ...any) -> ()): () -> ()
+	nextListener += 1
+	local key = nextListener
+	listeners[key] = fn
+	return function()
+		listeners[key] = nil
+	end
+end
+return MapBridge

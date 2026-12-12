@@ -2582,6 +2582,7 @@ local function onClick()
 		-- Wiped out: a click on open land replants your colony there.
 		if ownerAt(i) == NEUTRAL then
 			Action:FireServer("respawn", i, 0)
+			;(require(Shared:WaitForChild("MapBridge")) :: any).emit("plant", i) -- phase 6 sound hook
 		end
 		return
 	end
@@ -2609,6 +2610,7 @@ local function onClick()
 		-- Before the match starts (germination) a click on open land moves your colony.
 		if o == NEUTRAL then
 			Action:FireServer("spawn", i, share)
+			;(require(Shared:WaitForChild("MapBridge")) :: any).emit("plant", i) -- phase 6 sound hook
 		end
 	elseif o ~= WATER and o ~= me then
 		-- Reachable by land: the tile touches you, or (attacks hit a whole
