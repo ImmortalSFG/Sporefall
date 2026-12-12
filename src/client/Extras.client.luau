@@ -118,6 +118,7 @@ local S = {
 	phase = "waiting",
 	hostId = nil :: number?,
 	mode = 1,
+	difficulty = CFG.BotDefaultDifficulty or 2, -- phase 6: wild colony difficulty (index)
 	teams = {} :: { [string]: number },
 	shields = {} :: { [string]: number },
 	shipCost = 0,
@@ -721,6 +722,15 @@ do
 		local modes = CFG.GameModes or { "Free for all" }
 		Action:FireServer("mode", S.mode % #modes + 1)
 	end)
+	-- Phase 6: wild colony difficulty (everyone sees it, the host changes it)
+	UI.difficulty = button(panel, "WILD COLONIES: NORMAL")
+	UI.difficulty.LayoutOrder = 31
+	UI.difficulty.MouseButton1Click:Connect(function()
+		local order = CFG.BotDifficultyOrder or { "Normal" }
+		if S.hostId == nil or S.hostId == bridge.myId() or RunService:IsStudio() then
+			Action:FireServer("difficulty", S.difficulty % #order + 1)
+		end
+	end)
 
 	-- Quick chat feed
 	local feed = Instance.new("Frame")
@@ -838,6 +848,15 @@ local function refreshPanel()
 	UI.mode.Visible = before and (S.hostId == nil or S.hostId == me or RunService:IsStudio())
 	UI.mode.Text = "MODE: " .. string.upper(modes[S.mode] or "?") .. "\n(HOST: CLICK TO CHANGE)"
 	UI.mode.Size = UDim2.new(1, 0, 0, 40)
+	local order = CFG.BotDifficultyOrder or { "Normal" }
+	local canPick = S.hostId == nil or S.hostId == me or RunService:IsStudio()
+	UI.difficulty.Visible = before
+	UI.difficulty.Active = canPick
+	UI.difficulty.AutoButtonColor = canPick
+	UI.difficulty.Text = "WILD COLONIES: "
+		.. string.upper(order[S.difficulty] or "?")
+		.. (if canPick then "\n(HOST: CLICK TO CHANGE)" else "\n(PICKED BY THE HOST)")
+	UI.difficulty.Size = UDim2.new(1, 0, 0, 40)
 end
 
 hook("Mode", function(m: any)
@@ -845,6 +864,7 @@ hook("Mode", function(m: any)
 		return
 	end
 	S.mode = if type(m.mode) == "number" then m.mode else 1
+	S.difficulty = if type(m.difficulty) == "number" then m.difficulty else S.difficulty
 	S.teams = if type(m.teams) == "table" then m.teams else {}
 	S.shields = if type(m.shields) == "table" then m.shields else {}
 	S.shipCost = if type(m.shipCost) == "number" then m.shipCost else 0

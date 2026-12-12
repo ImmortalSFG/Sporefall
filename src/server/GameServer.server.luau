@@ -573,6 +573,9 @@ Extras.init({
 	hostPlayer = hostPlayer,
 	notify = notify,
 	allow = allowAction,
+	getBots = function() -- phase 6: difficulty and Sporeships for the wild colonies
+		return bots
+	end,
 })
 
 handlePact = function(id: number, other: number, op: number)

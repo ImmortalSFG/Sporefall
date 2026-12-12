@@ -452,3 +452,17 @@ Kept out of the big files: sim code in `src/shared/Fleet.luau` and `src/shared/H
 - Remotes: `Ships`, `Shots`, `Hyphae`, `Alert`, `Emote`, `Mode` (see the header of ExtrasServer.luau).
   Actions: `recall`, `aid`, `emote`, `chat`, `ship`, `fleet`, `mode`.
 - Tests: `luau tests/extras_test.luau` (42 checks, incl. 6 minutes of 40 bots with ships at ~0.6 ms/tick).
+
+## Phase 6: smarter wild colonies and difficulty
+
+Code: `src/shared/Bots.luau` (tested by `luau tests/bots_test.luau`), knobs in `Config.BotDifficulties`.
+
+- **Difficulty** (host picks before the match in the ACTIONS panel: WILD COLONIES button; everyone sees it):
+  - **Easy**: the old wild colonies. Spread, build, rafts and a couple of basic Sporeships; no weapons.
+  - **Normal** (default): one Blight Pit when big, Wither Pods now and then, a Spore Net when threatened, smart naval invasions, up to 2 Sporeships, Hyphal Nodes.
+  - **Hard**: faster thinking and reactions, up to 2 pits / 2 nets / 4 ships, launches more often, ships retreat to heal.
+  - **Brutal**: fastest, up to 3 pits / 3 nets / 6 ships, launches whenever ready, and +15% regrowth and land income (the only difficulty with a bonus).
+- **Weapons**: bots target the strongest rival nearby, whoever is attacking them, dense enemy growth clusters, and anyone holding `BotLeaderAlarmShare` (45%) of the land becomes everyone's target. They never hit their own land, allies or shielded colonies, and keep a spore/nutrient reserve.
+- **Naval**: invasions pick weakly defended rival coasts, with a cooldown and a cap on rafts in flight.
+- **Sporeships**: built at docks when coastal and rich; they hunt enemy ships and rafts, steal pods, shell coastal growths and go home to heal when damaged (`Fleet.retreat`).
+- Headless 10-minute run (40 bots): Easy 0 launches, Normal 4, Brutal 12; about 1 ms per tick.

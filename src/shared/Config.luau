@@ -220,6 +220,99 @@ local Config = {
 	ShipScanTicks = 5,
 	BotShipChance = 0.15, -- each think, a wild colony with a dock and spare nutrients may build a ship
 
+	-- Phase 6: wild colony difficulty, picked by the host before a match
+	-- (Action("difficulty", index)). Knobs: see DIFF_DEFAULTS in Bots.luau.
+	BotDifficultyOrder = { "Easy", "Normal", "Hard", "Brutal" },
+	BotDefaultDifficulty = 2, -- Normal
+	BotShipMaxSearch = 6000, -- A* node cap when a wild colony sends a Sporeship somewhere
+	BotLeaderAlarmShare = 0.45, -- a colony holding this share of the land (nearing the 80% win) becomes everyone's target
+	BotDifficulties = {
+		-- The pre-phase-6 wild colonies: no weapons, simple rafts and ships.
+		Easy = {
+			thinkMul = 1,
+			buildEvery = 3,
+			react = 0,
+			smart = 0,
+			weapons = false,
+			maxNets = 0,
+			navalSmart = false,
+			shipMode = "basic",
+			maxShips = 2,
+			shipMargin = 2,
+			nodes = false,
+		},
+		Normal = {
+			thinkMul = 1,
+			buildEvery = 3,
+			react = 0.5,
+			smart = 0.5,
+			weapons = true,
+			weaponEvery = 6,
+			launchChance = 0.4,
+			launchGapSeconds = 90,
+			maxPits = 1,
+			pitMinTiles = 800,
+			reserve = 1.5,
+			maxNets = 1,
+			navalSmart = true,
+			raftCooldownSeconds = 30,
+			maxRafts = 1,
+			shipMode = "smart",
+			maxShips = 2,
+			shipMargin = 1.5,
+			shipMinTiles = 400,
+			nodes = true,
+		},
+		Hard = {
+			thinkMul = 0.8,
+			buildEvery = 2,
+			react = 0.8,
+			smart = 0.8,
+			weapons = true,
+			weaponEvery = 4,
+			launchChance = 0.7,
+			launchGapSeconds = 45,
+			maxPits = 2,
+			pitMinTiles = 500,
+			reserve = 1.2,
+			maxNets = 2,
+			navalSmart = true,
+			raftCooldownSeconds = 20,
+			maxRafts = 1,
+			shipMode = "smart",
+			maxShips = 4,
+			shipMargin = 1.2,
+			shipMinTiles = 300,
+			shipRetreat = 0.5,
+			nodes = true,
+		},
+		Brutal = {
+			thinkMul = 0.6,
+			buildEvery = 2,
+			react = 1,
+			smart = 1,
+			weapons = true,
+			weaponEvery = 3,
+			launchChance = 1,
+			launchGapSeconds = 25,
+			maxPits = 3,
+			pitMinTiles = 350,
+			reserve = 1,
+			maxNets = 3,
+			navalSmart = true,
+			raftCooldownSeconds = 12,
+			maxRafts = 2,
+			shipMode = "smart",
+			maxShips = 6,
+			shipMargin = 1,
+			shipMinTiles = 200,
+			shipRetreat = 0.55,
+			nodes = true,
+			regrowthBonus = 0.15, -- Brutal only: +15% regrowth
+			incomeBonus = 0.15, -- Brutal only: +15% land income
+		},
+	},
+
 	MaxPlayers = 250, -- ids 1..250; 0 = neutral land, 255 = water
 
 	-- Phase 5: match flow and Symbiosis pacts

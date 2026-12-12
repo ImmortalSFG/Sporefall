@@ -20,7 +20,8 @@
 --   Alert  (one player): { kind, tile, from, fromName, detail } kind "bomb" | "raft" | "ship" | "aid"
 --   Emote  (all, or allies for chat): { from, emote?, chat?, target? }
 --   Mode   (all, on change and once a second): { mode, modes, teams = { [tostring(id)] = team },
---          teamNames, shields = { [tostring(id)] = seconds }, shipCost, ships, maxShips (per player) }
+--          teamNames, shields = { [tostring(id)] = seconds }, shipCost, ships, maxShips (per player),
+--          difficulty, difficulties (phase 6: wild colony difficulty index / names) }
 --
 -- Actions (Action:FireServer(kind, a, b, c)):
 --   ("recall", ownerId)          ownerId -1 = every attack
@@ -30,6 +31,7 @@
 --   ("ship", nearTile)           grow a Sporeship at your dock nearest that tile
 --   ("fleet", waterTile, shipId) send your ship there (it patrols around it)
 --   ("mode", modeIndex)          host only, before play: Config.GameModes
+--   ("difficulty", index)        host only, before play: Config.BotDifficultyOrder (phase 6)
 
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
@@ -48,6 +50,7 @@ export type Context = {
 	hostPlayer: () -> Player?,
 	notify: (number, string, string) -> (),
 	allow: (Player) -> boolean, -- the shared action rate limit
+	getBots: (() -> any)?, -- phase 6: the match's Bots (difficulty, ships)
 }
 
 local Extras = {}
@@ -60,6 +63,7 @@ local mode = 1 -- index into Config.GameModes (1 = free for all)
 local teams: { [number]: number } = {}
 local lastEmote: { [number]: number } = {}
 local modeDirty = true
+local difficulty = Config.BotDefaultDifficulty or 2 -- index into Config.BotDifficultyOrder (phase 6)
 
 local remotes: { [string]: RemoteEvent } = {}
 local function remote(name: string): RemoteEvent
@@ -137,6 +141,18 @@ local function ensureTeam(id: number)
 end
 
 ----------------------------------------------------------------------------
+-- Phase 6: wild colony difficulty (host pick) and bot Sporeships
+
+-- Hand the current difficulty and fleet to the match's bots.
+local function applyBots()
+	local bots = if ctx.getBots then ctx.getBots() else nil
+	if bots then
+		bots:setDifficulty(difficulty)
+		bots:setFleet(fleet)
+	end
+end
+
+----------------------------------------------------------------------------
 
 function Extras.init(c: Context)
 	ctx = c
@@ -146,10 +162,11 @@ function Extras.init(c: Context)
 	fleet = Fleet.new(sim(), Config)
 	hyphae = Hyphae.new(sim(), Config)
 	sim():seaComponentAt(0)
+	applyBots()
 end
 
 -- A player's action. Returns true if it was one of ours (handled or refused).
-local OURS = { emote = true, chat = true, mode = true, recall = true, aid = true, ship = true, fleet = true }
+local OURS = { emote = true, chat = true, mode = true, difficulty = true, recall = true, aid = true, ship = true, fleet = true }
 
 function Extras.onAction(plr: Player, id: number, kind: any, a: any, b: any, c: any): boolean
 	if type(kind) ~= "string" or not OURS[kind] then
@@ -204,6 +221,28 @@ function Extras.onAction(plr: Player, id: number, kind: any, a: any, b: any, c: 
 		assignTeams()
 		for oid in ctx.playerOfId do
 			ctx.notify(oid, "Mode: " .. Config.GameModes[mode], "info")
+		end
+		return true
+	end
+	if kind == "difficulty" then
+		local order = Config.BotDifficultyOrder or {}
+		if not whole(a, 1, #order) then
+			return true
+		end
+		local phase = ctx.getPhase()
+		if phase ~= "waiting" and phase ~= "germination" then
+			ctx.notify(id, "The difficulty can only change before the match starts", "bad")
+			return true
+		end
+		if plr ~= ctx.hostPlayer() and not RunService:IsStudio() then
+			ctx.notify(id, "Only the host can change the difficulty", "bad")
+			return true
+		end
+		difficulty = a
+		applyBots()
+		modeDirty = true
+		for oid in ctx.playerOfId do
+			ctx.notify(oid, "Wild colonies: " .. order[difficulty], "info")
 		end
 		return true
 	end
@@ -360,6 +399,8 @@ local function sendMode()
 		teams = t,
 		teamNames = Config.TeamNames,
 		shields = s:shields(),
+		difficulty = difficulty,
+		difficulties = Config.BotDifficultyOrder,
 	}
 	for id, plr in ctx.playerOfId do
 		local msg = table.clone(base)
@@ -409,10 +450,12 @@ function Extras.newMatch()
 	remotes.Hyphae:FireAllClients({ links = {}, pulses = {} })
 	shipsActive, pulsesActive = false, false
 	assignTeams()
+	applyBots()
 end
 
 function Extras.startPlaying()
 	assignTeams()
+	applyBots()
 end
 
 function Extras.teamResult(landTiles: number): any
