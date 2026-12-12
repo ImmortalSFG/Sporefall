@@ -240,8 +240,7 @@ local Config = {
 	ShipScanTicks = 5,
 	BotShipChance = 0.15, -- each think, a wild colony with a dock and spare nutrients may build a ship
 
-	MaxPlayers = 250, -- ids 1..250; 0 = neutral land, 255 = water
-	MaxPlayers = 250, -- ids 1..250; 0 = neutral land, 253 = void map edge, 254 = withered, 255 = water
+	MaxPlayers = 250, -- ids 1..250; 0 = neutral land, 252 = superflora (nuked), 253 = void map edge, 254 = withered, 255 = water
 
 	-- Maps the host can pick before a match (module names in Shared, made by
 	-- tools/make_worldmap.py; continent maps: --region NAME). First = default.
