@@ -11,7 +11,7 @@ local passed, failed = 0, 0
 local function check(name: string, ok: boolean, detail: string?)
 	if ok then
 		passed += 1
-		print("PASS " .. name)
+		print("PASS " .. name .. (if detail then " (" .. detail .. ")" else ""))
 	else
 		failed += 1
 		print("FAIL " .. name .. (if detail then ": " .. detail else ""))
@@ -51,7 +51,7 @@ assert(sim:spawn(2, landTile(sim.width * 120 + 600)))
 do
 	local x = math.floor((90 + 180) / 360 * sim.width)
 	local y = math.floor((WorldMap.LatTop - 60) / (WorldMap.LatTop - WorldMap.LatBottom) * sim.height)
-	local start = sim:index(x, y)
+	local start = landTile(sim:index(x, y)) -- first land tile from there (the spot itself may be water)
 	assert(sim:spawn(1, start))
 	local want = math.floor(LAND * 0.2)
 	local q, head = table.clone(sim.players[1].tileList), 1
@@ -140,6 +140,219 @@ check("locked while someone is near 80%", not (ev3:canHivefall(2, false)))
 -- Peel never kills
 local one = WorldEvents.peel(sim, 2, 1.0)
 check("peel keeps a tile", small.tiles == 1 and one > 0)
+
+----------------------------------------------------------------------------
+-- Frost Season
+
+local function cfgWith(rainOn: boolean): any
+	local c = table.clone(Config)
+	c.Rain = table.clone(Config.Rain)
+	c.Rain.Enabled = rainOn
+	return c
+end
+local FC = Config.Frost
+check("frost enabled by default", FC.Enabled == true)
+
+-- A fresh world with two colonies, grown by hand around two far-apart spots.
+local fsim = Sim.new(WorldMap, Config, 5)
+local FLAND = Match.landTiles(fsim)
+fsim:addPlayer(1, "North")
+fsim:addPlayer(2, "South")
+local function grow(id: number, x: number, y: number, want: number)
+	local start = -1
+	for dx = 0, 200 do
+		local i = fsim:index((x + dx) % fsim.width, y)
+		if fsim:ownerAt(i) == Sim.NEUTRAL then
+			start = i
+			break
+		end
+	end
+	assert(start >= 0 and fsim:spawn(id, start))
+	local q, head = table.clone(fsim.players[id].tileList), 1
+	while head <= #q and fsim.players[id].tiles < want do
+		local l, r, u, d = fsim:neighbors(q[head])
+		head += 1
+		for _, n in { l, r, u, d } do
+			if n >= 0 and fsim:ownerAt(n) == Sim.NEUTRAL and fsim.players[id].tiles < want then
+				fsim:setOwner(n, id)
+				table.insert(q, n)
+			end
+		end
+	end
+end
+grow(1, 520, 90, 3000) -- Eurasia
+grow(2, 300, 330, 3000) -- South America
+local fdt = Config.TickSeconds
+local function runEv(e: any, seconds: number)
+	for _ = 1, math.floor(seconds / fdt + 0.5) do
+		e:tick(fdt)
+	end
+end
+
+-- Timeline and movement (rain off so it cannot delay the frost)
+local fe = WorldEvents.new(fsim, cfgWith(false), FLAND, 7)
+runEv(fe, FC.FirstAfter - 1)
+check("frost idle before FirstAfter", fe.frost.phase == "idle")
+runEv(fe, 1.05)
+check("frost warning after FirstAfter", fe.frost.phase == "warn")
+local fm = fe:takeMessages()
+check("frost warning names the sweep", #fm == 1 and string.find(fm[1].text, "sweep") ~= nil, fm[1] and fm[1].text)
+local f = fe.frost
+check("band width in range", f.width >= FC.WidthMin and f.width <= FC.WidthMax, tostring(f.width))
+check("duration in range", f.duration >= FC.DurationMin and f.duration <= FC.DurationMax, tostring(f.duration))
+check("no frost effects during the warning", fsim.tileCostHook == nil and fsim.players[1].frostMul == nil)
+runEv(fe, FC.WarnSeconds + 0.05)
+check("band out after the warning", f.phase == "frost" and fsim.tileCostHook ~= nil)
+local c0 = WorldEvents.frostCenter(fe)
+runEv(fe, f.duration / 2)
+local c1 = WorldEvents.frostCenter(fe)
+check("band drifts toward its end", math.abs(c1 - f.to) < math.abs(c0 - f.to) and math.abs(c1 - (f.from + f.to) / 2) < 0.03 * math.abs(f.to - f.from), string.format("%s %.1f -> %.1f (to %.1f)", f.dir, c0, c1, f.to))
+runEv(fe, f.duration / 2 + 0.2)
+check("band gone after its duration", f.phase == "idle")
+check("frost effects cleared", fsim.tileCostHook == nil and fsim.players[1].frostMul == nil and fsim.players[2].frostMul == nil)
+check("next frost scheduled in range", f.left >= FC.IntervalMin - 1 and f.left <= FC.IntervalMax)
+
+-- Force a known band: put it out by hand and let one tick start it.
+local function forceBand(e: any, dir: string, width: number, center: number)
+	local b = e.frost
+	b.phase, b.left = "warn", 0.01
+	b.dir, b.width, b.duration = dir, width, 50
+	b.from, b.to = center, center
+	e:tick(fdt)
+	assert(b.phase == "frost")
+end
+
+-- Regrowth scaling
+local north, south = fsim.players[1], fsim.players[2]
+north.spores, south.spores = 100, 100
+local base1, base2 = fsim:regrowth(north), fsim:regrowth(south)
+local fr = WorldEvents.new(fsim, cfgWith(false), FLAND, 8)
+forceBand(fr, "south", 2000, 230) -- covers the whole map
+check("fully frozen colony regrows nothing", fsim:regrowth(north) == 0 and fsim:regrowth(south) == 0 and fr.frost.frozen[1] == 1)
+-- A band through the middle of North's land only.
+local ys = {}
+for _, i in north.tileList do
+	table.insert(ys, i // fsim.width)
+end
+table.sort(ys)
+local midY = ys[#ys // 2 + 1]
+forceBand(fr, "south", 20, midY + 0.5)
+local inside = 0
+for _, i in north.tileList do
+	if WorldEvents.inFrost(fr, i % fsim.width, i // fsim.width) then
+		inside += 1
+	end
+end
+local share = inside / north.tiles
+check("partly frozen share counted", share > 0.05 and share < 0.95 and near(fr.frost.frozen[1], share), string.format("%.3f vs %.3f", share, fr.frost.frozen[1] or -1))
+check("regrowth scales by land outside the band", near(fsim:regrowth(north), base1 * (1 - share)), string.format("%.4f vs %.4f", fsim:regrowth(north), base1 * (1 - share)))
+check("colony outside the band unaffected", near(fsim:regrowth(south), base2) and south.frostMul == nil)
+check("state reports my frozen share", near(fr:state(1).myFrozen, share) and fr:state(2).myFrozen == 0 and fr:state(1).frost == "frost")
+
+-- Double cost (tileCostAt and real attacks)
+local function neutralNear(id: number): number
+	for _, i in fsim.players[id].tileList do
+		local l, r, u, d = fsim:neighbors(i)
+		for _, n in { l, r, u, d } do
+			if n >= 0 and fsim:ownerAt(n) == Sim.NEUTRAL then
+				return n
+			end
+		end
+	end
+	return -1
+end
+local tn = neutralNear(1)
+local tnx, tny = tn % fsim.width, tn // fsim.width
+forceBand(fr, "east", 60, tnx + 0.5)
+local frozenCost = fsim:tileCostAt(tn, Sim.NEUTRAL)
+local hook = fsim.tileCostHook
+fsim.tileCostHook = nil
+local normalCost = fsim:tileCostAt(tn, Sim.NEUTRAL)
+fsim.tileCostHook = hook
+check("frozen tile costs double", near(frozenCost, normalCost * FC.CostMul), string.format("%.2f vs %.2f", frozenCost, normalCost))
+local far = fsim:index((tnx + 500) % fsim.width, tny)
+check("tile outside the band costs normal", hook ~= nil and (hook :: any)(far) == 1)
+check("east band wraps the date line", (function()
+	forceBand(fr, "east", 60, 2)
+	return WorldEvents.inFrost(fr, fsim.width - 5, 100) and not WorldEvents.inFrost(fr, 100, 100)
+end)())
+
+-- Same attack in two identical worlds, one fully frozen: about half the tiles.
+local function attackTiles(frozen: boolean): number
+	local s2 = Sim.new(WorldMap, Config, 11)
+	s2:addPlayer(1, "A")
+	local i0 = fsim.players[1].tileList[1]
+	assert(s2:spawn(1, i0))
+	s2.graceTicks = 0
+	local e2 = WorldEvents.new(s2, cfgWith(false), FLAND, 9)
+	if frozen then
+		forceBand(e2, "south", 2000, 230)
+	end
+	local p = s2.players[1]
+	p.spores = 4000
+	local before = p.tiles
+	local target = -1
+	for _, i in p.tileList do
+		local l, r, u, d = s2:neighbors(i)
+		for _, n in { l, r, u, d } do
+			if n >= 0 and s2:ownerAt(n) == Sim.NEUTRAL then
+				target = n
+			end
+		end
+	end
+	assert(s2:attack(1, target, 0.5))
+	p.spores = 0
+	for _ = 1, 400 do
+		p.spores = 0 -- no regrowth refills: only the attack's own spores count
+		s2:tick()
+		if #s2.attacks == 0 then
+			break
+		end
+	end
+	return p.tiles - before
+end
+local warmTiles, coldTiles = attackTiles(false), attackTiles(true)
+check("attack into frost takes about half the land", coldTiles > 0 and math.abs(coldTiles / warmTiles - 0.5) < 0.12, string.format("%d warm, %d cold", warmTiles, coldTiles))
+
+-- Never overlaps the rain, and is deterministic for a seed
+local function history(seed: number, hours: number): ({ string }, boolean, number, number)
+	local e = WorldEvents.new(fsim, Config, FLAND, seed)
+	local log, overlap, frosts, rains = {}, false, 0, 0
+	local lastF, lastR = "idle", "idle"
+	for _ = 1, math.floor(hours * 3600 / 1) do
+		e:tick(1)
+		local fp, rp = e.frost.phase, e.rain.phase
+		if fp ~= "idle" and rp ~= "idle" then
+			overlap = true
+		end
+		if fp == "warn" and lastF == "idle" then
+			frosts += 1
+			table.insert(log, string.format("%d %s %d %.2f %.1f", e.clock, e.frost.dir, e.frost.width, e.frost.duration, e.frost.from))
+		end
+		if rp == "warn" and lastR == "idle" then
+			rains += 1
+		end
+		lastF, lastR = fp, rp
+	end
+	e:takeMessages()
+	return log, overlap, frosts, rains
+end
+local h1, ov1, nf, nr = history(42, 3)
+local h2 = history(42, 3)
+local h3 = history(43, 3)
+check("frost never overlaps the rain", not ov1)
+check("frost and rain both happen", nf >= 12 and nr >= 15, string.format("%d frosts, %d rains", nf, nr))
+check("frost first ~8 min in", h1[1] ~= nil and tonumber(string.match(h1[1], "^%d+")) :: number >= FC.FirstAfter, h1[1])
+check("same seed, same frosts", table.concat(h1, "|") == table.concat(h2, "|"))
+check("other seed, other frosts", table.concat(h1, "|") ~= table.concat(h3, "|"))
+local dirs = {}
+for _, line in h1 do
+	dirs[string.match(line, "^%d+ (%a+)") :: string] = true
+end
+check("sweeps in several directions", (dirs.east and 1 or 0) + (dirs.south and 1 or 0) + (dirs.north and 1 or 0) >= 2)
+local ffix = WorldEvents.new(fsim, Config, FLAND, 42)
+runEv(ffix, 1)
+check("rain schedule unchanged by frost", ffix.rain.left > 0 and WorldEvents.new(fsim, Config, FLAND, 1).rain.left == Config.Rain.FirstAfter)
 
 print(string.format("\n%d passed, %d failed", passed, failed))
 if failed > 0 then

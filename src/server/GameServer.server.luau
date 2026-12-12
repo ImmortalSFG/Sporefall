@@ -654,6 +654,9 @@ local function sendWorld()
 		local st = worldEvents:state(id)
 		st.rainLeft /= gameSpeed
 		st.hivefallLeft /= gameSpeed
+		st.frostLeft /= gameSpeed -- Phase 6 Frost Season
+		st.frostDuration /= gameSpeed
+		st.frostElapsed /= gameSpeed
 		st.playing = phase == "playing"
 		st.credits = hivefallCredits[plr.UserId] or 0
 		WorldEventRemote:FireClient(plr, st)

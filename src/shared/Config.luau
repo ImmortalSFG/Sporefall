@@ -302,6 +302,24 @@ local Config = {
 		BlockAboveShare = 0.6, -- locked while any colony holds this much land (close to the 80% win)
 		PrivateOnly = false, -- true = only in private servers
 	},
+	-- Phase 6 Frost Season: a cold band sweeps the map (see WorldEvents.luau).
+	-- Inside it colonies regrow nothing and taking tiles costs CostMul x spores.
+	Frost = {
+		Enabled = true,
+		FirstAfter = 480, -- first frost warning this long into a match (8 min)
+		IntervalMin = 360, -- then every 6..9 min (seeded)
+		IntervalMax = 540,
+		WarnSeconds = 30, -- warning banner (shows where it will sweep) before the band appears
+		WidthMin = 60, -- band width in tiles
+		WidthMax = 90,
+		DurationMin = 40, -- game seconds the band takes to cross
+		DurationMax = 60,
+		CostMul = 2, -- spores to take a frozen tile, x normal
+		Directions = { "east", "south", "north" }, -- west->east lap, north pole->equator, south pole->equator
+		EquatorFrac = 0.507, -- equator row / map height (bundled map: 84 / (84 + 81.6))
+		RainGap = 10, -- seconds kept clear between frost and Antifungal Rain
+		RefreshSeconds = 0.5, -- how often frozen land shares are recounted
+	},
 
 	-- HUD (R, G, B in 0..255)
 	UiPanelColor = { 6, 10, 32 },

@@ -28,6 +28,7 @@ export type Player = {
 	growthLevels: { [string]: number }, -- total levels owned per growth kind
 	tradeIncome: number, -- nutrients earned from Drift Pods so far
 	regrowthMul: number?, -- WorldEvents: Antifungal Rain slows regrowth (nil = 1)
+	frostMul: number?, -- WorldEvents: Frost Season, share of land outside the band (nil = 1)
 }
 
 -- A building on one land tile (phase 3). kind is a key of config.Growths.
@@ -181,6 +182,9 @@ export type SimState = typeof(setmetatable(
 		teams: { [number]: number }, -- colony -> team number (team mode; teammates are allied)
 		alerts: { Alert },
 		lastAid: { [number]: number }, -- colony -> tick of its last aid shipment
+		-- Phase 6 Frost Season: optional spore-cost multiplier for taking tile i
+		-- (WorldEvents sets it while a frost band is out; nil = always 1)
+		tileCostHook: ((i: number) -> number)?,
 	},
 	Sim
 ))
@@ -332,6 +336,7 @@ function Sim.new(map: any, config: any, seed: number?): SimState
 		teams = {},
 		alerts = {},
 		lastAid = {},
+		tileCostHook = nil :: ((i: number) -> number)?, -- Phase 6 Frost Season
 	}, Sim)
 	if self.rngState <= 0 then
 		self.rngState += 2147483646
@@ -1201,7 +1206,8 @@ end
 function Sim.tileCostAt(self: SimState, i: number, target: number): number
 	local b = buffer.readu8(self.terrain, i)
 	if target == NEUTRAL then
-		return self:tileCost(target) * (self.neutralCostMul[b] or 1)
+		local hook = self.tileCostHook -- Phase 6 Frost Season
+		return self:tileCost(target) * (self.neutralCostMul[b] or 1) * (if hook then hook(i) else 1)
 	end
 	local mul = self.enemyCostMul[b] or 1
 	local d = self.players[target]
@@ -1210,6 +1216,10 @@ function Sim.tileCostAt(self: SimState, i: number, target: number): number
 	end
 	if self:isParasite(target) then
 		mul *= self.config.ParasiteCostMul or 1 -- pact breakers are easier to take
+	end
+	local hook = self.tileCostHook -- Phase 6 Frost Season
+	if hook then
+		mul *= hook(i)
 	end
 	return self:tileCost(target) * mul
 end
@@ -1256,6 +1266,7 @@ local function stepAttack(self: SimState, atk: Attack): boolean -- returns false
 	local target = atk.target
 	local costMul = if target == NEUTRAL then self.neutralCostMul else self.enemyCostMul
 	local walled = defender ~= nil and (defender.growthLevels.wall or 0) > 0
+	local costHook = self.tileCostHook -- Phase 6 Frost Season (frozen tiles cost more)
 	-- Tiles per tick: the whole layer, capped by sqrt(spores in the attack)
 	-- so a thin trickle of spores cannot sweep a whole continent's border.
 	local budget = math.max(cfg.MinTilesPerTick, math.floor(math.sqrt(atk.spores) * cfg.TilesPerSqrtSpore))
@@ -1304,6 +1315,9 @@ local function stepAttack(self: SimState, atk: Attack): boolean -- returns false
 			if lvl > 0 then
 				cost = baseCost * wallCostMul(self, tm, lvl)
 			end
+		end
+		if costHook then
+			cost *= costHook(i)
 		end
 		if atk.spores < cost then
 			if not skipped then
@@ -2932,7 +2946,7 @@ end
 -- Spores regrown this tick for player p (see regrowthPerTick).
 function Sim.regrowth(self: SimState, p: Player): number
 	local bonus = (p.growthLevels.fruiting or 0) * self.fruitRegrowth
-	return Sim.regrowthPerTick(self.config, p.spores, self:sporeCap(p), bonus) * (p.regrowthMul or 1)
+	return Sim.regrowthPerTick(self.config, p.spores, self:sporeCap(p), bonus) * (p.regrowthMul or 1) * (p.frostMul or 1)
 end
 
 -- Net spores gained per tick right now (regrowth, never past the cap).

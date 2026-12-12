@@ -33,6 +33,23 @@
 --   shares keep everyone's rank, so it shakes the match up without picking a
 --   winner. Safeguards (all in Config.Hivefall): MaxPerMatch, MinMatchSeconds,
 --   BlockAboveShare (not while someone is close to winning), PrivateOnly.
+--
+-- FROST SEASON (random, free; Phase 6)
+--   First FirstAfter game seconds in, then every IntervalMin..IntervalMax
+--   (its own seeded stream, so it never shifts the rain schedule). A
+--   WarnSeconds warning names where it will sweep, then a cold band WidthMin..
+--   WidthMax tiles wide drifts across the map over DurationMin..DurationMax:
+--     "east"  : a vertical band going west to east, one full lap (wraps)
+--     "south" : a horizontal band from the north pole down to the equator
+--     "north" : a horizontal band from the south pole up to the equator
+--   Inside the band:
+--     * regrowth: colony regrowth x (share of its land OUTSIDE the band),
+--       so a fully frozen colony regrows nothing (Player.frostMul),
+--     * spreading: taking a frozen tile costs CostMul (2) x spores
+--       (Sim.tileCostHook, a band range test, no per-tile buffer).
+--   Never overlaps Antifungal Rain: frost only starts when the rain is idle
+--   and not due before the frost is over (+ RainGap), and a rain that comes
+--   due while frost is out waits until it has passed.
 
 local WorldEvents = {}
 WorldEvents.__index = WorldEvents
@@ -50,6 +67,19 @@ export type HivefallState = {
 	buyerId: number,
 	buyerName: string,
 	used: number, -- strikes this match (pending one included)
+}
+
+export type FrostState = {
+	phase: string,
+	left: number,
+	dir: string,
+	width: number,
+	duration: number,
+	elapsed: number,
+	from: number,
+	to: number,
+	frozen: { [number]: number },
+	refresh: number,
 }
 
 export type Hit = { id: number, severity: number, spores: number, tiles: number, nutrients: number }
@@ -132,6 +162,20 @@ function WorldEvents.new(sim: any, config: any, landTiles: number, seed: number?
 	self.hivefall = { pending = false, left = 0, buyerId = 0, buyerName = "", used = 0 } :: HivefallState
 	self.messages = {} :: { { to: number?, text: string, kind: string } } -- to nil = everyone
 	self.blasts = {} :: { { x: number, y: number } } -- Hivefall impacts for the map
+	local fc = config.Frost or {}
+	self.frostSeed = ((self.seed * 69621 + 12345) % 2147483646) + 1
+	self.frost = {
+		phase = "idle", -- "idle" | "warn" | "frost"
+		left = fc.FirstAfter or 480, -- game seconds left in this phase
+		dir = "east",
+		width = 0, -- band width in tiles
+		duration = 0, -- game seconds the band takes to cross
+		elapsed = 0, -- game seconds since the band appeared
+		from = 0, -- band centre (column for "east", row otherwise) at the start ...
+		to = 0, -- ... and at the end
+		frozen = {}, -- colony id -> share of its land inside the band
+		refresh = 0, -- game seconds until frozen shares are recounted
+	} :: FrostState
 	return self
 end
 
@@ -260,6 +304,181 @@ function WorldEvents.impactHivefall(self: any, where: { [number]: { x: number, y
 	return hits
 end
 
+----------------------------------------------------------------------------
+-- Frost Season
+
+local function cfgFrost(config: any): any
+	return config.Frost or {}
+end
+
+local function frostRand(self: any): number
+	self.frostSeed = (self.frostSeed * 48271) % 2147483647
+	return self.frostSeed / 2147483647
+end
+
+-- Band centre right now (column for "east", row otherwise), in tiles.
+function WorldEvents.frostCenter(self: any): number
+	local f: FrostState = self.frost
+	local t = if f.duration > 0 then math.clamp(f.elapsed / f.duration, 0, 1) else 0
+	return f.from + (f.to - f.from) * t
+end
+
+-- Is tile (x, y) inside the band? Only meaningful while phase == "frost".
+function WorldEvents.inFrost(self: any, x: number, y: number): boolean
+	local f: FrostState = self.frost
+	local c = WorldEvents.frostCenter(self)
+	local half = f.width / 2
+	if f.dir == "east" then
+		local w = self.sim.width
+		local d = math.abs((x + 0.5 - c) % w)
+		return math.min(d, w - d) <= half
+	end
+	return math.abs(y + 0.5 - c) <= half
+end
+
+-- Pick the next sweep (direction, width, duration, path) from the frost seed.
+local function planFrost(self: any)
+	local c = cfgFrost(self.config)
+	local f: FrostState = self.frost
+	local dirs = c.Directions or { "east", "south", "north" }
+	f.dir = dirs[math.clamp(math.floor(frostRand(self) * #dirs) + 1, 1, #dirs)]
+	local wlo, whi = c.WidthMin or 60, c.WidthMax or 90
+	f.width = math.floor(wlo + frostRand(self) * math.max(0, whi - wlo) + 0.5)
+	local dlo, dhi = c.DurationMin or 40, c.DurationMax or 60
+	f.duration = dlo + frostRand(self) * math.max(0, dhi - dlo)
+	local sim = self.sim
+	local half = f.width / 2
+	local eq = sim.height * (c.EquatorFrac or 0.5)
+	if f.dir == "east" then
+		f.from = math.floor(frostRand(self) * sim.width)
+		f.to = f.from + sim.width -- one full lap, wrapping
+	elseif f.dir == "north" then
+		f.from = sim.height + half
+		f.to = eq
+	else
+		f.from = -half
+		f.to = eq
+	end
+	f.elapsed = 0
+end
+
+local function frostTotal(self: any): number
+	local c = cfgFrost(self.config)
+	return (c.WarnSeconds or 30) + (c.DurationMax or 60) + (c.RainGap or 10)
+end
+
+-- Recount every colony's frozen share and set its regrowth multiplier.
+function WorldEvents.updateFrozen(self: any)
+	local f: FrostState = self.frost
+	local sim = self.sim
+	local w = sim.width
+	local c = WorldEvents.frostCenter(self)
+	local half = f.width / 2
+	local east = f.dir == "east"
+	f.frozen = {}
+	for id, p in sim.players do
+		if p.alive and p.spawned and p.tiles > 0 then
+			local n = 0
+			for _, i in p.tileList do
+				local x = i % w
+				local inside
+				if east then
+					local d = math.abs((x + 0.5 - c) % w)
+					inside = math.min(d, w - d) <= half
+				else
+					inside = math.abs((i - x) // w + 0.5 - c) <= half
+				end
+				if inside then
+					n += 1
+				end
+			end
+			local share = n / p.tiles
+			f.frozen[id] = share
+			p.frostMul = if share > 0 then 1 - share else nil
+		else
+			p.frostMul = nil
+		end
+	end
+end
+
+local function startFrost(self: any)
+	local c = cfgFrost(self.config)
+	local f: FrostState = self.frost
+	f.phase = "frost"
+	f.left = f.duration
+	f.elapsed = 0
+	f.refresh = 0
+	local mul = c.CostMul or 2
+	local sim = self.sim
+	local w = sim.width
+	sim.tileCostHook = function(i: number): number
+		local x = i % w
+		return if WorldEvents.inFrost(self, x, (i - x) // w) then mul else 1
+	end
+	WorldEvents.updateFrozen(self)
+	say(self, nil, "Frost season! No regrowth on frozen land, spreading into it costs double", "bad")
+end
+
+local function endFrost(self: any)
+	local f: FrostState = self.frost
+	for _, p in self.sim.players do
+		p.frostMul = nil
+	end
+	if self.sim.tileCostHook then
+		self.sim.tileCostHook = nil
+	end
+	f.frozen = {}
+	say(self, nil, "The frost has passed", "good")
+end
+
+local DIR_TEXT = {
+	east = "west to east across the whole map",
+	south = "from the north pole down to the equator",
+	north = "from the south pole up to the equator",
+}
+
+-- Frost part of tick(). Returns true on a phase change.
+local function tickFrost(self: any, dt: number): boolean
+	local c = cfgFrost(self.config)
+	local f: FrostState = self.frost
+	if c.Enabled == false then
+		return false
+	end
+	f.left -= dt
+	if f.phase == "frost" then
+		f.elapsed += dt
+		f.refresh -= dt
+		if f.refresh <= 0 then
+			f.refresh = c.RefreshSeconds or 0.5
+			WorldEvents.updateFrozen(self)
+		end
+	end
+	if f.left > 0 then
+		return false
+	end
+	if f.phase == "idle" then
+		-- Never overlap the rain: wait while it is out or due before we'd be done.
+		local rc = cfgRain(self.config)
+		local r: RainState = self.rain
+		if rc.Enabled ~= false and (r.phase ~= "idle" or r.left < frostTotal(self)) then
+			f.left = 1
+			return false
+		end
+		planFrost(self)
+		f.phase = "warn"
+		f.left = c.WarnSeconds or 30
+		say(self, nil, string.format("Frost season in %ds! A cold band will sweep %s", math.ceil(f.left), DIR_TEXT[f.dir] or "the map"), "bad")
+	elseif f.phase == "warn" then
+		startFrost(self)
+	else
+		endFrost(self)
+		f.phase = "idle"
+		local lo, hi = c.IntervalMin or 360, c.IntervalMax or 540
+		f.left = lo + frostRand(self) * math.max(0, hi - lo)
+	end
+	return true
+end
+
 -- One sim tick of `dt` game seconds. Returns true when the state the
 -- clients see changed phase (send :state() now).
 function WorldEvents.tick(self: any, dt: number, where: (() -> { [number]: { x: number, y: number } })?): boolean
@@ -283,7 +502,10 @@ function WorldEvents.tick(self: any, dt: number, where: (() -> { [number]: { x: 
 		end
 		if r.left <= 0 then
 			changed = true
-			if r.phase == "idle" then
+			if r.phase == "idle" and self.frost.phase ~= "idle" then
+				r.left = 1 -- Frost Season is out: the rain waits until it has passed
+				changed = false
+			elseif r.phase == "idle" then
 				r.phase = "warn"
 				r.left = c.WarnSeconds or 15
 				say(self, nil, string.format("Antifungal rain in %ds! The biggest colonies will suffer most", r.left), "bad")
@@ -302,6 +524,9 @@ function WorldEvents.tick(self: any, dt: number, where: (() -> { [number]: { x: 
 				r.left = lo + (self.seed / 2147483647) * math.max(0, hi - lo)
 			end
 		end
+	end
+	if tickFrost(self, dt) then
+		changed = true
 	end
 	local h: HivefallState = self.hivefall
 	if h.pending then
@@ -331,6 +556,7 @@ function WorldEvents.state(self: any, forId: number?): { [string]: any }
 	local r: RainState = self.rain
 	local h: HivefallState = self.hivefall
 	local c = cfgHive(self.config)
+	local f: FrostState = self.frost
 	return {
 		rain = if r.phase == "idle" then nil else r.phase,
 		rainLeft = math.max(0, r.left),
@@ -340,6 +566,16 @@ function WorldEvents.state(self: any, forId: number?): { [string]: any }
 		hivefallBuyer = if h.pending then h.buyerName else nil,
 		hivefallUsed = h.used,
 		hivefallMax = c.MaxPerMatch or 1,
+		-- Frost Season (times in game seconds; the server divides by game speed)
+		frost = if f.phase == "idle" then nil else f.phase,
+		frostLeft = math.max(0, f.left),
+		frostDir = f.dir,
+		frostWidth = f.width,
+		frostFrom = f.from,
+		frostTo = f.to,
+		frostDuration = f.duration,
+		frostElapsed = f.elapsed,
+		myFrozen = if forId then f.frozen[forId] or 0 else 0,
 	}
 end
 

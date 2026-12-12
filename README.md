@@ -452,3 +452,36 @@ Kept out of the big files: sim code in `src/shared/Fleet.luau` and `src/shared/H
 - Remotes: `Ships`, `Shots`, `Hyphae`, `Alert`, `Emote`, `Mode` (see the header of ExtrasServer.luau).
   Actions: `recall`, `aid`, `emote`, `chat`, `ship`, `fleet`, `mode`.
 - Tests: `luau tests/extras_test.luau` (42 checks, incl. 6 minutes of 40 bots with ships at ~0.6 ms/tick).
+
+## Phase 6: Frost Season
+
+A free, random world event in the world-events system (`src/shared/WorldEvents.luau`, tested by
+`luau tests/worldevents_test.luau`; drawn by `src/client/WorldEvents.client.luau`). Tunables:
+`Config.Frost` (`Enabled = true`).
+
+- **When:** first warning 480 game seconds (8 min) into a match, then every 360-540 s (6-9 min).
+  The schedule has its own seeded random stream, so the rain schedule is unchanged and every match
+  seed replays the same frosts. One at a time.
+- **Warning:** 30 s ahead the banner (same place and style as the rain warning, in the match UI's
+  top stack) says which way it will sweep, and the map shows a faint pulsing preview of the path
+  with an arrow.
+- **The band:** 60-90 tiles wide, crossing the map in 40-60 game seconds, in one of three
+  directions (`Directions`): `east` (a vertical band doing one full lap west to east, wrapping the
+  date line), `south` (north pole down to the equator) or `north` (south pole up to the equator;
+  `EquatorFrac` is the equator row / map height). Drawn as a translucent icy band with frost
+  sparkles in MapView's map overlay through `MapBridge`.
+- **Effects inside the band:**
+  - Regrowth: each colony regrows at `(share of its land outside the band)` speed, so a fully
+    frozen colony regrows nothing. Shares are recounted every `RefreshSeconds` (0.5 s) and set
+    `Player.frostMul`, which `Sim.regrowth` multiplies in next to the rain's `regrowthMul`.
+  - Spreading: taking a frozen tile costs `CostMul` (2) times the spores. Sim has a cheap optional
+    hook, `sim.tileCostHook(i) -> multiplier` (nil = 1), used by `stepAttack` and `tileCostAt`
+    (so planners that price tiles see the frost too); the frost sets it to a band range test while
+    the band is out and clears it after. No per-tile buffer. What the defender loses is unchanged.
+- **Never overlaps Antifungal Rain:** a frost only starts its warning when the rain is idle and not
+  due within `WarnSeconds + DurationMax + RainGap`; a rain that comes due while a frost is out
+  waits until it has passed.
+- **HUD:** a FROST row in the map HUD's right column (LayoutOrder 5, under the Hivefall row) counts
+  down and shows how much of YOUR land is frozen (`myFrozen` in the WorldEvent state).
+- `GameServer` converts `frostLeft`, `frostDuration` and `frostElapsed` to real seconds like the
+  other world-event times; the client moves the band smoothly between updates.
