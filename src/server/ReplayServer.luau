@@ -119,6 +119,9 @@ function ReplayServer.finish(sim: any, result: any)
 	if ok and data then
 		last = data
 		lastMeta = Replay.meta(data, RCFG.ChunkBytes or 180 * 1024)
+		-- the map module this match was played on (the host may pick another next round)
+		local mapName = game:GetService("ReplicatedStorage"):GetAttribute("SporefallMap")
+		lastMeta.map = if type(mapName) == "string" then mapName else "WorldMap"
 		chunkCache = {}
 		print(string.format("[Sporefall] replay of match %d: %d snapshots, %d KB", data.id, #data.snaps, data.bytes // 1024))
 	else

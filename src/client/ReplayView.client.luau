@@ -492,8 +492,9 @@ end
 local function buildBase(grid: buffer)
 	local base = buffer.create(N * 4)
 	local WorldMap: any = nil
-	local mod = Shared:FindFirstChild("WorldMap")
-	if mod then
+	local mapName = if meta and type(meta.map) == "string" then meta.map else "WorldMap"
+	local mod = Shared:FindFirstChild(mapName)
+	if mod and mod:IsA("ModuleScript") then
 		local ok, res = pcall(require, mod)
 		if ok then
 			WorldMap = res
