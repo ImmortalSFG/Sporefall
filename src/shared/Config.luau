@@ -222,6 +222,36 @@ local Config = {
 		{ 120, 120, 255 }, -- periwinkle
 	},
 
+	-- World events (see WorldEvents.luau for the equation). Times are game seconds.
+	Rain = {
+		Enabled = true,
+		FirstAfter = 300, -- first rain warning this long into a match
+		IntervalMin = 240, -- then every 240..420 s (random)
+		IntervalMax = 420,
+		WarnSeconds = 15, -- warning banner before the rain
+		RainSeconds = 12, -- spores drain over this long
+		SoakSeconds = 20, -- regrowth stays slowed this long after the rain
+		-- severity(share) = MaxLoss * min(1, share / FullShare) ^ Power; 0 below SafeShare
+		MaxLoss = 0.6,
+		FullShare = 0.25,
+		Power = 2,
+		SafeShare = 0.01,
+		NutrientScale = 0.5, -- nutrients lost = severity * this
+		LandScale = 0.2, -- land lost = severity * this (outer edge to wilderness)
+	},
+	-- Hivefall: Robux strike that hits every colony (the buyer too) by the same share.
+	Hivefall = {
+		Enabled = true,
+		ProductId = 0, -- developer product id; 0 = not set up (free in Studio only)
+		SporeLoss = 0.5, -- every colony loses this share of its spores (and of its attacks in flight)
+		LandLoss = 0.25, -- ... and this share of its land, outer edge first
+		WarnSeconds = 10, -- server-wide countdown, with the buyer's name, before impact
+		MaxPerMatch = 1,
+		MinMatchSeconds = 180, -- locked for the first 3 minutes of a match
+		BlockAboveShare = 0.6, -- locked while any colony holds this much land (close to the 80% win)
+		PrivateOnly = false, -- true = only in private servers
+	},
+
 	-- HUD (R, G, B in 0..255)
 	UiPanelColor = { 6, 10, 32 },
 	UiPanelTransparency = 0.1,
