@@ -3929,3 +3929,70 @@ end)()
 		startBanner.Position = UDim2.new(0.5, 0, 0, dockTop - MARGIN - math.floor(44 * uiScale))
 	end)
 end)()
+
+----------------------------------------------------------------------------
+-- Invasion warning: a yellow border flashes around the screen while anyone
+-- is attacking you or a raft is headed for your land (Stats arg 15).
+;(function()
+	local YELLOW = Color3.fromRGB(255, 214, 40)
+	local holder = Instance.new("Frame")
+	holder.Name = "InvasionBorder"
+	holder.BackgroundTransparency = 1
+	holder.Size = UDim2.fromScale(1, 1)
+	holder.Active = false
+	holder.ZIndex = 50
+	holder.Visible = false
+	holder.Parent = gui
+	-- Four edges, each a solid strip fading toward the screen centre.
+	local edges: { Frame } = {}
+	type Spec = { pos: UDim2, size: UDim2, rot: number }
+	local specs: { Spec } = {
+		{ pos = UDim2.fromScale(0, 0), size = UDim2.new(1, 0, 0, 26), rot = 90 }, -- top
+		{ pos = UDim2.new(0, 0, 1, -26), size = UDim2.new(1, 0, 0, 26), rot = 270 }, -- bottom
+		{ pos = UDim2.fromScale(0, 0), size = UDim2.new(0, 26, 1, 0), rot = 0 }, -- left
+		{ pos = UDim2.new(1, -26, 0, 0), size = UDim2.new(0, 26, 1, 0), rot = 180 }, -- right
+	}
+	for _, sp in specs do
+		local f = Instance.new("Frame")
+		f.Position = sp.pos
+		f.Size = sp.size
+		f.BackgroundColor3 = YELLOW
+		f.BorderSizePixel = 0
+		f.Active = false
+		f.ZIndex = 50
+		f.Parent = holder
+		local g = Instance.new("UIGradient")
+		g.Rotation = sp.rot
+		g.Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 0),
+			NumberSequenceKeypoint.new(0.35, 0.45),
+			NumberSequenceKeypoint.new(1, 1),
+		})
+		g.Parent = f
+		table.insert(edges, f)
+	end
+	local incoming = 0
+	local lastSeen = 0
+	StatsEvent.OnClientEvent:Connect(function(...)
+		local n = select(15, ...)
+		incoming = if type(n) == "number" then n else 0
+		if incoming > 0 then
+			lastSeen = os.clock()
+		end
+	end)
+	local t = 0
+	RunService.RenderStepped:Connect(function(dt)
+		-- keep flashing for a moment after the last report, so it doesn't flicker
+		local on = os.clock() - lastSeen < 0.6
+		holder.Visible = on
+		if not on then
+			t = 0
+			return
+		end
+		t += dt
+		local pulse = 0.5 + 0.5 * math.sin(t * 7)
+		for _, f in edges do
+			f.BackgroundTransparency = 0.15 + 0.6 * (1 - pulse)
+		end
+	end)
+end)()
