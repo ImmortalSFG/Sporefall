@@ -16,6 +16,7 @@ local Match = require(Shared:WaitForChild("Match"))
 local Flags = require(Shared:WaitForChild("Flags"))
 local WorldEvents = require(Shared:WaitForChild("WorldEvents"))
 local Extras = require(script.Parent:WaitForChild("ExtrasServer")) -- recall, aid, emotes, teams, ships, hyphae
+local ReplayServer = require(script.Parent:WaitForChild("ReplayServer")) -- phase 6: match replays
 local MarketplaceService = game:GetService("MarketplaceService")
 local DataStoreService = game:GetService("DataStoreService")
 
@@ -560,6 +561,8 @@ local function notify(id: number, text: string, kind: string)
 	end
 end
 
+ReplayServer.init(net) -- phase 6: GetReplay RemoteFunction
+
 Extras.init({
 	net = net,
 	getSim = function()
@@ -838,6 +841,7 @@ local function step()
 	sim:tick()
 	tickWorld()
 	Extras.afterTick()
+	ReplayServer.observe(sim) -- phase 6
 end
 
 -- Changes from every tick of a frame go out as one delta (the change log
@@ -1058,6 +1062,7 @@ local function newMatch()
 	labels = Labels.new(sim)
 	worldEvents = WorldEvents.new(sim, Config, LAND_TILES, (Config.Seed or 1) + matchNumber * 104729)
 	Extras.newMatch()
+	ReplayServer.discard() -- phase 6: a match left without a winner keeps no replay
 	debugSpores = {}
 	debugNutrients = {}
 	queue = {}
@@ -1108,6 +1113,7 @@ local function startPlaying()
 	started = true
 	matchClock = 0
 	nextWinCheck = 1
+	ReplayServer.start(sim, matchNumber, LAND_TILES) -- phase 6
 	sendMatch(nil)
 end
 
@@ -1118,6 +1124,7 @@ local function endMatch(res: Match.Result)
 	phaseLeft = Config.EndScreenSeconds or 15
 	started = false
 	sim.attacks = {} -- frozen; nothing spreads on the win screen
+	ReplayServer.finish(sim, res) -- phase 6: becomes the last match's replay
 	sendMatch(nil)
 	print(string.format("[Sporefall] match %d won by %s (%s)", matchNumber, tostring(res.winner), res.reason))
 end

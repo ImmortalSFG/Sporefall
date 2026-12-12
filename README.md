@@ -452,3 +452,35 @@ Kept out of the big files: sim code in `src/shared/Fleet.luau` and `src/shared/H
 - Remotes: `Ships`, `Shots`, `Hyphae`, `Alert`, `Emote`, `Mode` (see the header of ExtrasServer.luau).
   Actions: `recall`, `aid`, `emote`, `chat`, `ship`, `fleet`, `mode`.
 - Tests: `luau tests/extras_test.luau` (42 checks, incl. 6 minutes of 40 bots with ships at ~0.6 ms/tick).
+
+## Phase 6: match replays
+
+Every finished match can be watched again as a timelapse.
+
+- **Recording** (`src/shared/Replay.luau`, pure and deterministic; `src/server/ReplayServer.luau`):
+  GameServer starts a `Replay.Recorder` when a match starts playing, calls `observe` after every
+  sim tick and `finish` at the win (a match abandoned without a winner keeps no replay). Every
+  `Replay.Interval` (4) game seconds the owner grid is stored: every `KeyEvery`-th (16th) snapshot as
+  a full RLE key, the rest as deltas against the previous snapshot (skip / count headers + RLE of
+  the changed runs; short unchanged gaps are folded in). Each snapshot also stores the top 5
+  colonies (id, land share); colonies get a name and colour. Events: weapon launches (with target
+  tile and weapon), eliminations, pacts, betrayals and the win. Memory is bounded: past
+  `MaxBytes` (4 MB) or `MaxSnapshots` (480) every other snapshot is dropped, the rest re-encoded and
+  the interval doubled, so any match length fits (a 5-minute 40-colony match is ~0.3 MB; keys
+  ~25 KB, deltas ~2.6 KB; recording costs ~0.05 ms per tick). Only the last finished match is kept.
+- **Transfer**: RemoteFunction `GetReplay`: `("info")` -> `{id, duration, snapshots}`, `("meta")` ->
+  times, key flags, packed tops / events buffers, colonies and the chunk table, `("chunk", id, k)` ->
+  one buffer of consecutive snapshots of at most `ChunkBytes` (180 KB). Rate-limited per player.
+- **Viewer** (`src/client/ReplayView.client.luau`): a **WATCH REPLAY** button appears under the win
+  screen, and **WATCH LAST MATCH** in the right column during the next germination (and while the
+  server waits for players). Full-screen, its own EditableImage with the same terrain palette and
+  colony tinting as the map. Play / pause (Space), speed 1x / 2x / 4x / 8x (1x =
+  `GameSecondsPerSecond`, 8 game seconds per second), a scrub bar with event markers (red ticks =
+  weapons, green = pacts, orange = betrayals, grey = wiped out, gold = win) and a loaded-so-far
+  band, timer, live top 5, event feed, red rings where weapons were aimed, close (X / Esc).
+  Playback starts once the first chunk is in; only changed tiles are repainted.
+- Tuning: `Config.Replay` (Enabled, Interval, KeyEvery, MaxBytes, MaxSnapshots, MaxEvents,
+  TopCount, ChunkBytes, GameSecondsPerSecond).
+- Test: `luau tests/replay_test.luau` (43 checks: exact round trip of every snapshot on the
+  1000 x 460 map with 40 wild colonies, seeks across keys, size budget, delta edge cases, events,
+  chunking, packed meta, thinning under a tight budget, determinism).
