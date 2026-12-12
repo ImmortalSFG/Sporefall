@@ -350,21 +350,25 @@ end)
 ----------------------------------------------------------------------------
 -- Incoming Symbiosis requests: a card each with Accept / Decline
 
+-- Top centre, under the banner / colony info: at most two cards side by
+-- side, plus a "+N MORE" note (all of them are in the Symbiosis panel, P).
 local requestHolder = Instance.new("Frame")
 requestHolder.Name = "Requests"
 requestHolder.BackgroundTransparency = 1
-requestHolder.AnchorPoint = Vector2.new(1, 0.5)
-requestHolder.Position = UDim2.new(1, -12, 0.55, 0)
-requestHolder.Size = UDim2.fromOffset(260, 300)
-requestHolder.Parent = gui
-scaled(requestHolder)
+requestHolder.Size = UDim2.fromOffset(560, 0)
+requestHolder.AutomaticSize = Enum.AutomaticSize.Y
+requestHolder.LayoutOrder = 5
+requestHolder.Parent = topStack
 do
 	local l = Instance.new("UIListLayout")
+	l.FillDirection = Enum.FillDirection.Horizontal
+	l.HorizontalAlignment = Enum.HorizontalAlignment.Center
+	l.VerticalAlignment = Enum.VerticalAlignment.Center
 	l.Padding = UDim.new(0, 6)
-	l.VerticalAlignment = Enum.VerticalAlignment.Bottom
 	l.SortOrder = Enum.SortOrder.LayoutOrder
 	l.Parent = requestHolder
 end
+local MAX_REQUEST_CARDS = 2
 
 local function sendPact(id: number, op: number)
 	Action:FireServer("pact", id, op)
@@ -372,16 +376,23 @@ end
 
 local function rebuildRequests()
 	for _, c in requestHolder:GetChildren() do
-		if c:IsA("Frame") then
+		if c:IsA("GuiObject") then
 			c:Destroy()
 		end
 	end
+	if #incoming > MAX_REQUEST_CARDS then
+		local more = label("More", requestHolder, 12, ACCENT)
+		more.Size = UDim2.fromOffset(40, 62)
+		more.TextWrapped = true
+		more.LayoutOrder = 99
+		more.Text = string.format("+%d\n(P)", #incoming - MAX_REQUEST_CARDS)
+	end
 	for k, from in incoming do
-		if k > 4 then
+		if k > MAX_REQUEST_CARDS then
 			break
 		end
 		local card = panel("Request", requestHolder)
-		card.Size = UDim2.fromOffset(260, 62)
+		card.Size = UDim2.fromOffset(250, 62)
 		card.LayoutOrder = k
 		local t = label("Text", card, 13, TEXT)
 		t.Position = UDim2.fromOffset(10, 6)
@@ -391,13 +402,13 @@ local function rebuildRequests()
 		t.Text = string.format('<font color="#%s">%s</font> ASKS FOR SYMBIOSIS', colorOf(from):ToHex(), string.upper(nameOf(from)))
 		local yes = button("Accept", card, "ACCEPT", GOOD)
 		yes.Position = UDim2.fromOffset(10, 30)
-		yes.Size = UDim2.fromOffset(115, 24)
+		yes.Size = UDim2.fromOffset(110, 24)
 		yes.Activated:Connect(function()
 			sendPact(from, 1)
 		end)
 		local no = button("Decline", card, "DECLINE", DANGER)
-		no.Position = UDim2.fromOffset(135, 30)
-		no.Size = UDim2.fromOffset(115, 24)
+		no.Position = UDim2.fromOffset(130, 30)
+		no.Size = UDim2.fromOffset(110, 24)
 		no.Activated:Connect(function()
 			sendPact(from, 2)
 		end)
@@ -790,26 +801,44 @@ end
 ----------------------------------------------------------------------------
 -- Left buttons follow the bottom of the map HUD's colony panel.
 
-local colonyPanel: GuiObject? = nil
+-- They live in the map HUD's LeftStack (one column on the left edge, below
+-- the colony panel), so they can never overlap it; the Symbiosis panel's
+-- height shrinks so the whole column stays above the bottom dock. Pact
+-- requests move into the HUD too, between the leaderboard and the weapons.
+
+local hud: ScreenGui? = nil
 local function placeLeft()
-	if not colonyPanel then
+	if not hud then
 		local g = playerGui:FindFirstChild("SporefallGui")
-		local c = g and g:FindFirstChild("ColonyPanel")
-		if c and c:IsA("GuiObject") then
-			colonyPanel = c
+		local stack = g and g:FindFirstChild("LeftStack")
+		if not (g and stack) then
+			return
 		end
+		hud = g :: ScreenGui
+		-- Each panel keeps its own UIScale; the stack itself is not scaled.
+		leftBar.LayoutOrder = 2
+		leftBar.Size = UDim2.fromOffset(320, 28)
+		leftBar.Parent = stack
+		pactPanel.LayoutOrder = 3
+		pactPanel.Size = UDim2.fromOffset(320, 420)
+		pactPanel.Parent = stack
 	end
-	local cp = colonyPanel
-	local bottom = if cp then cp.AbsolutePosition.Y + cp.AbsoluteSize.Y else 300
+	local g = hud :: ScreenGui
 	local k = if #scales > 0 then scales[1].Scale else 1
-	leftBar.Position = UDim2.fromOffset(12, bottom + math.floor(8 * k))
-	local top = bottom + math.floor(44 * k)
-	pactPanel.Position = UDim2.fromOffset(12, top)
-	-- Fit the screen, leaving room for the Studio debug panel in the corner.
-	local cam = workspace.CurrentCamera
-	local screenH = if cam then cam.ViewportSize.Y else 900
-	local room = (screenH - top - 110 * k) / k
-	pactPanel.Size = UDim2.fromOffset(360, math.clamp(room, 180, 420))
+	-- Symbiosis panel height: what is left above the dock after the rest of the column.
+	local dock = g:FindFirstChild("Dock") :: GuiObject?
+	local stack = g:FindFirstChild("LeftStack") :: GuiObject?
+	local limit = if dock then dock.AbsolutePosition.Y - 12 else (g.AbsoluteSize.Y - 12)
+	if pactPanel.Visible and stack then
+		local others = 0
+		for _, c in stack:GetChildren() do
+			if c:IsA("GuiObject") and c.Visible and c ~= pactPanel then
+				others += c.AbsoluteSize.Y + 8
+			end
+		end
+		local room = (limit - stack.AbsolutePosition.Y - others - 8) / k
+		pactPanel.Size = UDim2.fromOffset(320, math.clamp(room, 160, 420))
+	end
 end
 
 ----------------------------------------------------------------------------
