@@ -790,26 +790,54 @@ end
 ----------------------------------------------------------------------------
 -- Left buttons follow the bottom of the map HUD's colony panel.
 
-local colonyPanel: GuiObject? = nil
+-- They live in the map HUD's LeftStack (one column on the left edge, below
+-- the colony panel), so they can never overlap it; the Symbiosis panel's
+-- height shrinks so the whole column stays above the bottom dock. Pact
+-- requests move into the HUD too, between the leaderboard and the weapons.
+
+local hud: ScreenGui? = nil
 local function placeLeft()
-	if not colonyPanel then
+	if not hud then
 		local g = playerGui:FindFirstChild("SporefallGui")
-		local c = g and g:FindFirstChild("ColonyPanel")
-		if c and c:IsA("GuiObject") then
-			colonyPanel = c
+		local stack = g and g:FindFirstChild("LeftStack")
+		if not (g and stack) then
+			return
 		end
+		hud = g :: ScreenGui
+		-- Each panel keeps its own UIScale; the stack itself is not scaled.
+		leftBar.LayoutOrder = 2
+		leftBar.Size = UDim2.fromOffset(320, 28)
+		leftBar.Parent = stack
+		pactPanel.LayoutOrder = 3
+		pactPanel.Size = UDim2.fromOffset(320, 420)
+		pactPanel.Parent = stack
+		requestHolder.Parent = g
 	end
-	local cp = colonyPanel
-	local bottom = if cp then cp.AbsolutePosition.Y + cp.AbsoluteSize.Y else 300
+	local g = hud :: ScreenGui
 	local k = if #scales > 0 then scales[1].Scale else 1
-	leftBar.Position = UDim2.fromOffset(12, bottom + math.floor(8 * k))
-	local top = bottom + math.floor(44 * k)
-	pactPanel.Position = UDim2.fromOffset(12, top)
-	-- Fit the screen, leaving room for the Studio debug panel in the corner.
-	local cam = workspace.CurrentCamera
-	local screenH = if cam then cam.ViewportSize.Y else 900
-	local room = (screenH - top - 110 * k) / k
-	pactPanel.Size = UDim2.fromOffset(360, math.clamp(room, 180, 420))
+	-- Symbiosis panel height: what is left above the dock after the rest of the column.
+	local dock = g:FindFirstChild("Dock") :: GuiObject?
+	local stack = g:FindFirstChild("LeftStack") :: GuiObject?
+	local limit = if dock then dock.AbsolutePosition.Y - 12 else (g.AbsoluteSize.Y - 12)
+	if pactPanel.Visible and stack then
+		local others = 0
+		for _, c in stack:GetChildren() do
+			if c:IsA("GuiObject") and c.Visible and c ~= pactPanel then
+				others += c.AbsoluteSize.Y + 8
+			end
+		end
+		local room = (limit - stack.AbsolutePosition.Y - others - 8) / k
+		pactPanel.Size = UDim2.fromOffset(320, math.clamp(room, 160, 420))
+	end
+	-- Requests: right edge, between the leaderboard and the weapons panel.
+	local right = g:FindFirstChild("RightColumn") :: GuiObject?
+	local weapons = g:FindFirstChild("Weapons") :: GuiObject?
+	local top = if right then right.AbsolutePosition.Y + right.AbsoluteSize.Y + 12 else 300
+	local bottom = if weapons and weapons.Visible then weapons.AbsolutePosition.Y - 12 else limit
+	requestHolder.AnchorPoint = Vector2.new(1, 1)
+	requestHolder.Position = UDim2.new(1, -12, 0, bottom)
+	requestHolder.Size = UDim2.fromOffset(260, math.max(0, (bottom - top) / k))
+	requestHolder.ClipsDescendants = true
 end
 
 ----------------------------------------------------------------------------
