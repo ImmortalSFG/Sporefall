@@ -528,7 +528,8 @@ local function sendStats()
 				sim:netRegrowth(p) * perSecond, -- 11: sporesPerSecond
 				sim:income(p) * perSecond, -- 12: nutrientsPerSecond (land income; trade comes on top)
 				started, -- 13: true only while the match is being played (phase 5)
-				sim:attacksOf(id) -- 14: your attacks { target, spores, enemy } for the battle indicator
+				sim:attacksOf(id), -- 14: your attacks { target, spores, enemy } for the battle indicator
+				sim:incomingSpores(id) -- 15: spores invading you (land attacks + rafts), for the warning border
 			)
 		end
 	end
@@ -888,6 +889,14 @@ local function flush()
 	end
 	if sim:takePactsChanged() then
 		sendPacts()
+	end
+	for _, c in sim:takeConquests() do
+		notify(
+			c.winner,
+			string.format("You conquered %s! +%d nutrients", colonyName(c.loser), c.bonus + c.loot),
+			"good"
+		)
+		notify(c.loser, string.format("%s wiped out your colony", colonyName(c.winner)), "bad")
 	end
 	local now = os.clock()
 	if sim:takeConstructionChanged() or (#sim.construction > 0 and now - lastConstructionSend >= 0.5) then

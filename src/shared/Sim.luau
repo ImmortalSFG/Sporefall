@@ -29,6 +29,7 @@ export type Player = {
 	tradeIncome: number, -- nutrients earned from Drift Pods so far
 	regrowthMul: number?, -- WorldEvents: Antifungal Rain slows regrowth (nil = 1)
 	frostMul: number?, -- WorldEvents: Frost Season, share of land outside the band (nil = 1)
+	peakTiles: number, -- most tiles it ever held (sizes the conquest bonus)
 }
 
 -- A building on one land tile (phase 3). kind is a key of config.Growths.
@@ -185,6 +186,7 @@ export type SimState = typeof(setmetatable(
 		-- Phase 6 Frost Season: optional spore-cost multiplier for taking tile i
 		-- (WorldEvents sets it while a frost band is out; nil = always 1)
 		tileCostHook: ((i: number) -> number)?,
+		conquests: { { winner: number, loser: number, bonus: number, loot: number } },
 	},
 	Sim
 ))
@@ -337,6 +339,7 @@ function Sim.new(map: any, config: any, seed: number?): SimState
 		alerts = {},
 		lastAid = {},
 		tileCostHook = nil :: ((i: number) -> number)?, -- Phase 6 Frost Season
+		conquests = {},
 	}, Sim)
 	if self.rngState <= 0 then
 		self.rngState += 2147483646
@@ -483,13 +486,22 @@ function Sim.setOwner(self: SimState, i: number, newOwner: number)
 		buffer.writeu32(tilePos, last * 4, slot)
 		list[#list] = nil
 		if oldP.tiles == 0 and newP and oldP.spawned then
-			-- Whoever takes the last tile takes the colony's nutrients.
-			newP.nutrients += oldP.nutrients
+			-- Whoever takes the last tile takes the colony's nutrients, plus a
+			-- conquest bonus that grows with the biggest it ever was.
+			local loot = oldP.nutrients
+			local bonus = math.floor(
+				(self.config.ConquestBonusBase or 0) + (self.config.ConquestBonusPerTile or 0) * oldP.peakTiles + 0.5
+			)
+			newP.nutrients += loot + bonus
 			oldP.nutrients = 0
+			table.insert(self.conquests, { winner = newOwner, loser = old, bonus = bonus, loot = loot })
 		end
 	end
 	if newP then
 		newP.tiles += 1
+		if newP.tiles > newP.peakTiles then
+			newP.peakTiles = newP.tiles
+		end
 		local list = newP.tileList
 		local slot = #list + 1
 		list[slot] = i
@@ -741,6 +753,7 @@ function Sim.addPlayer(self: SimState, id: number, name: string, isBot: boolean?
 		growths = {},
 		growthLevels = {},
 		tradeIncome = 0,
+		peakTiles = 0,
 	}
 	self.players[id] = p
 	return p
@@ -824,6 +837,7 @@ function Sim.respawnPlayer(self: SimState, id: number, i: number): boolean
 	p.spores = self.config.StartSpores
 	p.nutrients = self.config.StartNutrients or 0
 	p.tradeIncome = 0
+	p.peakTiles = 0
 	p.growths = {}
 	p.growthLevels = {}
 	p.alive = true
@@ -1142,6 +1156,23 @@ function Sim.attacksOf(self: SimState, id: number): { { target: number, spores: 
 	return out
 end
 
+-- Spores coming at colony `id` right now: land attacks on it plus rafts
+-- (naval invasions) headed for its land. 0 when nobody is invading.
+function Sim.incomingSpores(self: SimState, id: number): number
+	local n = 0
+	for _, a in self.attacks do
+		if a.target == id then
+			n += a.spores
+		end
+	end
+	for _, r in self.rafts do
+		if r.kind == "raft" and buffer.readu8(self.owner, r.dest) == id then
+			n += r.spores
+		end
+	end
+	return math.floor(n)
+end
+
 ----------------------------------------------------------------------------
 -- Tick
 
@@ -1198,6 +1229,36 @@ function Sim.defenseAt(self: SimState, i: number): (number, number)
 	local d = self.players[target]
 	local lvl = if d then wallLevelAt(self, i, d) else 0
 	return wallCostMul(self, tm, lvl), 1 + self.wallSlow * lvl
+end
+
+-- Thriving: a colony whose spore pool sits in the optimal band
+-- (Config.OptimalFill, the green zone on the spore bar) earns
+-- ThriveNutrientBonus more nutrients, attacks for ThriveAttackDiscount less
+-- and is ThriveDefenseBonus harder to take.
+function Sim.isThriving(self: SimState, id: number): boolean
+	local p = self.players[id]
+	if not p or not p.alive or not p.spawned or p.tiles <= 0 then
+		return false
+	end
+	local cap = self:sporeCap(p)
+	if cap <= 0 then
+		return false
+	end
+	local band = self.config.OptimalFill
+	local fill = p.spores / cap
+	return band ~= nil and fill >= (band.low or 0) and fill <= (band.high or 1)
+end
+
+-- Cost multiplier from the Thriving perks of the attacker and the defender.
+local function thriveMul(self: SimState, attacker: number, target: number): number
+	local mul = 1
+	if self:isThriving(attacker) then
+		mul *= 1 - (self.config.ThriveAttackDiscount or 0)
+	end
+	if target ~= NEUTRAL and self:isThriving(target) then
+		mul *= 1 + (self.config.ThriveDefenseBonus or 0)
+	end
+	return mul
 end
 
 -- Spores it costs to take tile i from `target`: tileCost scaled by terrain
@@ -1261,6 +1322,7 @@ local function stepAttack(self: SimState, atk: Attack): boolean -- returns false
 	if self:isParasite(atk.attacker) then
 		baseCost *= self.config.BetrayerAttackCostMul or 1 -- betrayers' attacks are weaker for a while
 	end
+	baseCost *= thriveMul(self, atk.attacker, atk.target)
 	local owner = self.owner
 	local terrain = self.terrain
 	local target = atk.target
@@ -1583,6 +1645,14 @@ function Sim.constructionSnapshot(self: SimState): { { tile: number, kind: strin
 end
 
 -- True once after any construction started, finished or was lost.
+-- Colonies wiped out since the last call: who took the last tile, the
+-- conquest bonus and the nutrients looted.
+function Sim.takeConquests(self: SimState): { { winner: number, loser: number, bonus: number, loot: number } }
+	local list = self.conquests
+	self.conquests = {}
+	return list
+end
+
 function Sim.takeConstructionChanged(self: SimState): boolean
 	local d = self.constructionDirty
 	self.constructionDirty = false
@@ -2065,6 +2135,7 @@ local function landRaft(self: SimState, r: Raft)
 	if self:isParasite(r.owner) then
 		cost *= self.config.BetrayerAttackCostMul or 1
 	end
+	cost *= thriveMul(self, r.owner, target)
 	if r.spores < cost then
 		if defender then
 			defender.spores = math.max(0, defender.spores - r.spores * self.config.DefenderLossShare)
@@ -2962,7 +3033,11 @@ function Sim.income(self: SimState, p: Player): number
 	if not p.alive or not p.spawned then
 		return 0
 	end
-	return self.config.BaseNutrients + self.config.NutrientsPerTile * p.tiles
+	local base = self.config.BaseNutrients + self.config.NutrientsPerTile * p.tiles
+	if self:isThriving(p.id) then
+		base *= 1 + (self.config.ThriveNutrientBonus or 0)
+	end
+	return base
 end
 
 -- A random tile owned by `id` (or -1). Deterministic via sim:random().

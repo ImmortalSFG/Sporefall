@@ -609,3 +609,17 @@ Every finished match can be watched again as a timelapse.
 - Test: `luau tests/replay_test.luau` (43 checks: exact round trip of every snapshot on the
   1000 x 460 map with 40 wild colonies, seeks across keys, size budget, delta edge cases, events,
   chunking, packed meta, thinning under a tight budget, determinism).
+## Thriving (green zone bonus)
+
+When your spore pool is inside the optimal band (`Config.OptimalFill`, the green zone on the spore bar), your colony is **Thriving**:
+- Regrowth runs at its peak.
+- Land nutrients go up by `ThriveNutrientBonus` (+30%).
+- Your attacks and naval landings cost `ThriveAttackDiscount` fewer spores per tile (-10%).
+- Your land costs attackers `ThriveDefenseBonus` more (+15%).
+
+The band glows and reads THRIVING, and the hint line lists the perks. This is `Sim.isThriving`.
+
+## Conquest bonus and invasion warning
+
+- **Conquest:** taking a colony's last tile pays you its nutrients plus `ConquestBonusBase` (1000) and `ConquestBonusPerTile` (2) for each tile it held at its biggest. The winner gets a notice with the total, and the loser is told who wiped them out (`Sim.takeConquests`).
+- **Invasion warning:** a yellow border flashes around the screen while any land attack or raft is coming at you. This comes from Stats arg 15, `Sim.incomingSpores`.

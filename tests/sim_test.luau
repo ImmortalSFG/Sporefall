@@ -157,7 +157,8 @@ do
 	local n0, t0 = p1.nutrients, p1.tiles
 	e:tick()
 	local small = p1.nutrients - n0
-	check("nutrients income formula", math.abs(small - (Config.BaseNutrients + Config.NutrientsPerTile * t0)) < 1e-9)
+	local thriveMul = if e:isThriving(1) then 1 + (Config.ThriveNutrientBonus or 0) else 1 -- green-zone bonus
+	check("nutrients income formula", math.abs(small - (Config.BaseNutrients + Config.NutrientsPerTile * t0) * thriveMul) < 1e-9)
 	for t = 1, 60 * TPS do
 		if t % (2 * TPS) == 1 then
 			e:attack(1, neutralNeighbor(e, 1), 0.5)
