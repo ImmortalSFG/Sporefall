@@ -281,14 +281,53 @@ end
 local CFG: any = Config -- for optional keys that may not exist yet
 
 -- Optional terrain / country data from the generated world map.
+-- The server names the map module in ReplicatedStorage's "SporefallMap"
+-- attribute (the host can pick a continent map before a match).
 local WorldMap: any = nil
 do
-	local mod = Shared:FindFirstChild("WorldMap") or Shared:WaitForChild("WorldMap", 10)
+	local name = ReplicatedStorage:GetAttribute("SporefallMap")
+	local mod = Shared:FindFirstChild(if type(name) == "string" then name else "WorldMap")
+		or Shared:WaitForChild(if type(name) == "string" then name else "WorldMap", 10)
 	if mod and mod:IsA("ModuleScript") then
 		local ok, res = pcall(require, mod)
 		if ok and type(res) == "table" then
 			WorldMap = res
 		end
+	end
+	-- A new map means a new grid size, image and HUD: restart every client
+	-- script (and their screens) so they start over on the new map. Also when
+	-- the snapshot and the module disagree (the map changed in between).
+	local loaded = name
+	local reloading = false
+	local function reload()
+		if reloading then
+			return
+		end
+		reloading = true
+		local folder = script.Parent
+		for _, s in folder:GetChildren() do
+			if s:IsA("LocalScript") and s ~= script then
+				local c = s:Clone()
+				s:Destroy()
+				c.Parent = folder
+			end
+		end
+		for _, g in playerGui:GetChildren() do
+			if g:IsA("ScreenGui") and string.sub(g.Name, 1, 9) == "Sporefall" then
+				g:Destroy()
+			end
+		end
+		local me = script:Clone()
+		me.Parent = folder
+		script:Destroy()
+	end
+	ReplicatedStorage:GetAttributeChangedSignal("SporefallMap"):Connect(function()
+		if ReplicatedStorage:GetAttribute("SporefallMap") ~= loaded then
+			reload()
+		end
+	end)
+	if WorldMap and (WorldMap.Width ~= w or WorldMap.Height ~= h) then
+		task.defer(reload)
 	end
 end
 
@@ -419,7 +458,7 @@ end
 local function paint(i: number)
 	local o = buffer.readu8(owner, i)
 	local p = i * 4
-	if o == WATER or o == NEUTRAL then
+	if o == WATER or o == NEUTRAL or o == 253 then -- 253: the void edge of a continent map
 		buffer.writeu32(pixels, p, buffer.readu32(basePx, p))
 		return
 	end
@@ -595,6 +634,9 @@ local function tileUnderMouse(): number?
 	end
 	local x = math.clamp(math.floor(rel.X * w), 0, w - 1)
 	local y = math.clamp(math.floor(rel.Y * h), 0, h - 1)
+	if buffer.readu8(owner, y * w + x) == 253 then
+		return nil -- the void edge of a continent map: nothing there
+	end
 	return y * w + x
 end
 

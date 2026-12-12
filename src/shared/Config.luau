@@ -162,7 +162,19 @@ local Config = {
 	TradeMaxSearch = 12000, -- A* node cap for a trade route (routes are cached; longer ones are skipped)
 	TradePathfindsPerTick = 1, -- new (uncached) trade routes searched per tick
 
-	MaxPlayers = 250, -- ids 1..250; 0 = neutral land, 255 = water
+	MaxPlayers = 250, -- ids 1..250; 0 = neutral land, 253 = void map edge, 254 = withered, 255 = water
+
+	-- Maps the host can pick before a match (module names in Shared, made by
+	-- tools/make_worldmap.py; continent maps: --region NAME). First = default.
+	Maps = {
+		{ module = "WorldMap", name = "World" },
+		{ module = "MapEurope", name = "Europe" },
+		{ module = "MapNorthAmerica", name = "North America" },
+		{ module = "MapSouthAmerica", name = "South America" },
+		{ module = "MapAfrica", name = "Africa" },
+		{ module = "MapAsia", name = "Asia" },
+		{ module = "MapOceania", name = "Oceania" },
+	},
 
 	-- Phase 5: match flow and Symbiosis pacts
 	GerminationSeconds = 30, -- spawn-picking phase at the start of each match (the map is frozen)

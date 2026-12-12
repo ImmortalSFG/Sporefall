@@ -54,6 +54,18 @@ the more land you hold.
   Rivers are water: land attacks cannot cross them, rafts can (they sail up and down
   rivers to the sea), and docks fit on their banks. A spawn only claims land it can
   reach over land, so spawning on a river bank stays on that bank.
+- **Continent maps**: besides the world map, the host can pick Europe, North America,
+  South America, Africa, Asia or Oceania (MAP picker under the banner before a match, or
+  on the win screen for the next one; `Config.Maps`). They are 4-5x more detailed
+  (820-960 tiles wide, about 530k-600k tiles each, tiles shrunk east-west by cos(latitude)
+  so shapes look right), use the 10m Natural Earth rivers up to scalerank 5 (Elbe, Loire,
+  Vistula, Ebro, ...) and get one wild colony per country on them. They don't wrap
+  east-west: `Wrap = false` makes Sim turn column 0 into void (owner 253), which nobody can
+  own, cross, sail or target. When the map changes, every client script restarts on the new
+  map (MapView watches ReplicatedStorage's `SporefallMap` attribute). Generate one with
+  `python tools/make_worldmap.py --region europe` (regions: europe, northamerica,
+  southamerica, africa, asia, oceania; about 5 minutes each). Each module is about 1.2 MB
+  of source, all replicated to clients; only the chosen one is required.
 - **Rafts**: send a share of your spores by sea to any land tile that is not yours
   and touches water (left click across water, or NAVAL INVASION in the right-click
   menu; right click works on wild coasts too). No dock needed: the raft leaves from
