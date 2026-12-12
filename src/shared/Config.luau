@@ -73,7 +73,7 @@ local Config = {
 
 	-- Phase 3: growths (buildings), rafts and trade. Costs are in nutrients;
 	-- see GrowthCost below (each level of a kind you own makes the next dearer).
-	GrowthOrder = { "fruiting", "wall", "dock", "pit", "net" }, -- kindIndex for Action("build", tile, kindIndex)
+	GrowthOrder = { "fruiting", "wall", "dock", "pit", "net", "node" }, -- kindIndex for Action("build", tile, kindIndex)
 	Growths = {
 		fruiting = {
 			name = "Fruiting Body",
@@ -115,6 +115,13 @@ local Config = {
 			baseCost = 2500,
 			radius = 40, -- tiles; fires once at each enemy bomb passing within this range
 			interceptChance = { 0.5, 0.7, 0.85 }, -- by level
+		},
+		node = {
+			name = "Hyphal Node",
+			buildSeconds = 8, -- time to build or upgrade (no level cap)
+			desc = "Grows hyphae (living rails) over your land to your and your allies' buildings within 30 tiles. Sap pulses run along them and pay nutrients on arrival, more when they reach an ally.",
+			baseCost = 1500,
+			radius = 30, -- links to buildings within this many tiles over your / allied land
 		},
 	},
 	-- Phase 4: superweapons. Launched from a Blight Pit; any tile is a target.
@@ -160,6 +167,7 @@ local Config = {
 	MaxRaftsPerPlayer = 3,
 	RaftMaxSearch = 80000, -- A* node cap for a raft path (~2 us per node: Brittany to Japan is ~55k)
 	BotRaftMaxSearch = 16000, -- smaller cap for wild colonies' rafts (they only aim nearby)
+	RaftLaunchCandidates = 1, -- rafts need no dock: they leave from your coastal tile (on the same water) nearest the landing spot
 	SeaPathWeight = 1.5, -- A* heuristic weight (>1: much faster, paths a little longer than shortest)
 	TradeIntervalTicks = 100, -- each dock may launch a Drift Pod this often (10 s at 1x)
 	TradeSpeed = 2, -- tiles per tick
@@ -169,7 +177,170 @@ local Config = {
 	TradeMaxSearch = 12000, -- A* node cap for a trade route (routes are cached; longer ones are skipped)
 	TradePathfindsPerTick = 1, -- new (uncached) trade routes searched per tick
 
-	MaxPlayers = 250, -- ids 1..250; 0 = neutral land, 255 = water
+	-- Missing genre basics (Extras): recall, aid, spawn shield, emotes, teams
+	RecallKeep = 0.8, -- recalling an attack brings back this share of its spores
+	ShieldSeconds = 10, -- "fresh sprout" shield after planting: nobody can attack, raft, launch or shoot at you
+	AidMinSeconds = 1, -- at most one aid shipment per second per colony
+	Emotes = { "👋", "😂", "😡", "🤝", "💀", "🍄", "❤️", "👀", "🔥", "😭" },
+	QuickChat = { "Help me!", "Attack %s!", "Truce?", "Thanks!", "Watch out!", "Good game!", "Join me!", "Leave me alone!" },
+	QuickChatTargeted = { [2] = true }, -- these lines name a target colony (and mark it for your allies)
+	TargetMarkSeconds = 20, -- an "Attack X!" mark stays on X for your allies this long
+	EmoteCooldownSeconds = 1.5,
+	GameModes = { "Free for all", "2 teams", "3 teams", "4 teams" }, -- Action("mode", index), host only, before play
+	TeamNames = { "Red Caps", "Blue Gills", "Gold Morels", "Green Molds" },
+	TeamColors = { { 255, 80, 80 }, { 80, 160, 255 }, { 255, 210, 70 }, { 90, 255, 120 } },
+
+	-- Hyphae (Hyphal Node): living rails carrying sap pulses (trade by land)
+	HyphaeRelinkTicks = 10, -- links are rebuilt this often
+	PulseIntervalTicks = 80, -- each node sends a pulse this often (8 s at 1x)
+	PulseSpeed = 1.5, -- tiles per tick
+	PulseBaseNutrients = 20, -- paid on arrival: (base + perTile * length) * node level
+	PulseNutrientsPerTile = 1,
+	PulseAllyBonus = 1.0, -- a pulse to an ally's building pays its owner this share too (and the sender the full value)
+
+	-- Spore warships (Sporeships): built at a Spore Dock, repaired at docks
+	ShipOrder = { "sporeship" },
+	Ships = {
+		sporeship = {
+			name = "Sporeship",
+			desc = "A fungal warship. Needs a Spore Dock. Loots enemy trade pods for nutrients, escorts your rafts (carrying them and taking the hits), shoots enemy ships, rafts and coastal buildings, and goes home to a dock to heal when hurt. Click it, then click water to send it there.",
+			baseCost = 2500, -- x ShipCostGrowth per ship you own
+			hp = 1000,
+			speed = 1.0, -- tiles per tick
+			range = 12, -- shoots and hunts within this many tiles
+			huntRange = 24, -- chases trade pods this far from its patrol point
+			damage = 90, -- per shot at ships
+			buildingDamage = 60, -- per shot at buildings (a building loses a level every BuildingHp)
+			raftDamage = 150, -- spores knocked off a raft per shot
+			reloadTicks = 10,
+			stealShare = 0.8, -- share of a stolen pod's value the ship's owner gets
+			repairPerTick = 8,
+			retreatShare = 0.35, -- goes home to repair below this share of hp
+			patrolRadius = 12,
+		},
+	},
+	ShipCostGrowth = 1.5,
+	ShipsPerDockLevel = 2, -- each dock level allows this many ships
+	BuildingHp = 300, -- ship damage a building takes per lost level
+	DockGuardRange = 8, -- docks shoot enemy ships this close
+	DockGuardDamage = 30, -- per dock level, every ShipReloadTicks
+	DockRaftRange = 12, -- docks also shoot enemy spore rafts this close ...
+	DockRaftDamage = 120, -- ... knocking off this many spores per dock level ...
+	DockRaftReloadTicks = 5, -- ... this often (an escorting Sporeship takes the hit instead)
+	EscortRange = 40, -- a new raft gets your nearest free Sporeship within this many tiles as escort
+	EscortJoinRange = 6, -- within this many tiles the escort picks the raft up at once
+	EscortCatchUpSpeed = 2, -- tiles per tick while the escort sails to the raft
+	EscortDamageShare = 0.5, -- an escort takes this share of the damage meant for its raft
+	ShipPathMaxSearch = 30000,
+	ShipScanTicks = 5,
+	BotShipChance = 0.15, -- each think, a wild colony with a dock and spare nutrients may build a ship
+
+	-- Phase 6: wild colony difficulty, picked by the host before a match
+	-- (Action("difficulty", index)). Knobs: see DIFF_DEFAULTS in Bots.luau.
+	BotDifficultyOrder = { "Easy", "Normal", "Hard", "Brutal" },
+	BotDefaultDifficulty = 2, -- Normal
+	BotShipMaxSearch = 6000, -- A* node cap when a wild colony sends a Sporeship somewhere
+	BotLeaderAlarmShare = 0.45, -- a colony holding this share of the land (nearing the 80% win) becomes everyone's target
+	BotDifficulties = {
+		-- The pre-phase-6 wild colonies: no weapons, simple rafts and ships.
+		Easy = {
+			thinkMul = 1,
+			buildEvery = 3,
+			react = 0,
+			smart = 0,
+			weapons = false,
+			maxNets = 0,
+			navalSmart = false,
+			shipMode = "basic",
+			maxShips = 2,
+			shipMargin = 2,
+			nodes = false,
+		},
+		Normal = {
+			thinkMul = 1,
+			buildEvery = 3,
+			react = 0.5,
+			smart = 0.5,
+			weapons = true,
+			weaponEvery = 6,
+			launchChance = 0.4,
+			launchGapSeconds = 90,
+			maxPits = 1,
+			pitMinTiles = 800,
+			reserve = 1.5,
+			maxNets = 1,
+			navalSmart = true,
+			raftCooldownSeconds = 30,
+			maxRafts = 1,
+			shipMode = "smart",
+			maxShips = 2,
+			shipMargin = 1.5,
+			shipMinTiles = 400,
+			nodes = true,
+		},
+		Hard = {
+			thinkMul = 0.8,
+			buildEvery = 2,
+			react = 0.8,
+			smart = 0.8,
+			weapons = true,
+			weaponEvery = 4,
+			launchChance = 0.7,
+			launchGapSeconds = 45,
+			maxPits = 2,
+			pitMinTiles = 500,
+			reserve = 1.2,
+			maxNets = 2,
+			navalSmart = true,
+			raftCooldownSeconds = 20,
+			maxRafts = 1,
+			shipMode = "smart",
+			maxShips = 4,
+			shipMargin = 1.2,
+			shipMinTiles = 300,
+			shipRetreat = 0.5,
+			nodes = true,
+		},
+		Brutal = {
+			thinkMul = 0.6,
+			buildEvery = 2,
+			react = 1,
+			smart = 1,
+			weapons = true,
+			weaponEvery = 3,
+			launchChance = 1,
+			launchGapSeconds = 25,
+			maxPits = 3,
+			pitMinTiles = 350,
+			reserve = 1,
+			maxNets = 3,
+			navalSmart = true,
+			raftCooldownSeconds = 12,
+			maxRafts = 2,
+			shipMode = "smart",
+			maxShips = 6,
+			shipMargin = 1,
+			shipMinTiles = 200,
+			shipRetreat = 0.55,
+			nodes = true,
+			regrowthBonus = 0.15, -- Brutal only: +15% regrowth
+			incomeBonus = 0.15, -- Brutal only: +15% land income
+		},
+	},
+
+	MaxPlayers = 250, -- ids 1..250; 0 = neutral land, 253 = void map edge, 254 = withered, 255 = water
+
+	-- Maps the host can pick before a match (module names in Shared, made by
+	-- tools/make_worldmap.py; continent maps: --region NAME). First = default.
+	Maps = {
+		{ module = "WorldMap", name = "World" },
+		{ module = "MapEurope", name = "Europe" },
+		{ module = "MapNorthAmerica", name = "North America" },
+		{ module = "MapSouthAmerica", name = "South America" },
+		{ module = "MapAfrica", name = "Africa" },
+		{ module = "MapAsia", name = "Asia" },
+		{ module = "MapOceania", name = "Oceania" },
+	},
 
 	-- Phase 5: match flow and Symbiosis pacts
 	GerminationSeconds = 30, -- spawn-picking phase at the start of each match (the map is frozen)
@@ -222,6 +393,108 @@ local Config = {
 		{ 120, 120, 255 }, -- periwinkle
 	},
 
+	-- World events (see WorldEvents.luau for the equation). Times are game seconds.
+	Rain = {
+		Enabled = true,
+		FirstAfter = 300, -- first rain warning this long into a match
+		IntervalMin = 240, -- then every 240..420 s (random)
+		IntervalMax = 420,
+		WarnSeconds = 15, -- warning banner before the rain
+		RainSeconds = 12, -- spores drain over this long
+		SoakSeconds = 20, -- regrowth stays slowed this long after the rain
+		-- severity(share) = MaxLoss * min(1, share / FullShare) ^ Power; 0 below SafeShare
+		MaxLoss = 0.6,
+		FullShare = 0.25,
+		Power = 2,
+		SafeShare = 0.01,
+		NutrientScale = 0.5, -- nutrients lost = severity * this
+		LandScale = 0.2, -- land lost = severity * this (outer edge to wilderness)
+	},
+	-- Hivefall: Robux strike that hits every colony (the buyer too) by the same share.
+	Hivefall = {
+		Enabled = true,
+		ProductId = 0, -- developer product id; 0 = not set up (free in Studio only)
+		SporeLoss = 0.5, -- every colony loses this share of its spores (and of its attacks in flight)
+		LandLoss = 0.25, -- ... and this share of its land, outer edge first
+		WarnSeconds = 10, -- server-wide countdown, with the buyer's name, before impact
+		MaxPerMatch = 1,
+		MinMatchSeconds = 180, -- locked for the first 3 minutes of a match
+		BlockAboveShare = 0.6, -- locked while any colony holds this much land (close to the 80% win)
+		PrivateOnly = false, -- true = only in private servers
+	},
+	-- Phase 6 Frost Season: a cold band sweeps the map (see WorldEvents.luau).
+	-- Inside it colonies regrow nothing and taking tiles costs CostMul x spores.
+	Frost = {
+		Enabled = true,
+		FirstAfter = 480, -- first frost warning this long into a match (8 min)
+		IntervalMin = 360, -- then every 6..9 min (seeded)
+		IntervalMax = 540,
+		WarnSeconds = 30, -- warning banner (shows where it will sweep) before the band appears
+		WidthMin = 60, -- band width in tiles
+		WidthMax = 90,
+		DurationMin = 40, -- game seconds the band takes to cross
+		DurationMax = 60,
+		CostMul = 2, -- spores to take a frozen tile, x normal
+		Directions = { "east", "south", "north" }, -- west->east lap, north pole->equator, south pole->equator
+		EquatorFrac = 0.507, -- equator row / map height (bundled map: 84 / (84 + 81.6))
+		RainGap = 10, -- seconds kept clear between frost and Antifungal Rain
+		RefreshSeconds = 0.5, -- how often frozen land shares are recounted
+	},
+
+	-- Phase 6: territory skins and border effects (cosmetic only, no gameplay
+	-- effect; catalog in src/shared/Skins.luau). Each item can be sold as a game
+	-- pass (pass) or a one-time developer product (product, saved in the
+	-- SporefallCosmetics DataStore). Fill in the Robux ids once they exist.
+	-- In Studio everything is owned; FreeWhenUnset = an item whose ids are both
+	-- 0 counts as owned in live games too (turn off once the real ids are in).
+	Skins = {
+		Enabled = true,
+		FreeWhenUnset = true,
+		BotsPlain = true, -- wild colonies never wear skins
+		Items = {
+			stripes = { pass = 0, product = 0 },
+			checker = { pass = 0, product = 0 },
+			polka = { pass = 0, product = 0 },
+			hexnet = { pass = 0, product = 0 },
+			waves = { pass = 0, product = 0 },
+			camo = { pass = 0, product = 0 },
+			stars = { pass = 0, product = 0 },
+			zigzag = { pass = 0, product = 0 },
+			bricks = { pass = 0, product = 0 },
+			herring = { pass = 0, product = 0 },
+			scales = { pass = 0, product = 0 },
+			weave = { pass = 0, product = 0 },
+			argyle = { pass = 0, product = 0 },
+			meander = { pass = 0, product = 0 },
+			plaid = { pass = 0, product = 0 },
+			quatre = { pass = 0, product = 0 },
+			rings = { pass = 0, product = 0 },
+			tri = { pass = 0, product = 0 },
+			jigsaw = { pass = 0, product = 0 },
+			grin = { pass = 0, product = 0 },
+			skull = { pass = 0, product = 0 },
+			heart = { pass = 0, product = 0 },
+			crown = { pass = 0, product = 0 },
+			dashed = { pass = 0, product = 0 },
+			thick = { pass = 0, product = 0 },
+			glow = { pass = 0, product = 0 },
+			rainbow = { pass = 0, product = 0 },
+		},
+	},
+
+	-- Phase 6: match replays (src/shared/Replay.luau, ReplayView.client.luau).
+	Replay = {
+		Enabled = true,
+		Interval = 4, -- game seconds between owner-grid snapshots (doubles when thinned)
+		KeyEvery = 16, -- every 16th snapshot is a full RLE key; the rest are deltas
+		MaxBytes = 4 * 1024 * 1024, -- snapshot budget; past it every other snapshot is dropped
+		MaxSnapshots = 480,
+		MaxEvents = 1500, -- weapon launches logged per match (other events: up to 2x this)
+		TopCount = 5,
+		ChunkBytes = 180 * 1024, -- per RemoteFunction reply (Roblox remotes cap payloads)
+		GameSecondsPerSecond = 8, -- playback at 1x; the viewer offers 1x / 2x / 4x / 8x
+	},
+
 	-- HUD (R, G, B in 0..255)
 	UiPanelColor = { 6, 10, 32 },
 	UiPanelTransparency = 0.1,
@@ -242,6 +515,67 @@ local Config = {
 	UiReferenceSize = { 1600, 900 }, -- HUD is designed for this screen; UIScale = min(view / this)
 	UiScaleMin = 0.75, -- HUD scale limits (1366x768 ~ 0.85, 1920x1080 = 1.2)
 	UiScaleMax = 1.5,
+}
+
+----------------------------------------------------------------------------
+-- Phase 6: sound (Sound.client.luau). Every sound id lives here so they can be
+-- swapped for catalog ids ("rbxassetid://123") later. The defaults are sounds
+-- that ship with the Roblox client (rbxasset://sounds/...), so they need no upload.
+-- Entry: { id, volume, pitch, vary (+- pitch spread), gap (min seconds between
+-- plays) } or { seq = { {id, pitch, volume?, delay}, ... }, gap } for layered /
+-- arpeggio stingers. Group "Music" for the ambient loops, everything else SFX.
+local S = "rbxasset://sounds/"
+Config.Sounds = {
+	DefaultSfxVolume = 0.7,
+	DefaultMusicVolume = 0.35,
+	-- UI
+	Hover = { id = S .. "clickfast.wav", volume = 0.12, pitch = 1.7, vary = 0.04, gap = 0.06 },
+	Click = { id = S .. "button.wav", volume = 0.35, pitch = 1.1, vary = 0.05, gap = 0.04 },
+	NoticeGood = { id = S .. "electronicpingshort.wav", volume = 0.18, pitch = 1.45, vary = 0.02, gap = 0.4 },
+	NoticeBad = { id = S .. "clickfast.wav", volume = 0.3, pitch = 0.6, vary = 0.03, gap = 0.4 },
+	-- Your colony
+	Plant = { seq = { { id = S .. "snap.mp3", pitch = 0.8 }, { id = S .. "swoosh.wav", pitch = 1.3, volume = 0.2, delay = 0.03 } }, volume = 0.45, gap = 0.15 },
+	AttackSend = { id = S .. "swoosh.wav", volume = 0.35, pitch = 1.1, vary = 0.08, gap = 0.12 },
+	Capture = { id = S .. "snap.mp3", volume = 0.18, pitch = 1.35, vary = 0.1, gap = 1.2 },
+	CaptureBuilding = { seq = { { id = S .. "snap.mp3", pitch = 1.1 }, { id = S .. "electronicpingshort.wav", pitch = 1.25, volume = 0.3, delay = 0.06 } }, volume = 0.45, gap = 0.5 },
+	LostGround = { id = S .. "collide.wav", volume = 0.15, pitch = 0.7, vary = 0.08, gap = 4 },
+	Build = { id = S .. "snap.mp3", volume = 0.45, pitch = 1.0, vary = 0.06, gap = 0.1 },
+	Grown = { id = S .. "electronicpingshort.wav", volume = 0.2, pitch = 1.6, vary = 0.03, gap = 0.3 },
+	Eliminated = { seq = { { id = S .. "bass.mp3", pitch = 0.7 }, { id = S .. "electronicpingshort.wav", pitch = 0.5, volume = 0.3, delay = 0.25 } }, volume = 0.6, gap = 2 },
+	-- Weapons and ships
+	WeaponLaunch = { id = S .. "Launching rocket.wav", volume = 0.5, pitch = 1.0, vary = 0.06, gap = 0.2 },
+	Explosion = { seq = { { id = S .. "bass.mp3", pitch = 0.75 }, { id = S .. "collide.wav", pitch = 0.6, volume = 0.4 } }, volume = 0.6, vary = 0.06, gap = 0.15 },
+	Intercept = { seq = { { id = S .. "Rocket shot.wav", pitch = 1.5, volume = 0.35 }, { id = S .. "electronicpingshort.wav", pitch = 1.8, delay = 0.05 } }, volume = 0.35, vary = 0.04, gap = 0.15 },
+	HivefallImpact = { seq = { { id = S .. "bass.mp3", pitch = 0.45 }, { id = S .. "Rocket shot.wav", pitch = 0.6, volume = 0.5, delay = 0.05 } }, volume = 0.9, gap = 1 },
+	RaftLaunch = { id = S .. "impact_water.mp3", volume = 0.4, pitch = 1.1, vary = 0.08, gap = 0.2 },
+	ShipLaunch = { seq = { { id = S .. "impact_water.mp3", pitch = 0.7 }, { id = S .. "bass.mp3", pitch = 1.3, volume = 0.25, delay = 0.1 } }, volume = 0.5, gap = 0.3 },
+	ShipHit = { id = S .. "collide.wav", volume = 0.35, pitch = 0.9, vary = 0.1, gap = 0.5 },
+	-- Warnings
+	Incoming = { seq = { { id = S .. "electronicpingshort.wav", pitch = 0.6 }, { id = S .. "electronicpingshort.wav", pitch = 0.6, delay = 0.18 }, { id = S .. "electronicpingshort.wav", pitch = 0.6, delay = 0.36 } }, volume = 0.45, gap = 1.5 },
+	AidIn = { seq = { { id = S .. "electronicpingshort.wav", pitch = 1.5 }, { id = S .. "electronicpingshort.wav", pitch = 1.9, delay = 0.1 } }, volume = 0.3, gap = 1 },
+	RainWarn = { seq = { { id = S .. "impact_water.mp3", pitch = 0.5 }, { id = S .. "electronicpingshort.wav", pitch = 0.7, volume = 0.3, delay = 0.2 } }, volume = 0.5, gap = 3 },
+	RainStart = { id = S .. "impact_water.mp3", volume = 0.4, pitch = 0.4, gap = 3 },
+	HivefallWarn = { seq = { { id = S .. "electronicpingshort.wav", pitch = 0.55 }, { id = S .. "electronicpingshort.wav", pitch = 0.5, delay = 0.35 }, { id = S .. "electronicpingshort.wav", pitch = 0.55, delay = 0.7 }, { id = S .. "electronicpingshort.wav", pitch = 0.5, delay = 1.05 } }, volume = 0.6, gap = 3 },
+	-- Symbiosis
+	PactRequest = { seq = { { id = S .. "electronicpingshort.wav", pitch = 1.0 }, { id = S .. "electronicpingshort.wav", pitch = 1.25, delay = 0.12 } }, volume = 0.35, gap = 0.8 },
+	PactAccept = { seq = { { id = S .. "electronicpingshort.wav", pitch = 1.0 }, { id = S .. "electronicpingshort.wav", pitch = 1.26, delay = 0.1 }, { id = S .. "electronicpingshort.wav", pitch = 1.5, delay = 0.2 } }, volume = 0.35, gap = 0.8 },
+	Betrayal = { seq = { { id = S .. "bass.mp3", pitch = 0.6 }, { id = S .. "electronicpingshort.wav", pitch = 0.5, volume = 0.35, delay = 0.15 }, { id = S .. "electronicpingshort.wav", pitch = 0.42, volume = 0.35, delay = 0.35 } }, volume = 0.6, gap = 1 },
+	-- Match flow
+	Tick = { id = S .. "clickfast.wav", volume = 0.35, pitch = 1.0, gap = 0.3 },
+	TickFinal = { id = S .. "electronicpingshort.wav", volume = 0.4, pitch = 1.0, gap = 0.3 },
+	Go = { seq = { { id = S .. "electronicpingshort.wav", pitch = 1.5 }, { id = S .. "swoosh.wav", pitch = 0.9, volume = 0.4 } }, volume = 0.5, gap = 2 },
+	Win = { seq = { { id = S .. "electronicpingshort.wav", pitch = 1.0 }, { id = S .. "electronicpingshort.wav", pitch = 1.26, delay = 0.14 }, { id = S .. "electronicpingshort.wav", pitch = 1.5, delay = 0.28 }, { id = S .. "electronicpingshort.wav", pitch = 2.0, delay = 0.45 }, { id = S .. "bass.mp3", pitch = 1.0, volume = 0.5, delay = 0.45 } }, volume = 0.55, gap = 5 },
+	Lose = { seq = { { id = S .. "bass.mp3", pitch = 0.8 }, { id = S .. "electronicpingshort.wav", pitch = 0.75, delay = 0.2 }, { id = S .. "electronicpingshort.wav", pitch = 0.6, delay = 0.45 }, { id = S .. "electronicpingshort.wav", pitch = 0.5, delay = 0.75 } }, volume = 0.5, gap = 5 },
+	CountdownFrom = 5, -- germination ticks over the last this many seconds
+	-- Quiet ambient loop per match phase (Music group, cross-faded). Placeholder
+	-- loops made from client sounds slowed down; swap for real ambient tracks.
+	Ambient = {
+		waiting = { id = S .. "impact_water.mp3", volume = 0.1, pitch = 0.3 },
+		germination = { id = S .. "impact_water.mp3", volume = 0.12, pitch = 0.4 },
+		playing = { id = S .. "bass.mp3", volume = 0.08, pitch = 0.35 },
+		ended = { id = S .. "impact_water.mp3", volume = 0.1, pitch = 0.3 },
+	},
+	AmbientFade = 2.5, -- seconds to cross-fade between phase loops
 }
 
 -- Nutrients for the next growth or upgrade of `kind`, given the total levels

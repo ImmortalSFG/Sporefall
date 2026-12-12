@@ -2,6 +2,7 @@
 -- Run from the sporefall folder:  luau tests/match_test.luau
 
 local Config = require("../src/shared/Config")
+Config.ShieldSeconds = 0 -- the spawn shield is covered by tests/extras_test.luau
 local WorldMap = require("../src/shared/WorldMap")
 local Sim = require("../src/shared/Sim")
 local Bots = require("../src/shared/Bots")
@@ -329,10 +330,18 @@ do
 	local sim = Sim.new(WorldMap, Config, 7)
 	sim:addPlayer(1, "Alice")
 	sim:addPlayer(2, "Bob")
-	assert(sim:spawn(1, tileAt(sim, 48.0, 2.5)))
+	assert(sim:spawn(1, tileAt(sim, 46.5, 2.5)))
 	assert(sim:spawn(2, tileAt(sim, 52.0, 13.0)))
 	sim.players[1].nutrients = 1e7
-	local home = sim.players[1].tileList[1]
+	-- home on the edge of the spawn blob, so the far edge is free for a pit
+	local centre = sim.players[1].tileList[1]
+	local home, hd = centre, -1
+	for _, t in sim.players[1].tileList do
+		local d = Sim.dist2(sim, t, centre)
+		if d > hd then
+			home, hd = t, d
+		end
+	end
 	check("build starts", sim:build(1, home, "fruiting"))
 	check("not built yet", sim:growthAt(home) == nil and #sim:constructionSnapshot() == 1)
 	local ok, why = sim:canBuild(1, home, "fruiting")
@@ -351,7 +360,13 @@ do
 	end
 	check("no level cap", (sim:growthAt(home) :: any).level == 7, tostring((sim:growthAt(home) :: any).level))
 	-- a pit can launch the moment it is finished
-	local pitTile = sim.players[1].tileList[#sim.players[1].tileList]
+	local pitTile, far = home, -1
+	for _, t in sim.players[1].tileList do
+		local d = Sim.dist2(sim, t, home)
+		if d > far then
+			pitTile, far = t, d
+		end
+	end
 	check("pit build starts", sim:build(1, pitTile, "pit"))
 	local target = sim.players[2].tileList[1]
 	check("cannot launch before the pit is done", not sim:launch(1, target, "wither"))

@@ -8,12 +8,32 @@ local RunService = game:GetService("RunService")
 
 local Shared = ReplicatedStorage:WaitForChild("Shared")
 local Config = require(Shared:WaitForChild("Config"))
-local WorldMap = require(Shared:WaitForChild("WorldMap"))
+-- Maps: Config.Maps lists the playable maps (module names in Shared). The
+-- host picks one before a match; ReplicatedStorage's "SporefallMap"
+-- attribute tells clients which module to draw (they reload when it changes).
+local MAPS: { { module: string, name: string } } = if type(Config.Maps) == "table" and #Config.Maps > 0
+	then Config.Maps
+	else { { module = "WorldMap", name = "World" } }
+local mapIndex = 1
+local function loadMap(k: number): any
+	local mod = Shared:WaitForChild(MAPS[k].module, 10)
+	assert(mod and mod:IsA("ModuleScript"), "map module missing: " .. MAPS[k].module)
+	return require(mod) :: any
+end
+local WorldMap = loadMap(mapIndex)
+ReplicatedStorage:SetAttribute("SporefallMap", MAPS[mapIndex].module)
+local pendingMap: number? = nil -- the host's pick, applied by the match flow
+local pendingMapAt = 0 -- os.clock() of the last pick: wait a moment so clicking through maps is cheap
+local sendMatch: (Player?) -> () -- defined with the match flow below
 local Sim = require(Shared:WaitForChild("Sim"))
 local Bots = require(Shared:WaitForChild("Bots"))
 local Labels = require(Shared:WaitForChild("Labels"))
 local Match = require(Shared:WaitForChild("Match"))
 local Flags = require(Shared:WaitForChild("Flags"))
+local WorldEvents = require(Shared:WaitForChild("WorldEvents"))
+local Extras = require(script.Parent:WaitForChild("ExtrasServer")) -- recall, aid, emotes, teams, ships, hyphae
+local Cosmetics = require(script.Parent:WaitForChild("CosmeticsServer")) -- Phase 6: territory skins (cosmetic only)
+local ReplayServer = require(script.Parent:WaitForChild("ReplayServer")) -- phase 6: match replays
 local MarketplaceService = game:GetService("MarketplaceService")
 local DataStoreService = game:GetService("DataStoreService")
 
@@ -21,7 +41,7 @@ local DataStoreService = game:GetService("DataStoreService")
 Players.CharacterAutoLoads = false
 
 local sim = Sim.new(WorldMap, Config, Config.Seed)
-local TILE_COUNT = sim.width * sim.height
+local TILE_COUNT = sim.width * sim.height -- reassigned when the map changes
 local LAND_TILES = Match.landTiles(sim)
 
 -- Wild colonies take ids from MaxPlayers downward; players take free ids from 1 up.
@@ -30,6 +50,9 @@ local botCount = bots:spawnAll(Config.BotCount or 0)
 print(string.format("[Sporefall] spawned %d wild colonies", botCount))
 sim:seaComponentAt(0) -- build the sea map now, not in the first raft's tick
 local labels = Labels.new(sim)
+local worldEvents = WorldEvents.new(sim, Config, LAND_TILES, Config.Seed)
+local hivefallCredits: { [number]: number } = {} -- userId -> banked Hivefall strikes
+local hivefallPrompted: { [Player]: number } = {} -- purchase prompt open since
 
 -- Match flow (phase 5):
 --   "waiting"      no players in the server; the map sits frozen
@@ -215,6 +238,7 @@ end
 local function broadcastNames()
 	Names:FireAllClients(namesMap())
 	FlagsEvent:FireAllClients(flagsMap())
+	Cosmetics.broadcast() -- Phase 6: colony ids may have changed
 end
 
 local idOf: { [Player]: number } = {}
@@ -256,6 +280,7 @@ local function releaseId(plr: Player)
 	playerOfId[id] = nil
 	debugSpores[id] = nil
 	debugNutrients[id] = nil
+	Extras.playerLeft(id)
 	sim:removePlayer(id)
 	broadcastNames()
 end
@@ -312,9 +337,12 @@ end
 -- Current game speed (one of Config.SpeedOptions): ticks run TickSeconds / speed apart.
 local gameSpeed = if Sim.isValidSpeed(Config, Config.DefaultSpeed) then Config.DefaultSpeed else 1
 
-Action.OnServerEvent:Connect(function(plr: Player, kind: any, tileIndex: any, share: any)
+Action.OnServerEvent:Connect(function(plr: Player, kind: any, tileIndex: any, share: any, extra: any)
 	local id = idOf[plr]
 	if not id then
+		return
+	end
+	if Extras.onAction(plr, id, kind, tileIndex, share, extra) then
 		return
 	end
 	if kind == "debug" then
@@ -335,6 +363,26 @@ Action.OnServerEvent:Connect(function(plr: Player, kind: any, tileIndex: any, sh
 		if Sim.isValidSpeed(Config, tileIndex) and allowAction(plr) then
 			gameSpeed = tileIndex
 		end
+		return
+	end
+	if kind == "map" then
+		-- Action("map", mapIndex): host only (or Studio), before a match or on
+		-- the win screen. Waiting / planting restarts at once on the new map;
+		-- on the win screen it is used for the next match.
+		if plr ~= hostPlayer() and not RunService:IsStudio() then
+			Notice:FireClient(plr, "Only the host can pick the map", "bad")
+			return
+		end
+		if not (isFiniteNumber(tileIndex) and tileIndex % 1 == 0 and MAPS[tileIndex]) or not allowAction(plr) then
+			return
+		end
+		if phase == "playing" then
+			Notice:FireClient(plr, "Pick the map before the match starts", "bad")
+			return
+		end
+		pendingMap = tileIndex
+		pendingMapAt = os.clock()
+		sendMatch(nil)
 		return
 	end
 	if kind == "flag" then
@@ -431,7 +479,6 @@ GetSnapshot.OnServerInvoke = function(plr: Player)
 	return sim.width, sim.height, sim:snapshotRLE(), id, sim.tickCount, sim:growthsSnapshot(), namesMap()
 end
 
-local sendMatch: (Player?) -> () -- defined with the match flow below
 local sendPacts: () -> ()
 
 local function onJoin(plr: Player)
@@ -446,6 +493,8 @@ local function onJoin(plr: Player)
 	assignId(plr)
 	Growths:FireClient(plr, sim:growthsSnapshot())
 	FlagsEvent:FireClient(plr, flagsMap())
+	Extras.playerJoined(plr)
+	Cosmetics.playerJoined(plr)
 	if phase == "waiting" then
 		phase = "germination"
 		phaseLeft = Config.GerminationSeconds or 30
@@ -462,8 +511,11 @@ Players.PlayerRemoving:Connect(function(plr)
 		table.remove(joinOrder, k)
 	end
 	releaseId(plr)
+	Cosmetics.playerLeft(plr)
 	chosenFlag[plr.UserId] = nil
 	passOwned[plr.UserId] = nil
+	hivefallCredits[plr.UserId] = nil
+	hivefallPrompted[plr] = nil
 	sendMatch(nil)
 end)
 
@@ -549,6 +601,34 @@ local function notify(id: number, text: string, kind: string)
 	end
 end
 
+ReplayServer.init(net) -- phase 6: GetReplay RemoteFunction
+
+Extras.init({
+	net = net,
+	getSim = function()
+		return sim
+	end,
+	getPhase = function()
+		return phase
+	end,
+	playerOfId = playerOfId,
+	idOf = idOf,
+	hostPlayer = hostPlayer,
+	notify = notify,
+	allow = allowAction,
+	getBots = function() -- phase 6: difficulty and Sporeships for the wild colonies
+		return bots
+	end,
+})
+-- Phase 6: territory skins and border effects (src/server/CosmeticsServer.luau).
+Cosmetics.init({
+	net = net,
+	idOf = idOf,
+	notice = function(plr: Player, text: string, kind: string)
+		Notice:FireClient(plr, text, kind)
+	end,
+})
+
 handlePact = function(id: number, other: number, op: number)
 	if phase ~= "playing" or not sim.players[other] then
 		return
@@ -607,6 +687,178 @@ local function handleRespawn(id: number, tile: number)
 	end
 end
 
+----------------------------------------------------------------------------
+-- World events (WorldEvents.luau): Antifungal Rain and the Hivefall strike.
+--
+-- WorldEvent remote, to each player about once a second and on every change:
+-- WorldEvents.state() with times converted to real seconds (game seconds /
+-- speed). Hivefall remote, client -> server: a request to buy / launch.
+
+local WorldEventRemote = Instance.new("RemoteEvent")
+WorldEventRemote.Name = "WorldEvent"
+WorldEventRemote.Parent = net
+local HivefallRemote = Instance.new("RemoteEvent")
+HivefallRemote.Name = "Hivefall"
+HivefallRemote.Parent = net
+
+local lastWorldSend = -math.huge
+local function sendWorld()
+	lastWorldSend = os.clock()
+	for plr, id in idOf do
+		local st = worldEvents:state(id)
+		st.rainLeft /= gameSpeed
+		st.hivefallLeft /= gameSpeed
+		st.frostLeft /= gameSpeed -- Phase 6 Frost Season
+		st.frostDuration /= gameSpeed
+		st.frostElapsed /= gameSpeed
+		st.playing = phase == "playing"
+		st.credits = hivefallCredits[plr.UserId] or 0
+		WorldEventRemote:FireClient(plr, st)
+	end
+end
+
+local function labelPositions(): { [number]: { x: number, y: number } }
+	local out = {}
+	for _, l in labels:list() do
+		out[l.id] = { x = l.x, y = l.y }
+	end
+	return out
+end
+
+-- Called after every sim tick.
+local function tickWorld()
+	if worldEvents:tick(Config.TickSeconds, labelPositions) then
+		sendWorld()
+	end
+	for _, m in worldEvents:takeMessages() do
+		if m.to then
+			notify(m.to, m.text, m.kind)
+		else
+			Notice:FireAllClients(m.text, m.kind)
+		end
+	end
+	for _, b in worldEvents:takeBlasts() do
+		Blasts:FireAllClients({ x = b.x, y = b.y, radius = 14, kind = "hivefall", intercepted = false })
+	end
+end
+
+local function hivefallProductId(): number
+	local id = (Config.Hivefall :: any).ProductId
+	return if type(id) == "number" then id else 0
+end
+
+local function isPrivateServer(): boolean
+	return game.PrivateServerId ~= "" and game.PrivateServerOwnerId ~= 0
+end
+
+local hivefallStore = (function()
+	local ok, store = pcall(function()
+		return DataStoreService:GetDataStore("SporefallHivefall")
+	end)
+	return if ok then store else nil
+end)()
+
+-- Paid strikes that could not fire when bought (the match ended, someone
+-- else's was falling...) are banked per account and used free next time.
+local function saveCredits(plr: Player)
+	if hivefallStore then
+		local n = hivefallCredits[plr.UserId] or 0
+		task.spawn(pcall, function()
+			(hivefallStore :: DataStore):SetAsync(tostring(plr.UserId), n)
+		end)
+	end
+end
+
+local function loadCredits(plr: Player)
+	if hivefallCredits[plr.UserId] ~= nil or not hivefallStore then
+		return
+	end
+	local ok, n = pcall(function()
+		return (hivefallStore :: DataStore):GetAsync(tostring(plr.UserId))
+	end)
+	hivefallCredits[plr.UserId] = if ok and type(n) == "number" then n else 0
+end
+
+local function tryLaunchHivefall(plr: Player): (boolean, string?)
+	local id = idOf[plr]
+	if phase ~= "playing" or not id then
+		return false, "Hivefall can only fall during a match"
+	end
+	local ok, why = worldEvents:canHivefall(id, isPrivateServer())
+	if not ok then
+		return false, why
+	end
+	worldEvents:launchHivefall(id, plr.Name)
+	sendWorld()
+	return true, nil
+end
+
+HivefallRemote.OnServerEvent:Connect(function(plr: Player)
+	if not allowAction(plr) then
+		return
+	end
+	local id = idOf[plr]
+	local ok, why = false, nil
+	if phase == "playing" and id then
+		ok, why = worldEvents:canHivefall(id, isPrivateServer())
+	else
+		why = "Hivefall can only fall during a match"
+	end
+	if not ok then
+		Notice:FireClient(plr, why or "Hivefall is locked", "bad")
+		return
+	end
+	loadCredits(plr)
+	if (hivefallCredits[plr.UserId] or 0) > 0 then
+		hivefallCredits[plr.UserId] -= 1
+		saveCredits(plr)
+		tryLaunchHivefall(plr)
+	elseif hivefallProductId() > 0 then
+		hivefallPrompted[plr] = os.clock()
+		MarketplaceService:PromptProductPurchase(plr, hivefallProductId())
+	elseif RunService:IsStudio() then
+		tryLaunchHivefall(plr) -- no product yet: free in Studio for testing
+	else
+		Notice:FireClient(plr, "Hivefall is not set up yet", "bad")
+	end
+end)
+
+-- The one ProcessReceipt for the whole game (Roblox allows only one): add
+-- other developer products here.
+local grantedReceipts: { [string]: boolean } = {}
+MarketplaceService.ProcessReceipt = function(info: any)
+	if grantedReceipts[info.PurchaseId] then
+		return Enum.ProductPurchaseDecision.PurchaseGranted
+	end
+	local plr = Players:GetPlayerByUserId(info.PlayerId)
+	if not plr then
+		return Enum.ProductPurchaseDecision.NotProcessedYet -- Roblox retries when they come back
+	end
+	if info.ProductId == hivefallProductId() then
+		hivefallPrompted[plr] = nil
+		local ok, why = tryLaunchHivefall(plr)
+		if not ok then
+			loadCredits(plr)
+			hivefallCredits[plr.UserId] = (hivefallCredits[plr.UserId] or 0) + 1
+			saveCredits(plr)
+			Notice:FireClient(plr, (why or "Hivefall could not fall") .. ": saved, press HIVEFALL later", "info")
+			sendWorld()
+		end
+		grantedReceipts[info.PurchaseId] = true
+		return Enum.ProductPurchaseDecision.PurchaseGranted
+	end
+	-- Phase 6: territory skin / border effect developer products.
+	local cosmetic = Cosmetics.processReceipt(info, plr)
+	if cosmetic ~= nil then
+		if cosmetic then
+			grantedReceipts[info.PurchaseId] = true
+			return Enum.ProductPurchaseDecision.PurchaseGranted
+		end
+		return Enum.ProductPurchaseDecision.NotProcessedYet
+	end
+	return Enum.ProductPurchaseDecision.NotProcessedYet
+end
+
 local function step()
 	applyDebug()
 	local actions = queue
@@ -643,11 +895,16 @@ local function step()
 		end
 	end
 
+	Extras.beforeTick()
+
 	if not started then
 		return -- frozen outside the playing phase
 	end
 	bots:tick()
 	sim:tick()
+	tickWorld()
+	Extras.afterTick()
+	ReplayServer.observe(sim) -- phase 6
 end
 
 -- Changes from every tick of a frame go out as one delta (the change log
@@ -681,6 +938,7 @@ local function flush()
 		lastConstructionSend = now
 		ConstructionEvent:FireAllClients(sim:constructionSnapshot())
 	end
+	Extras.flush()
 	sendStats()
 end
 
@@ -758,6 +1016,8 @@ sendMatch = function(plr: Player?)
 		hostName = if host then host.Name else nil,
 		elapsed = math.floor(matchClock),
 		hostOnlySpeed = Config.HostOnlySpeed ~= false,
+		map = mapIndex,
+		nextMap = pendingMap,
 		colonies = (function()
 			-- every living colony { id, name, tiles, spores, nutrients, bot, personality? }, biggest first
 			local list: { any } = sim:topColonies(Config.MaxPlayers)
@@ -859,12 +1119,24 @@ end
 local function newMatch()
 	matchNumber += 1
 	local old = sim
+	local mapChanged = pendingMap ~= nil and pendingMap ~= mapIndex
+	if mapChanged then
+		mapIndex = pendingMap :: number
+		WorldMap = loadMap(mapIndex)
+	end
+	pendingMap = nil
 	sim = Sim.new(WorldMap, Config, (Config.Seed or 1) + matchNumber * 7919)
-	-- Water never changes: keep the sea caches.
-	sim.seaComp = old.seaComp
-	sim.seasAt = old.seasAt
-	sim.pathCache = old.pathCache
-	sim.pathCacheSize = old.pathCacheSize
+	if not mapChanged then
+		-- Water never changes on one map: keep the sea caches.
+		sim.seaComp = old.seaComp
+		sim.seasAt = old.seasAt
+		sim.pathCache = old.pathCache
+		sim.pathCacheSize = old.pathCacheSize
+	else
+		TILE_COUNT = sim.width * sim.height
+		LAND_TILES = Match.landTiles(sim)
+		sim:seaComponentAt(0)
+	end
 	sim.tickCount = old.tickCount -- keeps TileDelta tick tags increasing for clients
 	sim.graceTicks += sim.tickCount
 	for id, plr in playerOfId do
@@ -873,6 +1145,9 @@ local function newMatch()
 	bots = Bots.new(sim, Config)
 	bots:spawnAll(Config.BotCount or 0)
 	labels = Labels.new(sim)
+	worldEvents = WorldEvents.new(sim, Config, LAND_TILES, (Config.Seed or 1) + matchNumber * 104729)
+	Extras.newMatch()
+	ReplayServer.discard() -- phase 6: a match left without a winner keeps no replay
 	debugSpores = {}
 	debugNutrients = {}
 	queue = {}
@@ -883,8 +1158,13 @@ local function newMatch()
 	matchClock = 0
 	gameSpeed = if Sim.isValidSpeed(Config, Config.DefaultSpeed) then Config.DefaultSpeed else 1
 	sim:takeChanges() -- spawns of the new bots: covered by the diff below
-	for _, chunk in gridDiff(old.owner, sim.owner) do
-		TileDelta:FireAllClients(chunk, sim.tickCount)
+	if mapChanged then
+		-- Clients reload on this and fetch a fresh snapshot of the new map.
+		ReplicatedStorage:SetAttribute("SporefallMap", MAPS[mapIndex].module)
+	else
+		for _, chunk in gridDiff(old.owner, sim.owner) do
+			TileDelta:FireAllClients(chunk, sim.tickCount)
+		end
 	end
 	Growths:FireAllClients(sim:growthsSnapshot())
 	ConstructionEvent:FireAllClients({})
@@ -917,11 +1197,13 @@ local function startPlaying()
 			anyHumanEver = true
 		end
 	end
+	Extras.startPlaying()
 	phase = "playing"
 	phaseLeft = 0
 	started = true
 	matchClock = 0
 	nextWinCheck = 1
+	ReplayServer.start(sim, matchNumber, LAND_TILES) -- phase 6
 	sendMatch(nil)
 end
 
@@ -932,11 +1214,21 @@ local function endMatch(res: Match.Result)
 	phaseLeft = Config.EndScreenSeconds or 15
 	started = false
 	sim.attacks = {} -- frozen; nothing spreads on the win screen
+	ReplayServer.finish(sim, res) -- phase 6: becomes the last match's replay
 	sendMatch(nil)
 	print(string.format("[Sporefall] match %d won by %s (%s)", matchNumber, tostring(res.winner), res.reason))
 end
 
 local function updateMatch(dt: number)
+	-- The host picked another map while waiting or planting: start over on it.
+	if pendingMap ~= nil and (phase == "waiting" or phase == "germination") and os.clock() - pendingMapAt >= 1.2 then
+		if pendingMap == mapIndex then
+			pendingMap = nil
+		else
+			newMatch()
+			return
+		end
+	end
 	if phase == "waiting" then
 		if humansInServer() > 0 then
 			phase = "germination"
@@ -965,7 +1257,7 @@ local function updateMatch(dt: number)
 		nextWinCheck -= dt
 		if nextWinCheck <= 0 then
 			nextWinCheck = 1
-			local res = Match.check(sim, Config, LAND_TILES, matchClock, anyHumanEver)
+			local res = Extras.teamResult(LAND_TILES) or Match.check(sim, Config, LAND_TILES, matchClock, anyHumanEver)
 			if res then
 				endMatch(res)
 				return
@@ -976,6 +1268,9 @@ local function updateMatch(dt: number)
 		if phaseLeft <= 0 then
 			newMatch()
 		end
+	end
+	if os.clock() - lastWorldSend >= 1 then
+		sendWorld()
 	end
 	if os.clock() - lastMatchSend >= 1 then
 		sendMatch(nil)
@@ -1007,6 +1302,7 @@ RunService.Heartbeat:Connect(function(dt: number)
 	sendRafts(math.clamp(accumulator / tickLen, 0, 1))
 	sendLabels()
 	sendBombs(math.clamp(accumulator / tickLen, 0, 1))
+	Extras.heartbeat(math.clamp(accumulator / tickLen, 0, 1))
 end)
 
 -- Players: connected last, so the match flow above exists when the first one arrives.
