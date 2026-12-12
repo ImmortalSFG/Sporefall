@@ -27,6 +27,7 @@ export type Player = {
 	growths: { Growth }, -- growths this colony owns, in build/capture order
 	growthLevels: { [string]: number }, -- total levels owned per growth kind
 	tradeIncome: number, -- nutrients earned from Drift Pods so far
+	peakTiles: number, -- most tiles it ever held (sizes the conquest bonus)
 	regrowthMul: number?, -- WorldEvents: Antifungal Rain slows regrowth (nil = 1)
 }
 
@@ -171,6 +172,7 @@ export type SimState = typeof(setmetatable(
 		construction: { Construction },
 		constructionAt: { [number]: Construction },
 		constructionDirty: boolean,
+		conquests: { { winner: number, loser: number, bonus: number, loot: number } },
 	},
 	Sim
 ))
@@ -318,6 +320,7 @@ function Sim.new(map: any, config: any, seed: number?): SimState
 		construction = {},
 		constructionAt = {},
 		constructionDirty = false,
+		conquests = {},
 	}, Sim)
 	if self.rngState <= 0 then
 		self.rngState += 2147483646
@@ -464,13 +467,22 @@ function Sim.setOwner(self: SimState, i: number, newOwner: number)
 		buffer.writeu32(tilePos, last * 4, slot)
 		list[#list] = nil
 		if oldP.tiles == 0 and newP and oldP.spawned then
-			-- Whoever takes the last tile takes the colony's nutrients.
-			newP.nutrients += oldP.nutrients
+			-- Whoever takes the last tile takes the colony's nutrients, plus a
+			-- conquest bonus that grows with the biggest it ever was.
+			local loot = oldP.nutrients
+			local bonus = math.floor(
+				(self.config.ConquestBonusBase or 0) + (self.config.ConquestBonusPerTile or 0) * oldP.peakTiles + 0.5
+			)
+			newP.nutrients += loot + bonus
 			oldP.nutrients = 0
+			table.insert(self.conquests, { winner = newOwner, loser = old, bonus = bonus, loot = loot })
 		end
 	end
 	if newP then
 		newP.tiles += 1
+		if newP.tiles > newP.peakTiles then
+			newP.peakTiles = newP.tiles
+		end
 		local list = newP.tileList
 		local slot = #list + 1
 		list[slot] = i
@@ -703,6 +715,7 @@ function Sim.addPlayer(self: SimState, id: number, name: string, isBot: boolean?
 		growths = {},
 		growthLevels = {},
 		tradeIncome = 0,
+		peakTiles = 0,
 	}
 	self.players[id] = p
 	return p
@@ -784,6 +797,7 @@ function Sim.respawnPlayer(self: SimState, id: number, i: number): boolean
 	p.spores = self.config.StartSpores
 	p.nutrients = self.config.StartNutrients or 0
 	p.tradeIncome = 0
+	p.peakTiles = 0
 	p.growths = {}
 	p.growthLevels = {}
 	p.alive = true
@@ -1078,6 +1092,23 @@ function Sim.attacksOf(self: SimState, id: number): { { target: number, spores: 
 		end
 	end
 	return out
+end
+
+-- Spores coming at colony `id` right now: land attacks on it plus rafts
+-- (naval invasions) headed for its land. 0 when nobody is invading.
+function Sim.incomingSpores(self: SimState, id: number): number
+	local n = 0
+	for _, a in self.attacks do
+		if a.target == id then
+			n += a.spores
+		end
+	end
+	for _, r in self.rafts do
+		if r.kind == "raft" and buffer.readu8(self.owner, r.dest) == id then
+			n += r.spores
+		end
+	end
+	return math.floor(n)
 end
 
 ----------------------------------------------------------------------------
@@ -1543,6 +1574,14 @@ function Sim.constructionSnapshot(self: SimState): { { tile: number, kind: strin
 end
 
 -- True once after any construction started, finished or was lost.
+-- Colonies wiped out since the last call: who took the last tile, the
+-- conquest bonus and the nutrients looted.
+function Sim.takeConquests(self: SimState): { { winner: number, loser: number, bonus: number, loot: number } }
+	local list = self.conquests
+	self.conquests = {}
+	return list
+end
+
 function Sim.takeConstructionChanged(self: SimState): boolean
 	local d = self.constructionDirty
 	self.constructionDirty = false

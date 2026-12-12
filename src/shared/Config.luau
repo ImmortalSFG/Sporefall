@@ -23,6 +23,9 @@ local Config = {
 	ThriveNutrientBonus = 0.3, -- +30% nutrients from land
 	ThriveAttackDiscount = 0.1, -- your attacks cost 10% fewer spores per tile
 	ThriveDefenseBonus = 0.15, -- your land costs attackers 15% more spores
+	-- Conquest: taking a colony's last tile pays its nutrients plus this bonus.
+	ConquestBonusBase = 1000,
+	ConquestBonusPerTile = 2, -- per tile at the colony's biggest
 
 	-- Spreading (attacks)
 	NeutralTileCost = 2, -- spores spent per neutral tile taken
