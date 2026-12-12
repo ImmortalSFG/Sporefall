@@ -466,6 +466,67 @@ local Config = {
 	UiScaleMax = 1.5,
 }
 
+----------------------------------------------------------------------------
+-- Phase 6: sound (Sound.client.luau). Every sound id lives here so they can be
+-- swapped for catalog ids ("rbxassetid://123") later. The defaults are sounds
+-- that ship with the Roblox client (rbxasset://sounds/...), so they need no upload.
+-- Entry: { id, volume, pitch, vary (+- pitch spread), gap (min seconds between
+-- plays) } or { seq = { {id, pitch, volume?, delay}, ... }, gap } for layered /
+-- arpeggio stingers. Group "Music" for the ambient loops, everything else SFX.
+local S = "rbxasset://sounds/"
+Config.Sounds = {
+	DefaultSfxVolume = 0.7,
+	DefaultMusicVolume = 0.35,
+	-- UI
+	Hover = { id = S .. "clickfast.wav", volume = 0.12, pitch = 1.7, vary = 0.04, gap = 0.06 },
+	Click = { id = S .. "button.wav", volume = 0.35, pitch = 1.1, vary = 0.05, gap = 0.04 },
+	NoticeGood = { id = S .. "electronicpingshort.wav", volume = 0.18, pitch = 1.45, vary = 0.02, gap = 0.4 },
+	NoticeBad = { id = S .. "clickfast.wav", volume = 0.3, pitch = 0.6, vary = 0.03, gap = 0.4 },
+	-- Your colony
+	Plant = { seq = { { id = S .. "snap.mp3", pitch = 0.8 }, { id = S .. "swoosh.wav", pitch = 1.3, volume = 0.2, delay = 0.03 } }, volume = 0.45, gap = 0.15 },
+	AttackSend = { id = S .. "swoosh.wav", volume = 0.35, pitch = 1.1, vary = 0.08, gap = 0.12 },
+	Capture = { id = S .. "snap.mp3", volume = 0.18, pitch = 1.35, vary = 0.1, gap = 1.2 },
+	CaptureBuilding = { seq = { { id = S .. "snap.mp3", pitch = 1.1 }, { id = S .. "electronicpingshort.wav", pitch = 1.25, volume = 0.3, delay = 0.06 } }, volume = 0.45, gap = 0.5 },
+	LostGround = { id = S .. "collide.wav", volume = 0.15, pitch = 0.7, vary = 0.08, gap = 4 },
+	Build = { id = S .. "snap.mp3", volume = 0.45, pitch = 1.0, vary = 0.06, gap = 0.1 },
+	Grown = { id = S .. "electronicpingshort.wav", volume = 0.2, pitch = 1.6, vary = 0.03, gap = 0.3 },
+	Eliminated = { seq = { { id = S .. "bass.mp3", pitch = 0.7 }, { id = S .. "electronicpingshort.wav", pitch = 0.5, volume = 0.3, delay = 0.25 } }, volume = 0.6, gap = 2 },
+	-- Weapons and ships
+	WeaponLaunch = { id = S .. "Launching rocket.wav", volume = 0.5, pitch = 1.0, vary = 0.06, gap = 0.2 },
+	Explosion = { seq = { { id = S .. "bass.mp3", pitch = 0.75 }, { id = S .. "collide.wav", pitch = 0.6, volume = 0.4 } }, volume = 0.6, vary = 0.06, gap = 0.15 },
+	Intercept = { seq = { { id = S .. "Rocket shot.wav", pitch = 1.5, volume = 0.35 }, { id = S .. "electronicpingshort.wav", pitch = 1.8, delay = 0.05 } }, volume = 0.35, vary = 0.04, gap = 0.15 },
+	HivefallImpact = { seq = { { id = S .. "bass.mp3", pitch = 0.45 }, { id = S .. "Rocket shot.wav", pitch = 0.6, volume = 0.5, delay = 0.05 } }, volume = 0.9, gap = 1 },
+	RaftLaunch = { id = S .. "impact_water.mp3", volume = 0.4, pitch = 1.1, vary = 0.08, gap = 0.2 },
+	ShipLaunch = { seq = { { id = S .. "impact_water.mp3", pitch = 0.7 }, { id = S .. "bass.mp3", pitch = 1.3, volume = 0.25, delay = 0.1 } }, volume = 0.5, gap = 0.3 },
+	ShipHit = { id = S .. "collide.wav", volume = 0.35, pitch = 0.9, vary = 0.1, gap = 0.5 },
+	-- Warnings
+	Incoming = { seq = { { id = S .. "electronicpingshort.wav", pitch = 0.6 }, { id = S .. "electronicpingshort.wav", pitch = 0.6, delay = 0.18 }, { id = S .. "electronicpingshort.wav", pitch = 0.6, delay = 0.36 } }, volume = 0.45, gap = 1.5 },
+	AidIn = { seq = { { id = S .. "electronicpingshort.wav", pitch = 1.5 }, { id = S .. "electronicpingshort.wav", pitch = 1.9, delay = 0.1 } }, volume = 0.3, gap = 1 },
+	RainWarn = { seq = { { id = S .. "impact_water.mp3", pitch = 0.5 }, { id = S .. "electronicpingshort.wav", pitch = 0.7, volume = 0.3, delay = 0.2 } }, volume = 0.5, gap = 3 },
+	RainStart = { id = S .. "impact_water.mp3", volume = 0.4, pitch = 0.4, gap = 3 },
+	HivefallWarn = { seq = { { id = S .. "electronicpingshort.wav", pitch = 0.55 }, { id = S .. "electronicpingshort.wav", pitch = 0.5, delay = 0.35 }, { id = S .. "electronicpingshort.wav", pitch = 0.55, delay = 0.7 }, { id = S .. "electronicpingshort.wav", pitch = 0.5, delay = 1.05 } }, volume = 0.6, gap = 3 },
+	-- Symbiosis
+	PactRequest = { seq = { { id = S .. "electronicpingshort.wav", pitch = 1.0 }, { id = S .. "electronicpingshort.wav", pitch = 1.25, delay = 0.12 } }, volume = 0.35, gap = 0.8 },
+	PactAccept = { seq = { { id = S .. "electronicpingshort.wav", pitch = 1.0 }, { id = S .. "electronicpingshort.wav", pitch = 1.26, delay = 0.1 }, { id = S .. "electronicpingshort.wav", pitch = 1.5, delay = 0.2 } }, volume = 0.35, gap = 0.8 },
+	Betrayal = { seq = { { id = S .. "bass.mp3", pitch = 0.6 }, { id = S .. "electronicpingshort.wav", pitch = 0.5, volume = 0.35, delay = 0.15 }, { id = S .. "electronicpingshort.wav", pitch = 0.42, volume = 0.35, delay = 0.35 } }, volume = 0.6, gap = 1 },
+	-- Match flow
+	Tick = { id = S .. "clickfast.wav", volume = 0.35, pitch = 1.0, gap = 0.3 },
+	TickFinal = { id = S .. "electronicpingshort.wav", volume = 0.4, pitch = 1.0, gap = 0.3 },
+	Go = { seq = { { id = S .. "electronicpingshort.wav", pitch = 1.5 }, { id = S .. "swoosh.wav", pitch = 0.9, volume = 0.4 } }, volume = 0.5, gap = 2 },
+	Win = { seq = { { id = S .. "electronicpingshort.wav", pitch = 1.0 }, { id = S .. "electronicpingshort.wav", pitch = 1.26, delay = 0.14 }, { id = S .. "electronicpingshort.wav", pitch = 1.5, delay = 0.28 }, { id = S .. "electronicpingshort.wav", pitch = 2.0, delay = 0.45 }, { id = S .. "bass.mp3", pitch = 1.0, volume = 0.5, delay = 0.45 } }, volume = 0.55, gap = 5 },
+	Lose = { seq = { { id = S .. "bass.mp3", pitch = 0.8 }, { id = S .. "electronicpingshort.wav", pitch = 0.75, delay = 0.2 }, { id = S .. "electronicpingshort.wav", pitch = 0.6, delay = 0.45 }, { id = S .. "electronicpingshort.wav", pitch = 0.5, delay = 0.75 } }, volume = 0.5, gap = 5 },
+	CountdownFrom = 5, -- germination ticks over the last this many seconds
+	-- Quiet ambient loop per match phase (Music group, cross-faded). Placeholder
+	-- loops made from client sounds slowed down; swap for real ambient tracks.
+	Ambient = {
+		waiting = { id = S .. "impact_water.mp3", volume = 0.1, pitch = 0.3 },
+		germination = { id = S .. "impact_water.mp3", volume = 0.12, pitch = 0.4 },
+		playing = { id = S .. "bass.mp3", volume = 0.08, pitch = 0.35 },
+		ended = { id = S .. "impact_water.mp3", volume = 0.1, pitch = 0.3 },
+	},
+	AmbientFade = 2.5, -- seconds to cross-fade between phase loops
+}
+
 -- Nutrients for the next growth or upgrade of `kind`, given the total levels
 -- of that kind the player already owns. Used by the server and the client.
 function Config.GrowthCost(kind: string, ownedLevels: number): number
