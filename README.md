@@ -43,14 +43,34 @@ the more land you hold.
   - **Chitin Wall** (800, max 5): your tiles within 10 tiles cost an attacker
     `1 + 0.4 * level` times more (on top of terrain defense, total capped at
     `MaxDefenseMul`) and the attacking wave crosses them `1 + 0.2 * level` times slower.
-  - **Spore Dock** (1000, max 3): only on a coastal land tile. Lets you send rafts and
-    launches Drift Pods (trade).
+  - **Spore Dock** (1000, max 3): only on a coastal land tile (sea, lake or river
+    bank). Launches Drift Pods (trade). Rafts do not need one.
   - When a tile with a growth is taken, the growth goes to the taker one level lower
     and is destroyed at level 0. Docks never drop below level 1, so taking a dock
     gets you the dock. A colony that leaves loses its growths.
+- **Map**: 1000 x 460 square tiles from 84 N to 81.6 S, so Antarctica (unclaimed, no
+  colony) is in. Major rivers (Natural Earth scalerank 1-4: Amazon, Nile, Mississippi,
+  Rhine, Danube, Volga, Yangtze, ...) are one-tile water lines, drawn deeper blue.
+  Rivers are water: land attacks cannot cross them, rafts can (they sail up and down
+  rivers to the sea), and docks fit on their banks. A spawn only claims land it can
+  reach over land, so spawning on a river bank stays on that bank.
+- **Continent maps**: besides the world map, the host can pick Europe, North America,
+  South America, Africa, Asia or Oceania (MAP picker under the banner before a match, or
+  on the win screen for the next one; `Config.Maps`). They are 4-5x more detailed
+  (820-960 tiles wide, about 530k-600k tiles each, tiles shrunk east-west by cos(latitude)
+  so shapes look right), use the 10m Natural Earth rivers up to scalerank 5 (Elbe, Loire,
+  Vistula, Ebro, ...) and get one wild colony per country on them. They don't wrap
+  east-west: `Wrap = false` makes Sim turn column 0 into void (owner 253), which nobody can
+  own, cross, sail or target. When the map changes, every client script restarts on the new
+  map (MapView watches ReplicatedStorage's `SporefallMap` attribute). Generate one with
+  `python tools/make_worldmap.py --region europe` (regions: europe, northamerica,
+  southamerica, africa, asia, oceania; about 5 minutes each). Each module is about 1.2 MB
+  of source, all replicated to clients; only the chosen one is required.
 - **Rafts**: send a share of your spores by sea to any land tile that is not yours
-  and touches water. The raft leaves from whichever of your docks is nearest by sea
-  (A* over water tiles, 8 neighbours, wraps east-west), moves `RaftSpeed` tiles per
+  and touches water (left click across water, or NAVAL INVASION in the right-click
+  menu; right click works on wild coasts too). No dock needed: the raft leaves from
+  your coastal tile on the same water that is closest to the landing spot
+  (`RaftLaunchCandidates` = 1; A* over water tiles, 8 neighbours, wraps east-west), moves `RaftSpeed` tiles per
   tick, then lands: it takes the landing tile (neutral cost, or enemy cost incl.
   walls; too few spores and the raft is lost) and keeps spreading from that
   beachhead as a normal attack. At most `MaxRaftsPerPlayer` at sea per colony.
@@ -70,7 +90,7 @@ default.project.json            Rojo project
 src/shared/Config.luau          tuning knobs + colours       -> ReplicatedStorage.Shared.Config
 src/shared/Sim.luau             pure deterministic simulation -> ReplicatedStorage.Shared.Sim
 src/shared/Bots.luau            wild colony AI (pure, uses Sim) -> ReplicatedStorage.Shared.Bots
-src/shared/WorldMap.luau        generated land/water grid (1000x400) -> ReplicatedStorage.Shared.WorldMap
+src/shared/WorldMap.luau        generated land/water grid (1000x460) -> ReplicatedStorage.Shared.WorldMap
 src/server/GameServer.server.luau   authoritative server loop  -> ServerScriptService.Server.GameServer
 src/client/MapView.client.luau      map rendering, input, HUD  -> StarterPlayerScripts.Client.MapView
 tools/make_worldmap.py          regenerates WorldMap.luau
@@ -106,7 +126,7 @@ Then do step 4 above and Play.
 
 ```
 pip install global-land-mask numpy pillow tifffile imagecodecs pyshp shapely
-python tools/make_worldmap.py 1000 400              # the shipped map (1000 x 400, ~120k land tiles, 183 countries)
+python tools/make_worldmap.py 1000 460              # the shipped map (1000 x 460, ~138k land tiles, 183 countries, rivers, Antarctica)
 python tools/make_worldmap.py 600 240               # custom size (EditableImage max is 1024 per side)
 python tools/make_worldmap.py --preview /tmp/prev   # also write colors.png / terrain.png
 ```
@@ -130,7 +150,7 @@ luau tests/sim_test.luau
 `luau` CLI. Time-based checks are written in seconds (ticks = seconds / `TickSeconds`).
 The test also runs 40 wild colonies for 2 minutes and prints a
 balance summary and the average tick time (must stay under 10 ms; ~0.3-1 ms on the
-1000 x 400 map), checks the regrowth curve against `OptimalFill`, that a wave on flat
+1000 x 460 map), checks the regrowth curve against `OptimalFill`, that a wave on flat
 land stays a solid round band, one-bot-per-country names, the names map, the RLE
 snapshot round-trip, growths (build, upgrade,
 refusals, capture), walls slowing a front, a raft from Brittany to New York,
@@ -142,11 +162,14 @@ trade for determinism and tick time.
 | Input | Action |
 |---|---|
 | Left click land | Plant your colony (first click), then spread into the clicked land. Clicking a pocket you fully surround annexes it at once |
-| 1 / 2 / 3 / 4 / 5 | Place Fruiting Body / Chitin Wall / Spore Dock / Blight Pit / Spore Net (Shift keeps placing, Esc or right click cancels) |
+| 1 / 2 / 3 / 4 / 5 | Place Fruiting Body / Chitin Wall / Spore Dock / Blight Pit / Spore Net (placement stays on so several can build at once; Esc, right click or the same key stops) |
 | 6 / 7 / 8 / 9 or the bottom buttons | Pick how many of your spores to send (10 / 25 / 50 / 100 %) |
 | Z / X / C | Aim Wither Pod / Great Wither / Spore Burst |
 | W A S D or arrow keys | Move the camera |
 | , / . | Game speed down / up (host only on live servers) |
+| B | Grow a Sporeship at your dock nearest the mouse (needs a Spore Dock) |
+| Click your Sporeship, then click water | Send it there to patrol (Esc lets go) |
+| G | Emotes and quick chat |
 | P or the SYMBIOSIS button | Open the Symbiosis panel (pacts) |
 | F or the FLAG button | Choose your flag |
 | Q / E | Zoom in / out (held) |
@@ -157,7 +180,7 @@ trade for determinism and tick time.
 
 ## Tuning (src/shared/Config.luau)
 
-- `TickSeconds` – sim step (0.1 = 10 ticks/s). Every per-tick number below is tuned for 10 ticks/s on the 1000 x 400 map
+- `TickSeconds` – sim step (0.1 = 10 ticks/s). Every per-tick number below is tuned for 10 ticks/s on the 1000 x 460 map
 - `StartSpores`, `SpawnRadius` – starting state
 - `BaseSporeCap`, `SporeCapPerTile` – max spores; more land, bigger cap
 - `RegrowthRate`, `RegrowthPeakFill`, `RegrowthLowWidth`, `RegrowthFloor`, `MinRegrowth` – regrowth curve: peak per tick (share of the cap; 0.0022 = 2.2%/s), the fill where it peaks, the width of the falloff below it, the share of the peak with an empty pool, and the minimum per tick
@@ -228,9 +251,9 @@ on the win screen nothing is.
 
 ## Phase 4: superweapons
 
-- **Blight Pit** (build key R): launch site, one launch slot per level. **Spore Net** (T): fires once at each enemy bomb passing within its radius (50/70/85% by level), then reloads.
+- **Blight Pit** (build key R): launch site, one launch slot per level. **Spore Net** (T): holds one charge per level. Each enemy bomb passing within its radius uses a charge (50/70/85% hit chance by level), with `NetShotGapTicks` between shots; once empty it recharges fully after `NetRechargeTicks` (15 s). Allied bombs are ignored.
 - Weapons (bottom-right panel, keys Z / X / C, nutrients): **Wither Pod** (small blast), **Great Wither** (large blast, destroys growths), **Spore Burst** (splits into 8 scattered blasts). Locked for the first `LaunchGraceSeconds` (90 s) of a match.
-- Blasts turn land into **wilderness** (neutral land): its buildings are destroyed and anyone can spread back into it. (Before batch 5 it became withered land, owner code 254, which nobody could enter for a while.)
+- Blasts turn land into **Superflora of Life** (owner code 252, `Sim.FLORA`): bright mottled green land that belongs to nobody. Its buildings are destroyed; anyone can spread back into it at `FloraCostMul` (1.5x) the neutral cost and earns `FloraNutrients` per tile retaken. (Earlier it was plain wilderness, and before batch 5 withered land, owner code 254.)
 - `Action("launch", tile, weaponIndex)`; remotes `Bombs` (list of `{id, owner, kind, sx, sy, tx, ty, t}`, ≤10/s) and `Blasts` (`{x, y, radius, kind, intercepted}` per blast).
 - Tests: `luau tests/weapons_test.luau`. Bots don't use weapons yet.
 
@@ -341,7 +364,7 @@ on the win screen nothing is.
 - **Controls:**
   - Left click attacks any colony that isn't an ally. Left click on an ally or on yourself opens the info panel.
   - Right click (without dragging) opens a radial menu with INFO, ASK PACT, ACCEPT/DECLINE and BETRAY. BETRAY needs a second click, and betrayal only happens here.
-- **Wilderness:** nuked land (Wither Pod, Great Wither, Spore Burst) becomes neutral and can be retaken.
+- **Superflora of Life:** nuked land (Wither Pod, Great Wither, Spore Burst) becomes bright green unowned land that can be retaken (a bit slower, but it pays nutrients).
 - **HUD rework:**
   - The top-left panel is compact, with SPORES and NUTRIENTS side by side as the two big numbers plus their per-second rates.
   - The SYMBIOSIS and FLAG buttons sit under it. The Symbiosis panel shrinks to fit the screen, and the Studio debug panel moved to the bottom-left.
@@ -352,6 +375,47 @@ on the win screen nothing is.
   - Spore and nutrient numbers count smoothly.
 - **Attack numbers:** the floating count follows a smoothed front point with a damped spring. It has a fixed width so it doesn't shift sideways, its numbers count up and down smoothly, and it fades in and out.
 
+## Extras: genre basics, Hyphal Nodes and Sporeships
+
+Kept out of the big files: sim code in `src/shared/Fleet.luau` and `src/shared/Hyphae.luau`
+(pure, deterministic, like Bots) plus small hooks in Sim; server code in
+`src/server/ExtrasServer.luau` (GameServer calls it at a few points); client code in
+`src/client/Extras.client.luau`, which draws into MapView's overlay through `src/shared/MapBridge.luau`.
+
+- **Recall** (`Sim.recall`): call back your attacks on one colony (or all); `RecallKeep` (80%) of the
+  spores come home. ACTIONS panel button, or RECALL ATTACK in the right-click menu.
+- **Help allies** (`Sim.sendAid`): send your send-share of spores (never past their cap) or nutrients
+  to an ally. Right-click menu on an ally, or the ACTIONS panel after clicking one. Once a second at most.
+- **Fresh sprout shield** (`ShieldSeconds`, 10 s): a newly planted colony can't be attacked, rafted,
+  bombed or shot. The clock runs only while playing, so everyone is covered for the first 10 s.
+  Attacking another colony (or launching at one) drops your own shield.
+- **Warnings**: a red toast and a pulsing ring on the map when a weapon is launched at your land, a
+  raft is sent at you, a Sporeship shells your coast or steals your pod; a green one when an ally helps.
+- **Emotes and quick chat** (G or the ACTIONS panel): emotes float over your colony for everyone;
+  quick-chat lines go to your allies. "Attack X!" (or MARK TARGET in the right-click menu) puts a red
+  crosshair on X for your allies for `TargetMarkSeconds`.
+- **Team mode**: before the match the host picks Free for all / 2 / 3 / 4 teams (ACTIONS panel).
+  Players are spread over the teams; teammates are permanent allies (can't attack or betray each
+  other); a team wins together once its colonies hold `WinLandShare` of the land (`Match.teamCheck`).
+  Wild colonies stay on no team.
+- **Hyphal Node** (6th growth, rail equivalent): grows hyphae to your and your allies' buildings
+  within 30 tiles, over land you or that ally hold. Every 8 s each node sends a sap pulse down one
+  link; on arrival it pays `(20 + 1 per tile) x node level` nutrients, and the ally too when it
+  reaches an ally's building. Cut the land under a link and the pulse is lost.
+- **Sporeships** (B or the ACTIONS panel): need a Spore Dock; 2 per dock level, each dearer
+  (2500 x 1.5^owned). A ship patrols around where you send it (click it, then click water). It chases
+  and steals enemy Drift Pods (80% of their value to you), shoots enemy ships, rafts (knocks spores
+  off) and buildings in range (a building loses a level per 300 damage), and sails home to the
+  nearest dock to heal below 35% hp. Enemy docks shoot ships within 8 tiles, and weapon blasts sink
+  them. Wild colonies with docks and spare nutrients build some too.
+- **Naval defence and escorts**: every Spore Dock fires at enemy spore rafts within 12 tiles every
+  0.5 s (120 spores per dock level), so landings near a port cost a lot. When you send a raft, your
+  nearest free, healthy Sporeship within 40 tiles on the same water sails to it and carries it to the
+  landing; while it does, shots at the raft hit the ship instead (at half damage). Then it goes back
+  on patrol. Sporeships also loot enemy Drift Pods (80% of their value).
+- Remotes: `Ships`, `Shots`, `Hyphae`, `Alert`, `Emote`, `Mode` (see the header of ExtrasServer.luau).
+  Actions: `recall`, `aid`, `emote`, `chat`, `ship`, `fleet`, `mode`.
+- Tests: `luau tests/extras_test.luau` (42 checks, incl. 6 minutes of 40 bots with ships at ~0.6 ms/tick).
 ## Thriving (green zone bonus)
 
 When your spore pool is inside the optimal band (`Config.OptimalFill`, the green zone on the spore bar), your colony is **Thriving**:
@@ -366,3 +430,10 @@ The band glows and reads THRIVING, and the hint line lists the perks. This is `S
 
 - **Conquest:** taking a colony's last tile pays you its nutrients plus `ConquestBonusBase` (1000) and `ConquestBonusPerTile` (2) for each tile it held at its biggest. The winner gets a notice with the total, and the loser is told who wiped them out (`Sim.takeConquests`).
 - **Invasion warning:** a yellow border flashes around the screen while any land attack or raft is coming at you. This comes from Stats arg 15, `Sim.incomingSpores`.
+
+### Leniency batch (2026-12-12)
+
+- Coastal buildings (docks) snap to your nearest free coast tile within ~4 tiles; clicking the water next to your coast works too. The placement outline shows where it will go.
+- Rafts aim leniently (`Sim.raftLanding`): a sea click picks the nearest landable shore within 4 tiles, an inland click picks the nearest coast of that owner within `RaftSnapRadius` (40). Unclaimed land can be invaded by sea. A left click on water with no Sporeship selected sends a raft.
+- `Sim.raft` returns `(ok, why)`; the server tells the player "Raft launched" or "Raft not sent: <reason>", and later whether it landed, was lost or came back.
+- Hyphal Nodes show their 30-tile link reach as a dashed circle while placing one and while the mouse is over your land.

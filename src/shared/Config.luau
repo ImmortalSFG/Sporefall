@@ -73,7 +73,7 @@ local Config = {
 
 	-- Phase 3: growths (buildings), rafts and trade. Costs are in nutrients;
 	-- see GrowthCost below (each level of a kind you own makes the next dearer).
-	GrowthOrder = { "fruiting", "wall", "dock", "pit", "net" }, -- kindIndex for Action("build", tile, kindIndex)
+	GrowthOrder = { "fruiting", "wall", "dock", "pit", "net", "node" }, -- kindIndex for Action("build", tile, kindIndex)
 	Growths = {
 		fruiting = {
 			name = "Fruiting Body",
@@ -111,10 +111,17 @@ local Config = {
 		net = {
 			name = "Spore Net",
 			buildSeconds = 10, -- time to build or upgrade (no level cap)
-			desc = "Shoots down enemy weapons flying within 40 tiles: 50% / 70% / 85% chance by level, then reloads.",
+			desc = "Shoots at enemy weapons flying within 40 tiles (50% / 70% / 85% hit chance by level). Holds one shot per level, then recharges for 15 s.",
 			baseCost = 2500,
 			radius = 40, -- tiles; fires once at each enemy bomb passing within this range
 			interceptChance = { 0.5, 0.7, 0.85 }, -- by level
+		},
+		node = {
+			name = "Hyphal Node",
+			buildSeconds = 8, -- time to build or upgrade (no level cap)
+			desc = "Grows hyphae (living rails) over your land to your and your allies' buildings within 30 tiles. Sap pulses run along them and pay nutrients on arrival, more when they reach an ally.",
+			baseCost = 1500,
+			radius = 30, -- links to buildings within this many tiles over your / allied land
 		},
 	},
 	-- Phase 4: superweapons. Launched from a Blight Pit; any tile is a target.
@@ -146,7 +153,12 @@ local Config = {
 		},
 	},
 	PitReloadTicks = 300, -- a launch slot is busy this long after a launch (30 s at 1x)
-	NetReloadTicks = 60, -- a Spore Net reloads this long after firing
+	FloraCostMul = 1.5, -- Superflora of Life (blasted land) costs this much more than unclaimed land to take ...
+	FloraNutrients = 2, -- ... and pays this many nutrients per tile taken
+	SuperfloraColor = { 70, 255, 110 }, -- glowing green on the map
+	SuperfloraBlend = 0.75,
+	NetShotGapTicks = 3, -- a Spore Net can fire again this soon while it has charges left
+	NetRechargeTicks = 150, -- ... it holds one charge per level, then recharges fully in this long (15 s at 1x)
 	LaunchGraceSeconds = 0, -- no grace: a finished Blight Pit can launch at once
 	WitherTicks = 600, -- withered land recovers to neutral after about 60 s
 	WitherJitterTicks = 150, -- edge tiles recover first, by up to this much
@@ -160,6 +172,7 @@ local Config = {
 	MaxRaftsPerPlayer = 3,
 	RaftMaxSearch = 80000, -- A* node cap for a raft path (~2 us per node: Brittany to Japan is ~55k)
 	BotRaftMaxSearch = 16000, -- smaller cap for wild colonies' rafts (they only aim nearby)
+	RaftLaunchCandidates = 1, -- rafts need no dock: they leave from your coastal tile (on the same water) nearest the landing spot
 	SeaPathWeight = 1.5, -- A* heuristic weight (>1: much faster, paths a little longer than shortest)
 	TradeIntervalTicks = 100, -- each dock may launch a Drift Pod this often (10 s at 1x)
 	TradeSpeed = 2, -- tiles per tick
@@ -169,7 +182,77 @@ local Config = {
 	TradeMaxSearch = 12000, -- A* node cap for a trade route (routes are cached; longer ones are skipped)
 	TradePathfindsPerTick = 1, -- new (uncached) trade routes searched per tick
 
-	MaxPlayers = 250, -- ids 1..250; 0 = neutral land, 255 = water
+	-- Missing genre basics (Extras): recall, aid, spawn shield, emotes, teams
+	RecallKeep = 0.8, -- recalling an attack brings back this share of its spores
+	ShieldSeconds = 10, -- "fresh sprout" shield after planting: nobody can attack, raft, launch or shoot at you
+	AidMinSeconds = 1, -- at most one aid shipment per second per colony
+	Emotes = { "👋", "😂", "😡", "🤝", "💀", "🍄", "❤️", "👀", "🔥", "😭" },
+	QuickChat = { "Help me!", "Attack %s!", "Truce?", "Thanks!", "Watch out!", "Good game!", "Join me!", "Leave me alone!" },
+	QuickChatTargeted = { [2] = true }, -- these lines name a target colony (and mark it for your allies)
+	TargetMarkSeconds = 20, -- an "Attack X!" mark stays on X for your allies this long
+	EmoteCooldownSeconds = 1.5,
+	GameModes = { "Free for all", "2 teams", "3 teams", "4 teams" }, -- Action("mode", index), host only, before play
+	TeamNames = { "Red Caps", "Blue Gills", "Gold Morels", "Green Molds" },
+	TeamColors = { { 255, 80, 80 }, { 80, 160, 255 }, { 255, 210, 70 }, { 90, 255, 120 } },
+
+	-- Hyphae (Hyphal Node): living rails carrying sap pulses (trade by land)
+	HyphaeRelinkTicks = 10, -- links are rebuilt this often
+	PulseIntervalTicks = 80, -- each node sends a pulse this often (8 s at 1x)
+	PulseSpeed = 1.5, -- tiles per tick
+	PulseBaseNutrients = 20, -- paid on arrival: (base + perTile * length) * node level
+	PulseNutrientsPerTile = 1,
+	PulseAllyBonus = 1.0, -- a pulse to an ally's building pays its owner this share too (and the sender the full value)
+
+	-- Spore warships (Sporeships): built at a Spore Dock, repaired at docks
+	ShipOrder = { "sporeship" },
+	Ships = {
+		sporeship = {
+			name = "Sporeship",
+			desc = "A fungal warship. Needs a Spore Dock. Loots enemy trade pods for nutrients, escorts your rafts (carrying them and taking the hits), shoots enemy ships, rafts and coastal buildings, and goes home to a dock to heal when hurt. Click it, then click water to send it there.",
+			baseCost = 2500, -- x ShipCostGrowth per ship you own
+			hp = 1000,
+			speed = 1.0, -- tiles per tick
+			range = 12, -- shoots and hunts within this many tiles
+			huntRange = 24, -- chases trade pods this far from its patrol point
+			damage = 90, -- per shot at ships
+			buildingDamage = 60, -- per shot at buildings (a building loses a level every BuildingHp)
+			raftDamage = 150, -- spores knocked off a raft per shot
+			reloadTicks = 10,
+			stealShare = 0.8, -- share of a stolen pod's value the ship's owner gets
+			repairPerTick = 8,
+			retreatShare = 0.35, -- goes home to repair below this share of hp
+			patrolRadius = 12,
+		},
+	},
+	ShipCostGrowth = 1.5,
+	ShipsPerDockLevel = 2, -- each dock level allows this many ships
+	BuildingHp = 300, -- ship damage a building takes per lost level
+	DockGuardRange = 8, -- docks shoot enemy ships this close
+	DockGuardDamage = 30, -- per dock level, every ShipReloadTicks
+	DockRaftRange = 12, -- docks also shoot enemy spore rafts this close ...
+	DockRaftDamage = 120, -- ... knocking off this many spores per dock level ...
+	DockRaftReloadTicks = 5, -- ... this often (an escorting Sporeship takes the hit instead)
+	EscortRange = 40, -- a new raft gets your nearest free Sporeship within this many tiles as escort
+	EscortJoinRange = 6, -- within this many tiles the escort picks the raft up at once
+	EscortCatchUpSpeed = 2, -- tiles per tick while the escort sails to the raft
+	EscortDamageShare = 0.5, -- an escort takes this share of the damage meant for its raft
+	ShipPathMaxSearch = 30000,
+	ShipScanTicks = 5,
+	BotShipChance = 0.15, -- each think, a wild colony with a dock and spare nutrients may build a ship
+
+	MaxPlayers = 250, -- ids 1..250; 0 = neutral land, 252 = superflora (nuked), 253 = void map edge, 254 = withered, 255 = water
+
+	-- Maps the host can pick before a match (module names in Shared, made by
+	-- tools/make_worldmap.py; continent maps: --region NAME). First = default.
+	Maps = {
+		{ module = "WorldMap", name = "World" },
+		{ module = "MapEurope", name = "Europe" },
+		{ module = "MapNorthAmerica", name = "North America" },
+		{ module = "MapSouthAmerica", name = "South America" },
+		{ module = "MapAfrica", name = "Africa" },
+		{ module = "MapAsia", name = "Asia" },
+		{ module = "MapOceania", name = "Oceania" },
+	},
 
 	-- Phase 5: match flow and Symbiosis pacts
 	GerminationSeconds = 30, -- spawn-picking phase at the start of each match (the map is frozen)

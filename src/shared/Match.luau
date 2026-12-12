@@ -14,7 +14,8 @@ local Match = {}
 export type Result = {
 	winner: number, -- colony id (the biggest one when several win together)
 	winners: { number }, -- every winning colony (a whole alliance can win)
-	reason: string, -- always "land" (the only win condition)
+	reason: string, -- "land" (the only solo win condition) or "team" (team mode: a team holds the land share together)
+	team: number?, -- the winning team (team mode)
 }
 
 export type Standing = { id: number, name: string, tiles: number, alive: boolean, bot: boolean, place: number }
@@ -64,6 +65,44 @@ function Match.check(sim: any, config: any, landTiles: number, elapsedSeconds: n
 		return { winner = top.id, winners = { top.id }, reason = "land" }
 	end
 	return nil
+end
+
+-- Team mode: has one team (sim.teams) covered WinLandShare of the land
+-- together? Then the whole team wins (reason "team"). Checked before
+-- Match.check, which still covers single colonies.
+function Match.teamCheck(sim: any, config: any, landTiles: number): Result?
+	local tiles: { [number]: number } = {}
+	local members: { [number]: { any } } = {}
+	for id, team in sim.teams do
+		local p = sim.players[id]
+		if p and p.spawned then
+			tiles[team] = (tiles[team] or 0) + p.tiles
+			members[team] = members[team] or {}
+			table.insert(members[team], p)
+		end
+	end
+	local share = config.WinLandShare or 0.8
+	local best, bestTiles = nil, -1
+	for team, n in tiles do
+		if n > bestTiles or (n == bestTiles and best and team < best) then
+			best, bestTiles = team, n
+		end
+	end
+	if not best or bestTiles < share * landTiles then
+		return nil
+	end
+	local list = members[best]
+	table.sort(list, function(a: any, b: any): boolean
+		if a.tiles ~= b.tiles then
+			return a.tiles > b.tiles
+		end
+		return a.id < b.id
+	end)
+	local ids = {}
+	for _, p in list do
+		table.insert(ids, p.id)
+	end
+	return { winner = ids[1], winners = ids, reason = "team", team = best }
 end
 
 -- Final table: every colony that was planted, biggest first (dead ones last,

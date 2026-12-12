@@ -8,12 +8,29 @@ local RunService = game:GetService("RunService")
 
 local Shared = ReplicatedStorage:WaitForChild("Shared")
 local Config = require(Shared:WaitForChild("Config"))
-local WorldMap = require(Shared:WaitForChild("WorldMap"))
+-- Maps: Config.Maps lists the playable maps (module names in Shared). The
+-- host picks one before a match; ReplicatedStorage's "SporefallMap"
+-- attribute tells clients which module to draw (they reload when it changes).
+local MAPS: { { module: string, name: string } } = if type(Config.Maps) == "table" and #Config.Maps > 0
+	then Config.Maps
+	else { { module = "WorldMap", name = "World" } }
+local mapIndex = 1
+local function loadMap(k: number): any
+	local mod = Shared:WaitForChild(MAPS[k].module, 10)
+	assert(mod and mod:IsA("ModuleScript"), "map module missing: " .. MAPS[k].module)
+	return require(mod) :: any
+end
+local WorldMap = loadMap(mapIndex)
+ReplicatedStorage:SetAttribute("SporefallMap", MAPS[mapIndex].module)
+local pendingMap: number? = nil -- the host's pick, applied by the match flow
+local pendingMapAt = 0 -- os.clock() of the last pick: wait a moment so clicking through maps is cheap
+local sendMatch: (Player?) -> () -- defined with the match flow below
 local Sim = require(Shared:WaitForChild("Sim"))
 local Bots = require(Shared:WaitForChild("Bots"))
 local Labels = require(Shared:WaitForChild("Labels"))
 local Match = require(Shared:WaitForChild("Match"))
 local Flags = require(Shared:WaitForChild("Flags"))
+local Extras = require(script.Parent:WaitForChild("ExtrasServer")) -- recall, aid, emotes, teams, ships, hyphae
 local MarketplaceService = game:GetService("MarketplaceService")
 local DataStoreService = game:GetService("DataStoreService")
 
@@ -21,7 +38,7 @@ local DataStoreService = game:GetService("DataStoreService")
 Players.CharacterAutoLoads = false
 
 local sim = Sim.new(WorldMap, Config, Config.Seed)
-local TILE_COUNT = sim.width * sim.height
+local TILE_COUNT = sim.width * sim.height -- reassigned when the map changes
 local LAND_TILES = Match.landTiles(sim)
 
 -- Wild colonies take ids from MaxPlayers downward; players take free ids from 1 up.
@@ -256,6 +273,7 @@ local function releaseId(plr: Player)
 	playerOfId[id] = nil
 	debugSpores[id] = nil
 	debugNutrients[id] = nil
+	Extras.playerLeft(id)
 	sim:removePlayer(id)
 	broadcastNames()
 end
@@ -312,9 +330,12 @@ end
 -- Current game speed (one of Config.SpeedOptions): ticks run TickSeconds / speed apart.
 local gameSpeed = if Sim.isValidSpeed(Config, Config.DefaultSpeed) then Config.DefaultSpeed else 1
 
-Action.OnServerEvent:Connect(function(plr: Player, kind: any, tileIndex: any, share: any)
+Action.OnServerEvent:Connect(function(plr: Player, kind: any, tileIndex: any, share: any, extra: any)
 	local id = idOf[plr]
 	if not id then
+		return
+	end
+	if Extras.onAction(plr, id, kind, tileIndex, share, extra) then
 		return
 	end
 	if kind == "debug" then
@@ -335,6 +356,26 @@ Action.OnServerEvent:Connect(function(plr: Player, kind: any, tileIndex: any, sh
 		if Sim.isValidSpeed(Config, tileIndex) and allowAction(plr) then
 			gameSpeed = tileIndex
 		end
+		return
+	end
+	if kind == "map" then
+		-- Action("map", mapIndex): host only (or Studio), before a match or on
+		-- the win screen. Waiting / planting restarts at once on the new map;
+		-- on the win screen it is used for the next match.
+		if plr ~= hostPlayer() and not RunService:IsStudio() then
+			Notice:FireClient(plr, "Only the host can pick the map", "bad")
+			return
+		end
+		if not (isFiniteNumber(tileIndex) and tileIndex % 1 == 0 and MAPS[tileIndex]) or not allowAction(plr) then
+			return
+		end
+		if phase == "playing" then
+			Notice:FireClient(plr, "Pick the map before the match starts", "bad")
+			return
+		end
+		pendingMap = tileIndex
+		pendingMapAt = os.clock()
+		sendMatch(nil)
 		return
 	end
 	if kind == "flag" then
@@ -431,7 +472,6 @@ GetSnapshot.OnServerInvoke = function(plr: Player)
 	return sim.width, sim.height, sim:snapshotRLE(), id, sim.tickCount, sim:growthsSnapshot(), namesMap()
 end
 
-local sendMatch: (Player?) -> () -- defined with the match flow below
 local sendPacts: () -> ()
 
 local function onJoin(plr: Player)
@@ -446,6 +486,7 @@ local function onJoin(plr: Player)
 	assignId(plr)
 	Growths:FireClient(plr, sim:growthsSnapshot())
 	FlagsEvent:FireClient(plr, flagsMap())
+	Extras.playerJoined(plr)
 	if phase == "waiting" then
 		phase = "germination"
 		phaseLeft = Config.GerminationSeconds or 30
@@ -549,6 +590,21 @@ local function notify(id: number, text: string, kind: string)
 	end
 end
 
+Extras.init({
+	net = net,
+	getSim = function()
+		return sim
+	end,
+	getPhase = function()
+		return phase
+	end,
+	playerOfId = playerOfId,
+	idOf = idOf,
+	hostPlayer = hostPlayer,
+	notify = notify,
+	allow = allowAction,
+})
+
 handlePact = function(id: number, other: number, op: number)
 	if phase ~= "playing" or not sim.players[other] then
 		return
@@ -636,18 +692,22 @@ local function step()
 			elseif a.kind == "build" then
 				sim:build(a.id, a.tile, a.growth :: string)
 			elseif a.kind == "raft" then
-				sim:raft(a.id, a.tile, a.share)
+				local ok, why = sim:raft(a.id, a.tile, a.share)
+				Extras.raftResult(a.id, ok, why)
 			else
 				sim:attack(a.id, a.tile, a.share)
 			end
 		end
 	end
 
+	Extras.beforeTick()
+
 	if not started then
 		return -- frozen outside the playing phase
 	end
 	bots:tick()
 	sim:tick()
+	Extras.afterTick()
 end
 
 -- Changes from every tick of a frame go out as one delta (the change log
@@ -681,6 +741,7 @@ local function flush()
 		lastConstructionSend = now
 		ConstructionEvent:FireAllClients(sim:constructionSnapshot())
 	end
+	Extras.flush()
 	sendStats()
 end
 
@@ -758,6 +819,8 @@ sendMatch = function(plr: Player?)
 		hostName = if host then host.Name else nil,
 		elapsed = math.floor(matchClock),
 		hostOnlySpeed = Config.HostOnlySpeed ~= false,
+		map = mapIndex,
+		nextMap = pendingMap,
 		colonies = (function()
 			-- every living colony { id, name, tiles, spores, nutrients, bot, personality? }, biggest first
 			local list: { any } = sim:topColonies(Config.MaxPlayers)
@@ -859,12 +922,24 @@ end
 local function newMatch()
 	matchNumber += 1
 	local old = sim
+	local mapChanged = pendingMap ~= nil and pendingMap ~= mapIndex
+	if mapChanged then
+		mapIndex = pendingMap :: number
+		WorldMap = loadMap(mapIndex)
+	end
+	pendingMap = nil
 	sim = Sim.new(WorldMap, Config, (Config.Seed or 1) + matchNumber * 7919)
-	-- Water never changes: keep the sea caches.
-	sim.seaComp = old.seaComp
-	sim.seasAt = old.seasAt
-	sim.pathCache = old.pathCache
-	sim.pathCacheSize = old.pathCacheSize
+	if not mapChanged then
+		-- Water never changes on one map: keep the sea caches.
+		sim.seaComp = old.seaComp
+		sim.seasAt = old.seasAt
+		sim.pathCache = old.pathCache
+		sim.pathCacheSize = old.pathCacheSize
+	else
+		TILE_COUNT = sim.width * sim.height
+		LAND_TILES = Match.landTiles(sim)
+		sim:seaComponentAt(0)
+	end
 	sim.tickCount = old.tickCount -- keeps TileDelta tick tags increasing for clients
 	sim.graceTicks += sim.tickCount
 	for id, plr in playerOfId do
@@ -873,6 +948,7 @@ local function newMatch()
 	bots = Bots.new(sim, Config)
 	bots:spawnAll(Config.BotCount or 0)
 	labels = Labels.new(sim)
+	Extras.newMatch()
 	debugSpores = {}
 	debugNutrients = {}
 	queue = {}
@@ -883,8 +959,13 @@ local function newMatch()
 	matchClock = 0
 	gameSpeed = if Sim.isValidSpeed(Config, Config.DefaultSpeed) then Config.DefaultSpeed else 1
 	sim:takeChanges() -- spawns of the new bots: covered by the diff below
-	for _, chunk in gridDiff(old.owner, sim.owner) do
-		TileDelta:FireAllClients(chunk, sim.tickCount)
+	if mapChanged then
+		-- Clients reload on this and fetch a fresh snapshot of the new map.
+		ReplicatedStorage:SetAttribute("SporefallMap", MAPS[mapIndex].module)
+	else
+		for _, chunk in gridDiff(old.owner, sim.owner) do
+			TileDelta:FireAllClients(chunk, sim.tickCount)
+		end
 	end
 	Growths:FireAllClients(sim:growthsSnapshot())
 	ConstructionEvent:FireAllClients({})
@@ -917,6 +998,7 @@ local function startPlaying()
 			anyHumanEver = true
 		end
 	end
+	Extras.startPlaying()
 	phase = "playing"
 	phaseLeft = 0
 	started = true
@@ -937,6 +1019,15 @@ local function endMatch(res: Match.Result)
 end
 
 local function updateMatch(dt: number)
+	-- The host picked another map while waiting or planting: start over on it.
+	if pendingMap ~= nil and (phase == "waiting" or phase == "germination") and os.clock() - pendingMapAt >= 1.2 then
+		if pendingMap == mapIndex then
+			pendingMap = nil
+		else
+			newMatch()
+			return
+		end
+	end
 	if phase == "waiting" then
 		if humansInServer() > 0 then
 			phase = "germination"
@@ -965,7 +1056,7 @@ local function updateMatch(dt: number)
 		nextWinCheck -= dt
 		if nextWinCheck <= 0 then
 			nextWinCheck = 1
-			local res = Match.check(sim, Config, LAND_TILES, matchClock, anyHumanEver)
+			local res = Extras.teamResult(LAND_TILES) or Match.check(sim, Config, LAND_TILES, matchClock, anyHumanEver)
 			if res then
 				endMatch(res)
 				return
@@ -1007,6 +1098,7 @@ RunService.Heartbeat:Connect(function(dt: number)
 	sendRafts(math.clamp(accumulator / tickLen, 0, 1))
 	sendLabels()
 	sendBombs(math.clamp(accumulator / tickLen, 0, 1))
+	Extras.heartbeat(math.clamp(accumulator / tickLen, 0, 1))
 end)
 
 -- Players: connected last, so the match flow above exists when the first one arrives.

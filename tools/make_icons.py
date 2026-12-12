@@ -96,7 +96,27 @@ def build():  # construction: a hammer
     return im
 
 
-ICONS = {"fruiting": fruiting, "wall": wall, "dock": dock, "pit": pit, "net": net, "ally": ally, "build": build}
+def node():  # hyphal node: a hub with branching threads
+    im, d = canvas()
+    for x, y, bx, by in [(4, 6, 10, 9), (28, 8, 22, 6), (5, 27, 9, 21), (27, 26, 24, 20)]:
+        line(d, [(16, 16), ((16 + x) / 2 + (bx - x) / 3, (16 + y) / 2 + (by - y) / 3), (x, y)], 2.2)
+        line(d, [((16 + x) / 2 + (bx - x) / 3, (16 + y) / 2 + (by - y) / 3), (bx, by)], 1.6)
+    ell(d, 16, 16, 5.5)
+    ell(d, 16, 16, 2.2, None)
+    return im
+
+
+def ship():  # sporeship: a hull with a mushroom-cap sail
+    im, d = canvas()
+    d.polygon([(p(3), p(19)), (p(29), p(19)), (p(24), p(27)), (p(8), p(27))], fill=WHITE)
+    line(d, [(16, 19), (16, 9)], 2.2)
+    d.pieslice([p(7), p(4), p(25), p(20)], 180, 360, fill=WHITE)
+    for cx, cy, r in [(12, 9, 1.6), (19, 8, 1.8)]:
+        d.ellipse([p(cx - r), p(cy - r), p(cx + r), p(cy + r)], fill=(0, 0, 0, 0))
+    return im
+
+
+ICONS = {"fruiting": fruiting, "wall": wall, "dock": dock, "pit": pit, "net": net, "ally": ally, "build": build, "node": node, "ship": ship}
 
 out = sys.argv[1]
 data = {}
