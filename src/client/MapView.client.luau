@@ -2640,6 +2640,38 @@ localPlayer:GetAttributeChangedSignal("SporefallNavalAt"):Connect(function()
 		showToast(string.format("ALL %d RAFTS ARE AT SEA", MAX_RAFTS), DANGER)
 		return
 	end
+	-- Inland click: land on that colony's coast nearest the clicked spot.
+	if not touchesOwner(i, WATER) then
+		local o = ownerAt(i)
+		local cx, cy = i % w, i // w
+		local found: number? = nil
+		for r = 1, 120 do
+			for dy = -r, r do
+				local y = cy + dy
+				if y >= 0 and y < h then
+					local step = if math.abs(dy) == r then 1 else 2 * r
+					for dx = -r, r, step do
+						local j = y * w + (cx + dx) % w
+						if ownerAt(j) == o and touchesOwner(j, WATER) then
+							found = j
+							break
+						end
+					end
+				end
+				if found then
+					break
+				end
+			end
+			if found then
+				break
+			end
+		end
+		if not found then
+			showToast("NO COAST TO LAND ON", DANGER)
+			return
+		end
+		i = found
+	end
 	Action:FireServer("raft", i, share)
 	showToast("NAVAL INVASION LAUNCHED", ACCENT)
 end)

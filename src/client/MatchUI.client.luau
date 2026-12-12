@@ -1298,8 +1298,9 @@ do
 			return list
 		end
 		local playing = matchState.phase == "playing"
-		-- Naval invasion: a raft to the clicked coastal tile, from your nearest coast.
-		if not allies[t] and localPlayer:GetAttribute("SporefallRadialCoastal") == true then
+		-- Naval invasion: always offered on a rival colony (the map finds its
+		-- nearest coast), and on coastal wilderness.
+		if not allies[t] and (t ~= 0 or localPlayer:GetAttribute("SporefallRadialCoastal") == true) then
 			table.insert(list, {
 				text = "NAVAL\nINVASION",
 				color = ACCENT,
