@@ -982,7 +982,9 @@ do
 end
 
 ----------------------------------------------------------------------------
--- Right column, top-right: speed buttons, then the leaderboard.
+-- Right column, top-right: speed buttons, then the leaderboard. Other
+-- scripts put their right-side panels in it too (by LayoutOrder, after 2),
+-- so nothing on the right overlaps; the weapons panel shrinks to fit below.
 
 local RIGHT_W = 380
 local rightCol = blank("RightColumn", gui)
@@ -1096,6 +1098,7 @@ end
 -- Leaderboard: flag, name, land share, spores, nutrients. The top 8 from the
 -- server, plus your own row when you are not in it. Hidden until data arrives.
 local LEADER_ROWS = 9
+local updateBoard = (function()
 local board = Instance.new("Frame")
 board.Name = "Leaderboard"
 board.Size = UDim2.fromScale(1, 0)
@@ -1110,7 +1113,43 @@ listLayout(board, Enum.FillDirection.Vertical, 2)
 
 local boardTitle = text("Title", board, 14, ACCENT, 20)
 boardTitle.Text = "TOP COLONIES"
-boardTitle.LayoutOrder = 0
+boardTitle.LayoutOrder = -1
+do
+	-- Minimize / expand button on the title row (the board shrinks to its title).
+	local mini = Instance.new("TextButton")
+	mini.Name = "Minimize"
+	mini.AnchorPoint = Vector2.new(1, 0.5)
+	mini.Position = UDim2.new(1, 0, 0.5, 0)
+	mini.Size = UDim2.fromOffset(26, 18)
+	mini.BackgroundColor3 = PANEL
+	mini.BackgroundTransparency = 0.2
+	mini.AutoButtonColor = false
+	mini.FontFace = FONT
+	mini.TextSize = 14
+	mini.TextColor3 = ACCENT
+	mini.Text = "-"
+	mini.Parent = boardTitle
+	addCorner(mini, 4)
+	animateButton(mini, addStroke(mini, ACCENT, 1))
+	mini.Activated:Connect(function()
+		local on = not board:GetAttribute("Minimized")
+		board:SetAttribute("Minimized", on)
+		mini.Text = if on then "+" else "-"
+		boardTitle.Text = if on then "TOP COLONIES  (HIDDEN)" else "TOP COLONIES"
+		for _, c in board:GetChildren() do
+			if c:IsA("GuiObject") and c.Name ~= "Title" then
+				c.Visible = not on
+			end
+		end
+		if not on then
+			-- rows come back on the next update; show the header now
+			local head = board:FindFirstChild("Head") :: GuiObject?
+			if head then
+				head.Visible = true
+			end
+		end
+	end)
+end
 do
 	local head = blank("Head", board)
 	head.Size = UDim2.new(1, 0, 0, 14)
@@ -1233,7 +1272,16 @@ local function updateBoard(colonies: any, mine: any)
 		end
 	end
 	board.Visible = shown > 0
+	if board:GetAttribute("Minimized") then
+		for _, c in board:GetChildren() do
+			if c:IsA("GuiObject") and c.Name ~= "Title" then
+				c.Visible = false
+			end
+		end
+	end
 end
+return updateBoard
+end)()
 
 ----------------------------------------------------------------------------
 -- Bottom dock, bottom-centre: GROW (build buttons, filled in below) | SEND %.
@@ -2828,8 +2876,42 @@ localPlayer:GetAttributeChangedSignal("SporefallAllies"):Connect(readAllies)
 -- Labels never overlap: biggest first (yours always), a smaller label whose
 -- box would touch one already placed is hidden until there is room.
 type Placed = { x0: number, y0: number, x1: number, y1: number }
+;(function()
 local order: { number } = {}
+-- HUD panels count as already placed, so map labels never show under (or
+-- through) the UI. Refreshed a few times a second.
+local hudRects: { Placed } = {}
+local hudAt = 0
+local function hudBoxes()
+	if os.clock() - hudAt < 0.2 then
+		return
+	end
+	hudAt = os.clock()
+	table.clear(hudRects)
+	local function add(f: Instance?)
+		if f and f:IsA("GuiObject") and f.Visible and f.AbsoluteSize.X > 0 then
+			local p0, sz = f.AbsolutePosition, f.AbsoluteSize
+			table.insert(hudRects, { x0 = p0.X, y0 = p0.Y, x1 = p0.X + sz.X, y1 = p0.Y + sz.Y })
+		end
+	end
+	local function addChildren(f: Instance?)
+		if f then
+			for _, c in f:GetChildren() do
+				add(c)
+			end
+		end
+	end
+	addChildren(gui:FindFirstChild("LeftStack"))
+	addChildren(gui:FindFirstChild("RightColumn"))
+	add(gui:FindFirstChild("Dock"))
+	add(gui:FindFirstChild("Weapons"))
+	add(gui:FindFirstChild("TopCenter"))
+	local pg = gui.Parent
+	local matchGui = pg and pg:FindFirstChild("SporefallMatchGui")
+	addChildren(matchGui and matchGui:FindFirstChild("TopStack"))
+end
 RunService.RenderStepped:Connect(function(dt: number)
+	hudBoxes()
 	local size = imgSize()
 	local pxPerTile = size.X / w
 	local screen = mapFrame.AbsoluteSize
@@ -2876,7 +2958,14 @@ RunService.RenderStepped:Connect(function(dt: number)
 			local bw = (#nameText * 0.62 + 1.6) * textPx
 			local bh = textPx * 1.8
 			local box = { x0 = p.X - bw / 2, y0 = p.Y - bh / 2, x1 = p.X + bw / 2, y1 = p.Y + bh / 2 }
-			for _, q in placed do
+			for _, q in hudRects do
+				if box.x0 < q.x1 and box.x1 > q.x0 and box.y0 < q.y1 and box.y1 > q.y0 then
+					visible = false -- never under the HUD, yours included
+					break
+				end
+			end
+			local others: { Placed } = if visible then placed else {}
+			for _, q in others do
 				if box.x0 < q.x1 and box.x1 > q.x0 and box.y0 < q.y1 and box.y1 > q.y0 then
 					visible = mine -- yours always shows
 					break
@@ -2915,6 +3004,7 @@ RunService.RenderStepped:Connect(function(dt: number)
 		end
 	end
 end)
+end)()
 
 
 ----------------------------------------------------------------------------

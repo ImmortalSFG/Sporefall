@@ -217,7 +217,7 @@ local Config = {
 
 	-- HUD (R, G, B in 0..255)
 	UiPanelColor = { 6, 10, 32 },
-	UiPanelTransparency = 0.25,
+	UiPanelTransparency = 0.1,
 	UiAccentColor = { 0, 240, 255 }, -- neon cyan strokes, selected buttons, title
 	UiTextColor = { 220, 250, 255 },
 	UiTextStrokeColor = { 0, 60, 160 }, -- deep blue "glow" behind text
