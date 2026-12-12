@@ -453,6 +453,16 @@ function Extras.newMatch()
 	applyBots()
 end
 
+-- Phase 7: the main menu's single player slider (or matchmaking) sets the
+-- wild colony difficulty before newMatch.
+function Extras.setDifficulty(index: number)
+	local order = Config.BotDifficultyOrder or {}
+	if type(index) == "number" and order[index] then
+		difficulty = index
+		modeDirty = true
+	end
+end
+
 function Extras.startPlaying()
 	assignTeams()
 	applyBots()

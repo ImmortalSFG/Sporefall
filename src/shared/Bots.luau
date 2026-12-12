@@ -371,6 +371,73 @@ function Bots.spawnAll(self: BotsState, count: number): number
 	return spawned
 end
 
+-- Phase 7: stand-in bots for empty player slots (and the single player
+-- "rivals" slider). They play like any wild colony but are not tied to a
+-- country: each is planted on a random neutral land tile, as far from every
+-- colony as `samples` random picks allow, and is aggressive or greedy (no
+-- turtles: they stand in for players). Returns the ids added.
+function Bots.addStandIns(self: BotsState, names: { string }, samples: number?): { number }
+	local sim, cfg = self.sim, self.config
+	local w, h = sim.width, sim.height
+	local added: { number } = {}
+	-- every planted colony's tiles, sampled, to keep away from
+	local others: { number } = {}
+	for _, p in sim.players do
+		if p.spawned and p.alive and p.tileList and #p.tileList > 0 then
+			table.insert(others, p.tileList[1])
+			table.insert(others, p.tileList[math.max(1, #p.tileList // 2)])
+		end
+	end
+	local id = cfg.MaxPlayers
+	for k, name in names do
+		while id >= 1 and sim.players[id] do
+			id -= 1
+		end
+		if id < 1 then
+			break
+		end
+		local best, bestD = -1, -1
+		for _ = 1, samples or 300 do
+			local i = math.floor(sim:random() * w * h)
+			if sim:ownerAt(i) == NEUTRAL then
+				local d = math.huge
+				for _, o in others do
+					d = math.min(d, dist2(sim, i, o))
+				end
+				if d > bestD then
+					best, bestD = i, d
+				end
+			end
+		end
+		if best < 0 then
+			break
+		end
+		sim:addPlayer(id, name, true)
+		if sim:spawn(id, best) then
+			local bot = makeBot(sim, id, cfg.BotThinkTicks, #self.list + k)
+			if bot.personality == "turtle" then
+				bot.personality = "aggressive"
+				bot.growthWeights = { fruiting = 0.55, wall = 0.25, dock = 0.2 }
+				bot.weaponMul = 1.3
+				bot.avoidRatio = 1.5
+				bot.enemyBias = 0.3
+			end
+			(bot :: any).standIn = true
+			table.insert(self.list, bot)
+			self.byId[id] = bot
+			table.insert(others, best)
+			table.insert(added, id)
+			id -= 1
+		else
+			sim.players[id] = nil
+		end
+	end
+	if self.landTiles == 0 then
+		self.landTiles = math.max(1, countLand(sim))
+	end
+	return added
+end
+
 ----------------------------------------------------------------------------
 -- Thinking
 
