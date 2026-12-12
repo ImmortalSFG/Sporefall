@@ -661,6 +661,7 @@ local REASONS = {
 	alliance = "THE LAST COLONIES ARE ALL IN SYMBIOSIS",
 	wiped = "EVERY PLAYER COLONY WAS WIPED OUT",
 	time = "BIGGEST COLONY WHEN TIME RAN OUT",
+	team = "THEIR TEAM COVERED %d%% OF THE WORLD",
 }
 
 local function showResult(res: any)
@@ -1347,6 +1348,32 @@ do
 					return true
 				end,
 			})
+		end
+		-- Extras: help allies, call back attacks, mark a target for allies.
+		local share = function(): number
+			local ok, v = pcall(function()
+				return (require(Shared:WaitForChild("MapBridge")) :: any).share()
+			end)
+			return if ok and type(v) == "number" then v else (CFG.DefaultSend or 0.25)
+		end
+		if playing and allies[t] then
+			table.insert(list, { text = "SEND\nSPORES", color = GOOD, run = function()
+				Action:FireServer("aid", t, 1, share())
+				return true
+			end })
+			table.insert(list, { text = "SEND\nNUTRIENTS", color = GOLD, run = function()
+				Action:FireServer("aid", t, 2, share())
+				return true
+			end })
+		elseif playing then
+			table.insert(list, { text = "RECALL\nATTACK", color = GOLD, run = function()
+				Action:FireServer("recall", t)
+				return true
+			end })
+			table.insert(list, { text = "MARK\nTARGET", color = DANGER, run = function()
+				Action:FireServer("chat", 2, t) -- "Attack X!" to your allies
+				return true
+			end })
 		end
 		table.insert(list, {
 			text = "CLOSE",

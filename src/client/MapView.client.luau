@@ -3815,6 +3815,39 @@ end)()
 	end)
 end)()
 
+-- MapBridge: what Extras.client.luau needs from the map (see MapBridge.luau).
+;(function()
+	local bridge = require(Shared:WaitForChild("MapBridge")) :: any
+	bridge.overlay = overlay
+	bridge.width, bridge.height = w, h
+	bridge.toScreen = function(x: number, y: number): (Vector2, number)
+		local size = imgSize()
+		return offset + Vector2.new(x / w, y / h) * size, size.X / w
+	end
+	bridge.tileAt = function(screen: Vector2): number?
+		local rel = (screen - offset) / imgSize()
+		if rel.X < 0 or rel.X >= 1 or rel.Y < 0 or rel.Y >= 1 then
+			return nil
+		end
+		return math.clamp(math.floor(rel.Y * h), 0, h - 1) * w + math.clamp(math.floor(rel.X * w), 0, w - 1)
+	end
+	bridge.mouseTile = tileUnderMouse
+	bridge.ownerAt = ownerAt
+	bridge.myId = function(): number?
+		return myId
+	end
+	bridge.share = function(): number
+		return share
+	end
+	bridge.colorOf = function(id: number): Color3
+		local c = colorForId(id)
+		return Color3.fromRGB(c[1], c[2], c[3])
+	end
+	bridge.toast = function(text: string, color: Color3?)
+		showToast(text, color or ACCENT)
+	end
+	bridge.ready = true
+end)()
 
 ----------------------------------------------------------------------------
 -- Layout pass (every frame): keep the bottom and right HUD from overlapping.
