@@ -1137,6 +1137,36 @@ function Sim.defenseAt(self: SimState, i: number): (number, number)
 	return wallCostMul(self, tm, lvl), 1 + self.wallSlow * lvl
 end
 
+-- Thriving: a colony whose spore pool sits in the optimal band
+-- (Config.OptimalFill, the green zone on the spore bar) earns
+-- ThriveNutrientBonus more nutrients, attacks for ThriveAttackDiscount less
+-- and is ThriveDefenseBonus harder to take.
+function Sim.isThriving(self: SimState, id: number): boolean
+	local p = self.players[id]
+	if not p or not p.alive or not p.spawned or p.tiles <= 0 then
+		return false
+	end
+	local cap = self:sporeCap(p)
+	if cap <= 0 then
+		return false
+	end
+	local band = self.config.OptimalFill
+	local fill = p.spores / cap
+	return band ~= nil and fill >= (band.low or 0) and fill <= (band.high or 1)
+end
+
+-- Cost multiplier from the Thriving perks of the attacker and the defender.
+local function thriveMul(self: SimState, attacker: number, target: number): number
+	local mul = 1
+	if self:isThriving(attacker) then
+		mul *= 1 - (self.config.ThriveAttackDiscount or 0)
+	end
+	if target ~= NEUTRAL and self:isThriving(target) then
+		mul *= 1 + (self.config.ThriveDefenseBonus or 0)
+	end
+	return mul
+end
+
 -- Spores it costs to take tile i from `target`: tileCost scaled by terrain
 -- (neutral: 1/speed; enemy: defense/sqrt(speed)) and, for enemy land the
 -- target still owns, its Chitin Walls.
@@ -1193,6 +1223,7 @@ local function stepAttack(self: SimState, atk: Attack): boolean -- returns false
 	if self:isParasite(atk.attacker) then
 		baseCost *= self.config.BetrayerAttackCostMul or 1 -- betrayers' attacks are weaker for a while
 	end
+	baseCost *= thriveMul(self, atk.attacker, atk.target)
 	local owner = self.owner
 	local terrain = self.terrain
 	local target = atk.target
@@ -1918,6 +1949,7 @@ local function landRaft(self: SimState, r: Raft)
 	if self:isParasite(r.owner) then
 		cost *= self.config.BetrayerAttackCostMul or 1
 	end
+	cost *= thriveMul(self, r.owner, target)
 	if r.spores < cost then
 		if defender then
 			defender.spores = math.max(0, defender.spores - r.spores * self.config.DefenderLossShare)
@@ -2675,7 +2707,11 @@ function Sim.income(self: SimState, p: Player): number
 	if not p.alive or not p.spawned then
 		return 0
 	end
-	return self.config.BaseNutrients + self.config.NutrientsPerTile * p.tiles
+	local base = self.config.BaseNutrients + self.config.NutrientsPerTile * p.tiles
+	if self:isThriving(p.id) then
+		base *= 1 + (self.config.ThriveNutrientBonus or 0)
+	end
+	return base
 end
 
 -- A random tile owned by `id` (or -1). Deterministic via sim:random().

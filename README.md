@@ -351,3 +351,13 @@ on the win screen nothing is.
   - Buttons grow on hover and squash on press. Notices pop in and fade out.
   - Spore and nutrient numbers count smoothly.
 - **Attack numbers:** the floating count follows a smoothed front point with a damped spring. It has a fixed width so it doesn't shift sideways, its numbers count up and down smoothly, and it fades in and out.
+
+## Thriving (green zone bonus)
+
+When your spore pool is inside the optimal band (`Config.OptimalFill`, the green zone on the spore bar), your colony is **Thriving**:
+- Regrowth runs at its peak.
+- Land nutrients go up by `ThriveNutrientBonus` (+30%).
+- Your attacks and naval landings cost `ThriveAttackDiscount` fewer spores per tile (-10%).
+- Your land costs attackers `ThriveDefenseBonus` more (+15%).
+
+The band glows and reads THRIVING, and the hint line lists the perks. This is `Sim.isThriving`.

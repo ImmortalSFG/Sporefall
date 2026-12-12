@@ -935,9 +935,33 @@ do
 	bandLabel.TextSize = 10
 	bandLabel.TextColor3 = GOOD
 	bandLabel.Text = "OPTIMAL"
+	-- Thriving (pool in the green zone): the band glows and says so.
+	local bandStroke = band:FindFirstChildOfClass("UIStroke")
+	local glowT = 0
+	RunService.RenderStepped:Connect(function(dt)
+		local on = colonyPanel:GetAttribute("Thriving") == true
+		if on then
+			glowT += dt
+			local pulse = 0.5 + 0.5 * math.sin(glowT * 5)
+			band.BackgroundTransparency = 0.35 - 0.25 * pulse
+			if bandStroke then
+				bandStroke.Thickness = 1 + 1.5 * pulse
+			end
+			bandLabel.Text = "THRIVING"
+			bandLabel.TextSize = 11
+		else
+			band.BackgroundTransparency = 0.6
+			if bandStroke then
+				bandStroke.Thickness = 1
+			end
+			bandLabel.Text = "OPTIMAL"
+			bandLabel.TextSize = 10
+		end
+	end)
 
-	rateHint = text("SporeHint", colonyPanel, 12, MUTED, 14)
-	rateHint.TextTruncate = Enum.TextTruncate.AtEnd
+	rateHint = text("SporeHint", colonyPanel, 12, MUTED, 0)
+	rateHint.AutomaticSize = Enum.AutomaticSize.Y
+	rateHint.TextWrapped = true
 	rateHint.Text = "Plant your colony to start growing"
 	rateHint.LayoutOrder = 4
 
@@ -1765,11 +1789,20 @@ local function growthAdvice(fill: number): (Color3, string)
 	elseif not alive then
 		return DANGER, "Your colony was wiped out"
 	elseif fill > OPT_HIGH then
-		return (if fill >= 0.97 then DANGER else WARN), "Too full: send spores to grow faster"
+		return (if fill >= 0.97 then DANGER else WARN), "Too full: send spores to get back to the green zone"
 	elseif fill < OPT_LOW then
-		return (if fill < OPT_LOW * 0.5 then DANGER else WARN), "Too few: wait to regrow"
+		return (if fill < OPT_LOW * 0.5 then DANGER else WARN), "Too few: wait to regrow into the green zone"
 	end
-	return GOOD, "Optimal growth"
+	local function pct(v: any): number
+		return math.floor((if type(v) == "number" then v else 0) * 100 + 0.5)
+	end
+	return GOOD,
+		string.format(
+			"THRIVING: +%d%% NUTRIENTS  -%d%% ATTACK COST  +%d%% DEFENCE",
+			pct(CFG.ThriveNutrientBonus),
+			pct(CFG.ThriveAttackDiscount),
+			pct(CFG.ThriveDefenseBonus)
+		)
 end
 
 local startedClock: number? = nil
@@ -1858,6 +1891,7 @@ StatsEvent.OnClientEvent:Connect(
 		rateLabel.TextColor3 = if live then color else MUTED
 		rateHint.Text = advice
 		rateHint.TextColor3 = color
+		colonyPanel:SetAttribute("Thriving", live and color == GOOD)
 
 		local muted = hex(MUTED)
 		tilesValue.Text = string.format('<font color="%s">TILES</font> %s', muted, fmtInt(num(tilesArg)))
