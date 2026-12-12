@@ -388,6 +388,11 @@ Kept out of the big files: sim code in `src/shared/Fleet.luau` and `src/shared/H
   off) and buildings in range (a building loses a level per 300 damage), and sails home to the
   nearest dock to heal below 35% hp. Enemy docks shoot ships within 8 tiles, and weapon blasts sink
   them. Wild colonies with docks and spare nutrients build some too.
+- **Naval defence and escorts**: every Spore Dock fires at enemy spore rafts within 12 tiles every
+  0.5 s (120 spores per dock level), so landings near a port cost a lot. When you send a raft, your
+  nearest free, healthy Sporeship within 40 tiles on the same water sails to it and carries it to the
+  landing; while it does, shots at the raft hit the ship instead (at half damage). Then it goes back
+  on patrol. Sporeships also loot enemy Drift Pods (80% of their value).
 - Remotes: `Ships`, `Shots`, `Hyphae`, `Alert`, `Emote`, `Mode` (see the header of ExtrasServer.luau).
   Actions: `recall`, `aid`, `emote`, `chat`, `ship`, `fleet`, `mode`.
 - Tests: `luau tests/extras_test.luau` (42 checks, incl. 6 minutes of 40 bots with ships at ~0.6 ms/tick).

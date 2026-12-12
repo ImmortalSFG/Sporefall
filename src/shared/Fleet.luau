@@ -34,12 +34,15 @@ export type Ship = {
 	idleAt: number,
 	huntId: number?, -- trade pod it chases
 	dock: number?, -- dock tile it is heading to / resting at (repair)
+	carrying: number?, -- spore raft it escorts (state "escort"): it rides along and takes the hits
 }
 
 export type Shot = { sx: number, sy: number, tx: number, ty: number, kind: string }
 
 local Fleet = {}
 Fleet.__index = Fleet
+
+local hitRaft: (any, any, number, number, number, string, string) -> boolean -- defined with shoot()
 
 export type FleetState = typeof(setmetatable(
 	{} :: {
@@ -235,6 +238,7 @@ function Fleet.build(self: FleetState, id: number, near: number?, kind: string?)
 		idleAt = sim.tickCount + 5,
 		huntId = nil,
 		dock = nil,
+		carrying = nil,
 	}
 	self.nextId += 1
 	table.insert(self.ships, s)
@@ -367,6 +371,36 @@ local function steal(self: FleetState, s: Ship, k: number)
 	sim:pushAlert(r.owner, "ship", raftTile(r), s.owner, "steal")
 end
 
+-- A shot at raft r (from sx, sy). An escorting Sporeship takes the hit
+-- instead while it carries the raft; otherwise the raft loses spores and
+-- sinks at 0. Returns true if the raft sank.
+hitRaft = function(self: FleetState, r: any, dmg: number, sx: number, sy: number, kind: string, by: string): boolean
+	local sim = self.sim
+	local rx, ry = raftXY(sim, r)
+	pushShot(self, sx, sy, rx, ry, kind)
+	local esc = if r.escort then shipById(self, r.escort) else nil
+	if esc and esc.hp > 0 and esc.state == "escort" and esc.carrying == r.id then
+		esc.hp -= dmg * (self.config.EscortDamageShare or 0.5)
+		if esc.hp <= 0 then
+			sink(self, esc, 0)
+			r.escort = nil
+		end
+		return false
+	end
+	r.spores -= dmg
+	if r.spores <= 0 then
+		for k, q in sim.rafts do
+			if q == r then
+				table.remove(sim.rafts, k)
+				break
+			end
+		end
+		event(self, r.owner, by .. " sank your raft", "bad")
+		return true
+	end
+	return false
+end
+
 -- Pick and shoot one target in range (ships > rafts > buildings).
 local function shoot(self: FleetState, s: Ship, x: number, y: number, def: any)
 	local sim = self.sim
@@ -407,18 +441,7 @@ local function shoot(self: FleetState, s: Ship, x: number, y: number, def: any)
 		end
 	end
 	if raft then
-		local rx, ry = raftXY(sim, raft)
-		raft.spores -= def.raftDamage or 150
-		pushShot(self, x, y, rx, ry, "raft")
-		if raft.spores <= 0 then
-			for k, r in sim.rafts do
-				if r == raft then
-					table.remove(sim.rafts, k)
-					break
-				end
-			end
-			event(self, raft.owner, "A Sporeship sank your raft", "bad")
-		end
+		hitRaft(self, raft, def.raftDamage or 150, x, y, "raft", "A Sporeship")
 		return true
 	end
 	-- Enemy buildings
@@ -496,6 +519,56 @@ local function wanderTile(self: FleetState, s: Ship, def: any): number?
 	return nil
 end
 
+local function raftById(sim: any, id: number?): any
+	if not id then
+		return nil
+	end
+	for _, r in sim.rafts do
+		if r.id == id then
+			return r
+		end
+	end
+	return nil
+end
+
+-- New spore rafts get an escort: the owner's nearest healthy, free ship on
+-- the same water within EscortRange sails to the raft (fast), then carries it
+-- to the landing, taking the hits meant for it.
+local function assignEscorts(self: FleetState)
+	local sim = self.sim
+	if #self.ships == 0 or #sim.rafts == 0 then
+		return
+	end
+	local w = sim.width
+	local range2 = (self.config.EscortRange or 40) ^ 2
+	for _, r in sim.rafts do
+		if r.kind ~= "raft" or r.escort ~= nil or r.escortTried then
+			continue
+		end
+		r.escortTried = true
+		local rx, ry = raftXY(sim, r)
+		local rt = raftTile(r)
+		local comp = if sim:ownerAt(rt) == WATER then sim:seaComponentAt(rt) else -1
+		local best, bd = nil, range2
+		for _, s in self.ships do
+			if s.owner == r.owner and s.hp >= s.maxHp * 0.5 and (s.state == "patrol" or s.state == "move") then
+				local x, y = pathXY(sim, s.path, s.pos)
+				local d = d2(w, x, y, rx, ry)
+				if d <= bd and (comp < 0 or sim:seaComponentAt(shipTile(s)) == comp) then
+					best, bd = s, d
+				end
+			end
+		end
+		if best then
+			r.escort = best.id
+			best.state = "escort"
+			best.carrying = nil
+			best.huntId = r.id -- the raft it is joining
+			best.repathAt = 0
+		end
+	end
+end
+
 local function stepShip(self: FleetState, s: Ship)
 	local sim = self.sim
 	local t = sim.tickCount
@@ -514,6 +587,49 @@ local function stepShip(self: FleetState, s: Ship)
 			s.dock = dock
 			s.huntId = nil
 		end
+	end
+
+	-- Escort: join the raft, then ride with it until it lands.
+	if s.state == "escort" then
+		local r = raftById(sim, s.carrying or s.huntId)
+		if not r or r.escort ~= s.id then
+			s.state = "move"
+			s.carrying = nil
+			s.huntId = nil
+			sail(self, s, s.patrol)
+		elseif s.carrying then
+			-- riding along: sit on the raft's water tile
+			local tile = raftTile(r)
+			if sim:ownerAt(tile) == WATER then
+				s.path, s.pos = { tile }, 1
+			end
+		else
+			local rx, ry = raftXY(sim, r)
+			local x0, y0 = pathXY(sim, s.path, s.pos)
+			if d2(sim.width, x0, y0, rx, ry) <= 4 then
+				s.carrying = r.id
+				s.huntId = nil
+			else
+				if t >= s.repathAt then
+					s.repathAt = t + 6
+					local tile = raftTile(r)
+					if sim:ownerAt(tile) ~= WATER or not sail(self, s, tile, 6000) then
+						r.escort = nil
+						s.state = "move"
+						s.huntId = nil
+						sail(self, s, s.patrol)
+					end
+				end
+				if s.pos < #s.path then
+					s.pos = math.min(#s.path, s.pos + (self.config.EscortCatchUpSpeed or 2))
+				end
+			end
+		end
+		local x, y = pathXY(sim, s.path, s.pos)
+		if t >= s.reloadAt then
+			s.reloadAt = t + (if shoot(self, s, x, y, def) then def.reloadTicks or 10 else self.config.ShipScanTicks or 5)
+		end
+		return
 	end
 
 	-- Move along the path.
@@ -615,11 +731,36 @@ end
 local function stepDocks(self: FleetState)
 	local sim = self.sim
 	local t = sim.tickCount
+	local w = sim.width
+	-- Rafts: every DockRaftReloadTicks, each dock fires at the nearest enemy
+	-- spore raft within DockRaftRange (its escort takes the hit if it has one).
+	local rr = self.config.DockRaftReloadTicks or 5
+	if #sim.rafts > 0 and t % rr == 0 then
+		local range2 = (self.config.DockRaftRange or 12) ^ 2
+		for _, g in sim.growthList do
+			if g.kind ~= "dock" then
+				continue
+			end
+			local gx, gy = centre(sim, g.tile)
+			local best, bd = nil, range2
+			for _, r in sim.rafts do
+				if r.kind == "raft" and hostile(sim, g.owner, r.owner) then
+					local rx, ry = raftXY(sim, r)
+					local d = d2(w, gx, gy, rx, ry)
+					if d <= bd then
+						best, bd = r, d
+					end
+				end
+			end
+			if best then
+				hitRaft(self, best, (self.config.DockRaftDamage or 120) * g.level, gx, gy, "dock", "A Spore Dock")
+			end
+		end
+	end
 	local reload = (shipDef(self, "sporeship") or {}).reloadTicks or 10
 	if #self.ships == 0 or t % reload ~= 0 then
 		return
 	end
-	local w = sim.width
 	local r2 = (self.config.DockGuardRange or 8) ^ 2
 	for _, g in sim.growthList do
 		if g.kind ~= "dock" then
@@ -689,6 +830,7 @@ end
 function Fleet.tick(self: FleetState)
 	stepBlasts(self)
 	stepBots(self)
+	assignEscorts(self)
 	for _, s in self.ships do
 		if s.hp > 0 then
 			stepShip(self, s)
