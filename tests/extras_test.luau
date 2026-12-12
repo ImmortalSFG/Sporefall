@@ -301,6 +301,65 @@ do
 	check("snapshot lists ships", #f4:snapshot(0.5) == 2)
 end
 
+-- 7b. Docks shoot rafts; Sporeships escort your rafts and take the hits.
+do
+	local sim = Sim.new(WorldMap, cfg0, 17)
+	sim:addPlayer(1, "Brest")
+	sim:addPlayer(2, "Lisbon")
+	local t1 = coastalNear(sim, 48.4, -4.5)
+	local t2 = coastalNear(sim, 38.7, -9.4)
+	assert(sim:spawn(1, t1) and sim:spawn(2, t2))
+	sim.players[1].nutrients = 1e6
+	sim.players[2].nutrients = 1e6
+	assert(sim:build(1, t1, "dock") and sim:build(2, t2, "dock"))
+	local fleet = Fleet.new(sim, cfg0)
+	-- A raft at Lisbon without escort loses spores to Lisbon's dock.
+	local p1 = sim.players[1]
+	p1.spores = 4000
+	assert(sim:raft(1, t2, 0.5), "raft launch")
+	local raft = sim.rafts[#sim.rafts]
+	local start = raft.spores
+	local hitByDock = false
+	local landed = false
+	for _ = 1, 2000 do
+		sim:tick(); fleet:tick()
+		for _, sh in fleet:takeShots() do if sh.kind == "dock" then hitByDock = true end end
+		local still = false
+		for _, r in sim.rafts do if r == raft then still = true end end
+		if not still then landed = true break end
+	end
+	check("enemy docks shoot incoming rafts", hitByDock and landed and raft.spores < start,
+		string.format("%d -> %d", start, raft.spores))
+	-- Now with a ship at home: it escorts the next raft and soaks the dock's shots.
+	local ship = fleet:build(1, t1) :: any
+	for _ = 1, 5 do sim:tick(); fleet:tick() end
+	p1.spores = 4000
+	sim:addPlayer(3, "Bilbao")
+	local t3 = coastalNear(sim, 43.4, -3.0)
+	assert(sim:spawn(3, t3), "spawn 3")
+	sim.players[3].nutrients = 1e6
+	assert(sim:build(3, t3, "dock"), "dock 3")
+	assert(sim:raft(1, t3, 0.5), "raft 2")
+	local raft2 = sim.rafts[#sim.rafts]
+	local start2 = raft2.spores
+	local escorted, carried = false, false
+	local atSea = start2
+	for _ = 1, 2000 do
+		sim:tick(); fleet:tick(); fleet:takeShots()
+		if raft2.escort == ship.id then escorted = true end
+		if ship.carrying == raft2.id then carried = true end
+		local still = false
+		for _, r in sim.rafts do if r == raft2 then still = true end end
+		if not still then break end
+		atSea = raft2.spores -- (landing then spends spores on the beach)
+	end
+	check("a free Sporeship escorts the raft", escorted and carried)
+	check("the escort takes the dock's hits", atSea == start2 and (ship.hp < ship.maxHp or #fleet.ships == 0),
+		string.format("raft %d/%d ship %d", atSea, start2, ship.hp))
+	for _ = 1, 50 do sim:tick(); fleet:tick() end
+	check("the escort goes back on patrol after the landing", ship.hp <= 0 or ship.state ~= "escort", ship.state)
+end
+
 -- 8. 40 wild colonies for 6 minutes with ships and hyphae: deterministic and fast.
 do
 	local Bots = require("../src/shared/Bots")
