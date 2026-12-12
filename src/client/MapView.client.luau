@@ -281,14 +281,53 @@ end
 local CFG: any = Config -- for optional keys that may not exist yet
 
 -- Optional terrain / country data from the generated world map.
+-- The server names the map module in ReplicatedStorage's "SporefallMap"
+-- attribute (the host can pick a continent map before a match).
 local WorldMap: any = nil
 do
-	local mod = Shared:FindFirstChild("WorldMap") or Shared:WaitForChild("WorldMap", 10)
+	local name = ReplicatedStorage:GetAttribute("SporefallMap")
+	local mod = Shared:FindFirstChild(if type(name) == "string" then name else "WorldMap")
+		or Shared:WaitForChild(if type(name) == "string" then name else "WorldMap", 10)
 	if mod and mod:IsA("ModuleScript") then
 		local ok, res = pcall(require, mod)
 		if ok and type(res) == "table" then
 			WorldMap = res
 		end
+	end
+	-- A new map means a new grid size, image and HUD: restart every client
+	-- script (and their screens) so they start over on the new map. Also when
+	-- the snapshot and the module disagree (the map changed in between).
+	local loaded = name
+	local reloading = false
+	local function reload()
+		if reloading then
+			return
+		end
+		reloading = true
+		local folder = script.Parent
+		for _, s in folder:GetChildren() do
+			if s:IsA("LocalScript") and s ~= script then
+				local c = s:Clone()
+				s:Destroy()
+				c.Parent = folder
+			end
+		end
+		for _, g in playerGui:GetChildren() do
+			if g:IsA("ScreenGui") and string.sub(g.Name, 1, 9) == "Sporefall" then
+				g:Destroy()
+			end
+		end
+		local me = script:Clone()
+		me.Parent = folder
+		script:Destroy()
+	end
+	ReplicatedStorage:GetAttributeChangedSignal("SporefallMap"):Connect(function()
+		if ReplicatedStorage:GetAttribute("SporefallMap") ~= loaded then
+			reload()
+		end
+	end)
+	if WorldMap and (WorldMap.Width ~= w or WorldMap.Height ~= h) then
+		task.defer(reload)
 	end
 end
 
@@ -419,7 +458,7 @@ end
 local function paint(i: number)
 	local o = buffer.readu8(owner, i)
 	local p = i * 4
-	if o == WATER or o == NEUTRAL then
+	if o == WATER or o == NEUTRAL or o == 253 then -- 253: the void edge of a continent map
 		buffer.writeu32(pixels, p, buffer.readu32(basePx, p))
 		return
 	end
@@ -595,6 +634,9 @@ local function tileUnderMouse(): number?
 	end
 	local x = math.clamp(math.floor(rel.X * w), 0, w - 1)
 	local y = math.clamp(math.floor(rel.Y * h), 0, h - 1)
+	if buffer.readu8(owner, y * w + x) == 253 then
+		return nil -- the void edge of a continent map: nothing there
+	end
 	return y * w + x
 end
 
@@ -981,18 +1023,25 @@ do
 	-- flash brighter while they go up.
 	local shownS, shownN = 0, 0
 	local nutrientsLabel = nutrientsValue
+	-- Up to 999,999 in full; past that compact (1.25M), so it never gets cut off.
+	local function big(n: number): string
+		if math.abs(n) < 1e6 then
+			return fmtInt(n)
+		end
+		return string.format(if math.abs(n) < 1e9 then "%.2fM" else "%.2fB", n / (if math.abs(n) < 1e9 then 1e6 else 1e9))
+	end
 	RunService.RenderStepped:Connect(function(dt)
 		local ts = colonyPanel:GetAttribute("Spores")
 		local tn = colonyPanel:GetAttribute("Nutrients")
 		local k = 1 - math.exp(-dt * 12)
 		if type(ts) == "number" then
 			shownS = if math.abs(ts - shownS) < 1 then ts else shownS + (ts - shownS) * k
-			sporesBig.Text = fmtInt(math.floor(shownS + 0.5))
+			sporesBig.Text = big(math.floor(shownS + 0.5))
 		end
 		if type(tn) == "number" then
 			local rising = tn - shownN > math.max(50, math.abs(tn) * 0.02) -- a big jump (trade, capture)
 			shownN = if math.abs(tn - shownN) < 1 then tn else shownN + (tn - shownN) * k
-			nutrientsLabel.Text = fmtInt(math.floor(shownN))
+			nutrientsLabel.Text = big(math.floor(shownN))
 			nutrientsLabel.TextColor3 = nutrientsLabel.TextColor3:Lerp(if rising then Color3.fromRGB(255, 245, 170) else GOLD, k)
 		end
 	end)
@@ -1570,10 +1619,6 @@ local function growthCost(kind: string): number?
 	return nil
 end
 
-local function hasDock(): boolean
-	return myId ~= nil and (myLevels.dock or 0) > 0
-end
-
 local nutrients = 0
 
 -- Icon shapes, shared by the build buttons and the map icons:
@@ -1655,7 +1700,7 @@ local function setPlacing(kind: string?)
 	placingKind = kind
 	refreshBuildButtons()
 	if kind then
-		showToast("PLACE " .. string.upper(growthName(kind)) .. "  -  SHIFT: KEEP PLACING  RIGHT CLICK / ESC: CANCEL", ACCENT)
+		showToast("PLACE " .. string.upper(growthName(kind)) .. " - CLICK TO BUILD, AS MANY AS YOU LIKE  -  RIGHT CLICK / ESC: DONE", ACCENT)
 	end
 end
 
@@ -2200,7 +2245,10 @@ onGrowthsChanged = function()
 	refreshBuildButtons()
 end
 
--- Rafts (spore rafts and trade pods) at float tile coordinates.
+-- Rafts (spore rafts and trade pods) at float tile coordinates. A spore raft
+-- is a top-down sprite: a leaf-boat hull in the owner's colour carrying a
+-- spotted mushroom cap, turned to its heading, with a short fading trail of
+-- spore puffs behind it. Trade pods stay small gold dots.
 type Raft = {
 	root: Frame,
 	tx: number,
@@ -2210,29 +2258,100 @@ type Raft = {
 	gen: number,
 	trade: boolean,
 	owner: number,
+	ang: number,
+	trail: { Frame },
+	hist: { Vector2 },
+	histT: number,
 }
 local rafts: { [any]: Raft } = {}
-local raftPool: { Frame } = {}
+local raftPool: { [string]: { Frame } } = { pod = {}, raft = {}, puff = {} }
 local raftGen = 0
 
-local function acquireRaftFrame(): Frame
-	local f = table.remove(raftPool)
+local function acquireRaftFrame(kind: string): Frame
+	local f = table.remove(raftPool[kind])
 	if f then
 		f.Visible = true
 		return f
 	end
+	local function round(x: Frame)
+		local c = Instance.new("UICorner")
+		c.CornerRadius = UDim.new(0.5, 0)
+		c.Parent = x
+	end
 	local root = Instance.new("Frame")
-	root.Name = "Raft"
+	root.Name = if kind == "raft" then "Raft" elseif kind == "puff" then "RaftTrail" else "Pod"
 	root.AnchorPoint = Vector2.new(0.5, 0.5)
 	root.BorderSizePixel = 0
 	root.Active = false
-	root.ZIndex = 3
-	local corner = Instance.new("UICorner")
-	corner.CornerRadius = UDim.new(0.5, 0)
-	corner.Parent = root
-	addStroke(root, PANEL, 1.5)
+	root.ZIndex = if kind == "puff" then 2 else 3
+	if kind == "raft" then
+		root.BackgroundTransparency = 1
+		local hull = Instance.new("Frame")
+		hull.Name = "Hull"
+		hull.AnchorPoint = Vector2.new(0.5, 0.5)
+		hull.Position = UDim2.fromScale(0.5, 0.5)
+		hull.Size = UDim2.fromScale(1, 0.52)
+		hull.BorderSizePixel = 0
+		hull.ZIndex = 3
+		round(hull)
+		addStroke(hull, PANEL, 1.5)
+		hull.Parent = root
+		local bow = Instance.new("Frame") -- a pale tip at the front
+		bow.Name = "Bow"
+		bow.AnchorPoint = Vector2.new(0.5, 0.5)
+		bow.Position = UDim2.fromScale(0.86, 0.5)
+		bow.Size = UDim2.fromScale(0.2, 0.2)
+		bow.BorderSizePixel = 0
+		bow.BackgroundColor3 = Color3.fromRGB(235, 250, 255)
+		bow.ZIndex = 4
+		round(bow)
+		bow.Parent = root
+		local cap = Instance.new("Frame")
+		cap.Name = "Cap"
+		cap.AnchorPoint = Vector2.new(0.5, 0.5)
+		cap.Position = UDim2.fromScale(0.42, 0.5)
+		cap.Size = UDim2.fromScale(0.56, 0.56)
+		cap.BorderSizePixel = 0
+		cap.BackgroundColor3 = Color3.fromRGB(246, 232, 205)
+		cap.ZIndex = 4
+		round(cap)
+		addStroke(cap, PANEL, 1)
+		cap.Parent = root
+		for k, pos in { Vector2.new(0.32, 0.4), Vector2.new(0.6, 0.38), Vector2.new(0.46, 0.68) } do
+			local dot = Instance.new("Frame")
+			dot.Name = "Spot" .. k
+			dot.AnchorPoint = Vector2.new(0.5, 0.5)
+			dot.Position = UDim2.fromScale(pos.X, pos.Y)
+			dot.Size = UDim2.fromScale(0.26, 0.26)
+			dot.BorderSizePixel = 0
+			dot.ZIndex = 5
+			round(dot)
+			dot.Parent = cap
+		end
+	else
+		round(root)
+		if kind == "pod" then
+			addStroke(root, PANEL, 1.5)
+		end
+	end
 	root.Parent = overlay
 	return root
+end
+
+-- Owner colour on a raft sprite's hull and cap spots.
+local function paintRaft(root: Frame, c: Color3)
+	local hull = root:FindFirstChild("Hull") :: Frame?
+	if hull then
+		hull.BackgroundColor3 = c
+	end
+	local cap = root:FindFirstChild("Cap")
+	if cap then
+		for _, d in cap:GetChildren() do
+			if d:IsA("Frame") then
+				d.BackgroundColor3 = c:Lerp(Color3.new(0, 0, 0), 0.15)
+			end
+		end
+	end
 end
 
 local MAX_RAFTS = if type(CFG.MaxRaftsPerPlayer) == "number" then CFG.MaxRaftsPerPlayer else math.huge
@@ -2255,21 +2374,36 @@ local function setRafts(list: any)
 				local rx: number, ry: number = r.x, r.y
 				local e: Raft? = rafts[r.id]
 				if not e then
-					local root = acquireRaftFrame()
 					local trade = r.kind == "trade"
+					local root = acquireRaftFrame(if trade then "pod" else "raft")
 					local o = if type(r.owner) == "number" then r.owner else 0
 					local c = ownerColor(o)
-					root.BackgroundColor3 = if trade then c:Lerp(GOLD, 0.65) else c
-					local stroke = root:FindFirstChildOfClass("UIStroke")
-					if stroke then
-						stroke.Color = if trade then c else PANEL
+					local trail: { Frame } = {}
+					if trade then
+						root.BackgroundColor3 = c:Lerp(GOLD, 0.65)
+						local stroke = root:FindFirstChildOfClass("UIStroke")
+						if stroke then
+							stroke.Color = c
+						end
+					else
+						paintRaft(root, c)
+						for k = 1, 5 do
+							local puff = acquireRaftFrame("puff")
+							puff.BackgroundColor3 = c:Lerp(Color3.new(1, 1, 1), 0.45)
+							puff.Visible = false
+							trail[k] = puff
+						end
 					end
-					e = { root = root, tx = rx, ty = ry, dx = rx, dy = ry, gen = raftGen, trade = trade, owner = o }
+					e = {
+						root = root, tx = rx, ty = ry, dx = rx, dy = ry, gen = raftGen, trade = trade, owner = o,
+						ang = 0, trail = trail, hist = {}, histT = 0,
+					}
 					rafts[r.id] = e
 				end
 				local cur = e :: Raft
 				if math.abs(rx - cur.dx) > w / 2 then
 					cur.dx = rx -- wrapped around the date line: jump instead of sliding across the map
+					table.clear(cur.hist)
 				end
 				cur.tx, cur.ty, cur.gen = rx, ry, raftGen
 			end
@@ -2278,7 +2412,11 @@ local function setRafts(list: any)
 	for id, e in rafts do
 		if e.gen ~= raftGen then
 			e.root.Visible = false
-			table.insert(raftPool, e.root)
+			table.insert(raftPool[if e.trade then "pod" else "raft"], e.root)
+			for _, puff in e.trail do
+				puff.Visible = false
+				table.insert(raftPool.puff, puff)
+			end
 			rafts[id] = nil
 		end
 	end
@@ -2303,16 +2441,49 @@ RunService.RenderStepped:Connect(function(dt: number)
 	end
 	if next(rafts) ~= nil then
 		local alpha = 1 - math.exp(-dt * 12)
-		local raftPx = math.clamp(cellX * 0.9, 6, 16)
-		local tradePx = math.max(4, raftPx * 0.65)
+		local turn = 1 - math.exp(-dt * 8)
+		local raftPx = math.clamp(cellX * 1.6, 12, 26)
+		local tradePx = math.clamp(cellX * 0.6, 4, 10)
 		for _, e in rafts do
-			e.dx += (e.tx - e.dx) * alpha
-			e.dy += (e.ty - e.dy) * alpha
+			local vx, vy = e.tx - e.dx, e.ty - e.dy
+			e.dx += vx * alpha
+			e.dy += vy * alpha
 			-- x, y from the server are already tile-centre coordinates
 			local p = offset + Vector2.new(e.dx / w, e.dy / h) * size
 			local px = if e.trade then tradePx else raftPx
 			e.root.Position = UDim2.fromOffset(p.X, p.Y)
 			e.root.Size = UDim2.fromOffset(px, px)
+			if not e.trade then
+				-- Turn smoothly toward the heading.
+				if vx * vx + vy * vy > 0.0004 then
+					local target = math.atan2(vy, vx)
+					local d = (target - e.ang + math.pi) % (2 * math.pi) - math.pi
+					e.ang += d * turn
+				end
+				e.root.Rotation = math.deg(e.ang)
+				-- Trail: a puff dropped every 0.07 s, the oldest fading out.
+				e.histT += dt
+				if e.histT >= 0.07 then
+					e.histT = 0
+					table.insert(e.hist, 1, Vector2.new(e.dx, e.dy))
+					if #e.hist > #e.trail then
+						table.remove(e.hist)
+					end
+				end
+				for k, puff in e.trail do
+					local q = e.hist[k]
+					if q then
+						local pp = offset + Vector2.new(q.X / w, q.Y / h) * size
+						local ps = px * (0.42 - 0.06 * k)
+						puff.Position = UDim2.fromOffset(pp.X, pp.Y)
+						puff.Size = UDim2.fromOffset(ps, ps)
+						puff.BackgroundTransparency = 0.25 + 0.14 * k
+						puff.Visible = true
+					else
+						puff.Visible = false
+					end
+				end
+			end
 		end
 	end
 end)
@@ -2457,10 +2628,6 @@ local panLast = Vector2.zero
 local rightDownAt = Vector2.zero
 local CLICK_SLOP = 6 -- px a right press may move and still count as a click (cancel)
 
-local function shiftHeld(): boolean
-	return UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) or UserInputService:IsKeyDown(Enum.KeyCode.RightShift)
-end
-
 local function placeAt(i: number, kind: string)
 	local ok, text = evalPlacement(i, kind)
 	if not ok then
@@ -2471,10 +2638,9 @@ local function placeAt(i: number, kind: string)
 	if not k then
 		return
 	end
+	-- Placement stays on, so you can drop several buildings in a row (they
+	-- all build at once). Esc, right click or the same key again stops it.
 	Action:FireServer("build", i, k)
-	if not shiftHeld() then
-		setPlacing(nil)
-	end
 end
 
 -- Set by the weapons section below: handles a map click while aiming a weapon.
@@ -2530,16 +2696,61 @@ local function onClick()
 			if noteAttackClick then
 				noteAttackClick(i)
 			end
-		elseif hasDock() and myRaftsAtSea() >= MAX_RAFTS then
+		elseif myRaftsAtSea() >= MAX_RAFTS then
 			showToast(string.format("ALL %d RAFTS ARE AT SEA", MAX_RAFTS), DANGER)
-		elseif hasDock() then
+		else
+			-- No dock needed: the raft leaves from your nearest coast on the same water.
 			Action:FireServer("raft", i, share)
 			showToast("RAFT LAUNCHED", ACCENT)
-		else
-			showToast("NEED A SPORE DOCK TO CROSS WATER", DANGER)
 		end
 	end
 end
+
+-- Naval invasion from the right-click menu (MatchUI sets SporefallNaval*).
+localPlayer:GetAttributeChangedSignal("SporefallNavalAt"):Connect(function()
+	local i = localPlayer:GetAttribute("SporefallNavalTile")
+	if type(i) ~= "number" or not myId or not spawned then
+		return
+	end
+	if myRaftsAtSea() >= MAX_RAFTS then
+		showToast(string.format("ALL %d RAFTS ARE AT SEA", MAX_RAFTS), DANGER)
+		return
+	end
+	-- Inland click: land on that colony's coast nearest the clicked spot.
+	if not touchesOwner(i, WATER) then
+		local o = ownerAt(i)
+		local cx, cy = i % w, i // w
+		local found: number? = nil
+		for r = 1, 120 do
+			for dy = -r, r do
+				local y = cy + dy
+				if y >= 0 and y < h then
+					local step = if math.abs(dy) == r then 1 else 2 * r
+					for dx = -r, r, step do
+						local j = y * w + (cx + dx) % w
+						if ownerAt(j) == o and touchesOwner(j, WATER) then
+							found = j
+							break
+						end
+					end
+				end
+				if found then
+					break
+				end
+			end
+			if found then
+				break
+			end
+		end
+		if not found then
+			showToast("NO COAST TO LAND ON", DANGER)
+			return
+		end
+		i = found
+	end
+	Action:FireServer("raft", i, share)
+	showToast("NAVAL INVASION LAUNCHED", ACCENT)
+end)
 
 UserInputService.InputBegan:Connect(function(input: InputObject, processed: boolean)
 	if input.KeyCode == Enum.KeyCode.Escape and placingKind then
@@ -2582,7 +2793,9 @@ UserInputService.InputEnded:Connect(function(input: InputObject)
 			else
 				local i = tileUnderMouse()
 				local o = if i then ownerAt(i) else WATER
-				if o ~= WATER and o ~= NEUTRAL and o ~= WITHERED then
+				local coastal = i ~= nil and o ~= WATER and touchesOwner(i, WATER)
+				if o ~= WATER and o ~= WITHERED and (o ~= NEUTRAL or coastal) then
+					localPlayer:SetAttribute("SporefallRadialCoastal", coastal)
 					localPlayer:SetAttribute("SporefallRadialX", m.X)
 					localPlayer:SetAttribute("SporefallRadialY", m.Y)
 					localPlayer:SetAttribute("SporefallRadialTile", i)
@@ -3725,14 +3938,51 @@ end)()
 			end
 		end
 	end
+	-- Filled discs: while the mouse is over your own land, every Spore Net's
+	-- cover (where it shoots down incoming bombs) is shaded on the map.
+	local discs: { Frame } = {}
+	local function disc(k: number, tile: number, radiusTiles: number)
+		local f = discs[k]
+		if not f then
+			f = Instance.new("Frame")
+			f.Name = "NetCover"
+			f.AnchorPoint = Vector2.new(0.5, 0.5)
+			f.BorderSizePixel = 0
+			f.BackgroundColor3 = NET_COLOR
+			f.BackgroundTransparency = 0.84
+			f.Active = false
+			f.ZIndex = 3
+			local c = Instance.new("UICorner")
+			c.CornerRadius = UDim.new(0.5, 0)
+			c.Parent = f
+			f.Parent = mapFrame
+			discs[k] = f
+		end
+		local size = imgSize()
+		local center = offset + Vector2.new(((tile % w) + 0.5) / w, ((tile // w) + 0.5) / h) * size
+		local d = 2 * radiusTiles * size.X / w
+		f.Position = UDim2.fromOffset(center.X, center.Y)
+		f.Size = UDim2.fromOffset(d, d)
+		f.Visible = true
+	end
 	RunService.RenderStepped:Connect(function()
 		local k = 0
 		local netR = ((CFG.Growths or {}).net or {}).radius or 40
+		local hoverTile = tileUnderMouse()
+		local showCover = myId ~= nil and hoverTile ~= nil and ownerAt(hoverTile) == myId
+		local nd = 0
 		for _, g in growthList do
 			if g.kind == "net" and myId and g.owner == myId then
 				k += 1
 				drawCircle(k, g.tile, netR, NET_COLOR)
+				if showCover then
+					nd += 1
+					disc(nd, g.tile, netR)
+				end
 			end
+		end
+		for j = nd + 1, #discs do
+			discs[j].Visible = false
 		end
 		if placingKind == "net" or placingKind == "wall" then
 			local i = tileUnderMouse()

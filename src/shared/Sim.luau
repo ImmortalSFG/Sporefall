@@ -13,6 +13,10 @@
 local WATER = 255
 local NEUTRAL = 0
 local WITHERED = 254
+-- 253 = void: the walled-off edge column of a map that does not wrap
+-- east-west (map.Wrap == false, the continent maps). Not land, not water:
+-- nobody can own, cross, sail or blast it, so the wrap-around is cut.
+local VOID = 253
 
 export type Player = {
 	id: number,
@@ -74,7 +78,7 @@ export type BlastEvent = { x: number, y: number, radius: number, kind: string, i
 
 -- A spore raft (kind "raft": carries spores to a landing tile) or a Drift
 -- Pod (kind "trade": carries nutrients between two docks). path[1] is the
--- launching dock, path[#path] the landing tile / destination dock, the rest
+-- launching coastal tile (a dock for pods), path[#path] the landing tile / destination dock, the rest
 -- water tiles; pos runs from 0 to #path - 1.
 export type Raft = {
 	id: number,
@@ -117,6 +121,7 @@ Sim.__index = Sim
 Sim.WATER = WATER
 Sim.NEUTRAL = NEUTRAL
 Sim.WITHERED = WITHERED
+Sim.VOID = VOID
 
 export type SimState = typeof(setmetatable(
 	{} :: {
@@ -249,6 +254,11 @@ function Sim.new(map: any, config: any, seed: number?): SimState
 	local w, h = map.Width, map.Height
 	local owner = buffer.create(w * h)
 	decodeRuns(map, owner)
+	if map.Wrap == false then
+		for y = 0, h - 1 do
+			buffer.writeu8(owner, y * w, VOID)
+		end
+	end
 	local terrain = buffer.create(w * h)
 	decodeTerrain(map, config, owner, terrain)
 	local country = buffer.create(w * h * 2)
@@ -449,8 +459,8 @@ end
 
 function Sim.setOwner(self: SimState, i: number, newOwner: number)
 	local old = buffer.readu8(self.owner, i)
-	if old == newOwner then
-		return
+	if old == newOwner or old == VOID then
+		return -- void never changes hands
 	end
 	buffer.writeu8(self.owner, i, newOwner)
 	local tilePos = self.tilePos
@@ -813,17 +823,27 @@ function Sim.spawn(self: SimState, id: number, i: number): boolean
 	if i < 0 or i >= self.width * self.height or self:ownerAt(i) ~= NEUTRAL then
 		return false
 	end
+	-- Neutral land within SpawnRadius that is reachable over land, so a
+	-- spawn on a river bank or a narrow strait stays on its own side.
 	local r = self.config.SpawnRadius
+	local r2 = r * r + 1
 	local w = self.width
 	local cx, cy = i % w, i // w
-	for dy = -r, r do
-		for dx = -r, r do
-			local y = cy + dy
-			if y >= 0 and y < self.height and dx * dx + dy * dy <= r * r + 1 then
-				local x = (cx + dx) % w
-				local j = self:index(x, y)
-				if self:ownerAt(j) == NEUTRAL then
+	self:setOwner(i, id)
+	local queue = { i }
+	local head = 1
+	while head <= #queue do
+		local t = queue[head]
+		head += 1
+		local a, b, c, d = self:neighbors(t)
+		for _, j in { a, b, c, d } do
+			if j >= 0 and self:ownerAt(j) == NEUTRAL then
+				local dx = math.abs(j % w - cx)
+				dx = math.min(dx, w - dx)
+				local dy = j // w - cy
+				if dx <= r and math.abs(dy) <= r and dx * dx + dy * dy <= r2 then
 					self:setOwner(j, id)
+					table.insert(queue, j)
 				end
 			end
 		end
@@ -976,7 +996,7 @@ function Sim.attack(self: SimState, id: number, i: number, share: number): boole
 		return false
 	end
 	local target = self:ownerAt(i)
-	if target == WATER or target == WITHERED or target == id then
+	if target == WATER or target == WITHERED or target == VOID or target == id then
 		return false
 	end
 	if self:isAllied(id, target) then
@@ -1892,16 +1912,6 @@ end
 ----------------------------------------------------------------------------
 -- Rafts (spores by sea) and Drift Pods (trade)
 
-local function docksOf(p: Player): { number }
-	local out = {}
-	for _, g in p.growths do
-		if g.kind == "dock" then
-			table.insert(out, g.tile)
-		end
-	end
-	return out
-end
-
 -- Active spore rafts of player `id`.
 function Sim.raftCount(self: SimState, id: number): number
 	local c = 0
@@ -1913,8 +1923,56 @@ function Sim.raftCount(self: SimState, id: number): number
 	return c
 end
 
--- Send `share` of your spores by sea from your nearest Spore Dock to land
--- tile `target` (neutral or enemy). Returns true if a raft launched.
+-- Up to `limit` of player p's coastal tiles on the same water as one of
+-- `goalComps`, nearest to tile `aim` first (straight line, x wraps).
+local function launchCoasts(self: SimState, p: Player, aim: number, goalComps: { [number]: boolean }, limit: number): { number }
+	local comp = seaComp(self)
+	local owner = self.owner
+	local w = self.width
+	local ax, ay = aim % w, aim // w
+	local cand: { number } = {}
+	local dist: { [number]: number } = {}
+	for _, i in p.tileList do
+		local a, b, c, d = self:neighbors(i)
+		local ok = false
+		for _, j in { a, b, c, d } do
+			if j >= 0 and buffer.readu8(owner, j) == WATER and goalComps[buffer.readu32(comp, j * 4)] then
+				ok = true
+				break
+			end
+		end
+		if ok then
+			local dx = math.abs(i % w - ax)
+			dx = math.min(dx, w - dx)
+			local dy = i // w - ay
+			dist[i] = dx * dx + dy * dy
+			table.insert(cand, i)
+		end
+	end
+	table.sort(cand, function(x, y)
+		local dx, dy = dist[x], dist[y]
+		return dx < dy or (dx == dy and x < y)
+	end)
+	for k = #cand, limit + 1, -1 do
+		cand[k] = nil
+	end
+	return cand
+end
+
+-- Water components next to land tile i.
+local function compsAround(self: SimState, i: number): { [number]: boolean }
+	local comp = seaComp(self)
+	local out: { [number]: boolean } = {}
+	for _, j in waterAround(self, i) do
+		out[buffer.readu32(comp, j * 4)] = true
+	end
+	return out
+end
+
+-- Send `share` of your spores by sea to land tile `target` (neutral or
+-- enemy). No dock needed: the raft leaves from one of your coastal tiles on
+-- the same water (sea, lake or river) as the target, the nearest by path of
+-- the few nearest in a straight line. Returns true if a raft launched.
 -- maxSearch (optional) caps the path search (default config.RaftMaxSearch).
 function Sim.raft(self: SimState, id: number, target: number, share: number, maxSearch: number?): boolean
 	local p = self.players[id]
@@ -1925,7 +1983,7 @@ function Sim.raft(self: SimState, id: number, target: number, share: number, max
 		return false
 	end
 	local o = self:ownerAt(target)
-	if o == WATER or o == WITHERED or o == id or self:isAllied(id, o) then
+	if o == WATER or o == WITHERED or o == VOID or o == id or self:isAllied(id, o) then
 		return false
 	end
 	if share ~= share then
@@ -1938,11 +1996,15 @@ function Sim.raft(self: SimState, id: number, target: number, share: number, max
 	if self:raftCount(id) >= (self.config.MaxRaftsPerPlayer or 1) then
 		return false
 	end
-	local docks = docksOf(p)
-	if #docks == 0 then
+	local goalComps = compsAround(self, target)
+	if next(goalComps) == nil then
+		return false -- the target is not on any water
+	end
+	local coasts = launchCoasts(self, p, target, goalComps, self.config.RaftLaunchCandidates or 1)
+	if #coasts == 0 then
 		return false
 	end
-	local path = routeBetween(self, docks, target, maxSearch or self.config.RaftMaxSearch or 40000)
+	local path = routeBetween(self, coasts, target, maxSearch or self.config.RaftMaxSearch or 40000)
 	if not path then
 		return false
 	end
