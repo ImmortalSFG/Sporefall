@@ -34,15 +34,55 @@ if "--preview" in args:
     i = args.index("--preview")
     PREVIEW = args[i + 1]
     del args[i : i + 2]
-W = int(args[0]) if len(args) > 0 else 1000
-H = int(args[1]) if len(args) > 1 else 460
-LON_LEFT, LON_RIGHT = -180.0, 180.0
-# Square tiles: the map runs from 84 N down as far as H rows reach (1000 x 460
-# reaches 81.6 S, so Antarctica's coast and ice shelves are in).
-LAT_TOP = 84.0
-LAT_BOTTOM = LAT_TOP - H * (LON_RIGHT - LON_LEFT) / W
-RIVER_MAX_RANK = 4  # Natural Earth scalerank: 1..4 = the world's major rivers
+REGION = None
+if "--region" in args:
+    i = args.index("--region")
+    REGION = args[i + 1]
+    del args[i : i + 2]
+
+# Continent maps: a box (lon left/right, lat top/bottom) at a finer scale than
+# the world map. Tiles are shrunk east-west by cos(mid latitude), so shapes
+# look right. They don't wrap east-west: Sim walls off column 0 (Wrap = false).
+REGIONS = {
+    "europe": dict(name="Europe", module="MapEurope", lon=(-25.0, 45.0), lat=(71.5, 34.0), w=820),
+    "northamerica": dict(name="North America", module="MapNorthAmerica", lon=(-170.0, -50.0), lat=(72.0, 7.0), w=900),
+    "southamerica": dict(name="South America", module="MapSouthAmerica", lon=(-93.0, -32.0), lat=(13.5, -56.0), w=660),
+    "africa": dict(name="Africa", module="MapAfrica", lon=(-26.0, 58.0), lat=(38.5, -36.0), w=780),
+    "asia": dict(name="Asia", module="MapAsia", lon=(25.0, 150.0), lat=(62.0, -11.0), w=960),
+    "oceania": dict(name="Oceania", module="MapOceania", lon=(108.0, 180.0), lat=(2.0, -48.0), w=840),
+}
+
 RIVER_COLOR = (46, 108, 178)  # rivers get their own, deeper blue so they read as barriers
+VOID_COLOR = (10, 14, 26)  # the edge column of a continent map (not land, not water)
+if REGION:
+    R = REGIONS[REGION]
+    LON_LEFT, LON_RIGHT = R["lon"]
+    LAT_TOP, lat_bottom_box = R["lat"]
+    W = int(args[0]) if len(args) > 0 else R["w"]
+    _lon_step = (LON_RIGHT - LON_LEFT) / W
+    _lat_step = _lon_step * math.cos(math.radians((LAT_TOP + lat_bottom_box) / 2))
+    H = int(round((LAT_TOP - lat_bottom_box) / _lat_step))
+    LAT_BOTTOM = LAT_TOP - H * _lat_step
+    WRAP = False
+    RIVER_MAX_RANK = 5  # 10m rivers: the big ones plus Elbe, Loire, Vistula, Ebro, ...
+    RIVERS_URL = "https://naturalearth.s3.amazonaws.com/10m_physical/ne_10m_rivers_lake_centerlines.zip"
+    TERRAIN_Z = 6
+    MODULE = R["module"]
+    MAP_NAME = R["name"]
+else:
+    W = int(args[0]) if len(args) > 0 else 1000
+    H = int(args[1]) if len(args) > 1 else 460
+    LON_LEFT, LON_RIGHT = -180.0, 180.0
+    # Square tiles: the map runs from 84 N down as far as H rows reach (1000 x 460
+    # reaches 81.6 S, so Antarctica's coast and ice shelves are in).
+    LAT_TOP = 84.0
+    LAT_BOTTOM = LAT_TOP - H * (LON_RIGHT - LON_LEFT) / W
+    WRAP = True
+    RIVER_MAX_RANK = 4  # Natural Earth scalerank: 1..4 = the world's major rivers
+    RIVERS_URL = "https://naturalearth.s3.amazonaws.com/50m_physical/ne_50m_rivers_lake_centerlines.zip"
+    TERRAIN_Z = 4
+    MODULE = "WorldMap"
+    MAP_NAME = "World"
 SUB = 3  # sub-samples per tile edge; a tile is land if most samples are land
 MAX_COLORS = 90
 WATER_COLORS = 14
@@ -50,9 +90,7 @@ WATER_COLORS = 14
 CACHE = os.environ.get("SPOREFALL_WORLDMAP_CACHE", "/tmp/sporefall-worldmap-cache")
 NE1_URL = "https://naturalearth.s3.amazonaws.com/50m_raster/NE1_50M_SR_W.zip"
 COUNTRIES_URL = "https://naturalearth.s3.amazonaws.com/10m_cultural/ne_10m_admin_0_countries.zip"
-RIVERS_URL = "https://naturalearth.s3.amazonaws.com/50m_physical/ne_50m_rivers_lake_centerlines.zip"
 TERRAIN_URL = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"
-TERRAIN_Z = 4
 
 lat_step = (LAT_TOP - LAT_BOTTOM) / H
 lon_step = (LON_RIGHT - LON_LEFT) / W
@@ -123,7 +161,11 @@ def river_mask():
     names = set()
 
     def tile(lon, lat):
-        x = int(math.floor((lon - LON_LEFT) / lon_step)) % W
+        x = int(math.floor((lon - LON_LEFT) / lon_step))
+        if WRAP:
+            x %= W
+        elif not 0 <= x < W:
+            return x, -1  # outside a continent map: skipped like off-map rows
         y = int(math.floor((LAT_TOP - lat) / lat_step))
         return x, y
 
@@ -154,6 +196,14 @@ def river_mask():
     return mask
 
 
+def nbrs4(y, x):
+    """4 neighbours of a tile; x wraps on the world map only. Column 0 of a
+    continent map is the void edge and is never anyone's neighbour."""
+    if WRAP:
+        return ((y - 1, x), (y + 1, x), (y, (x - 1) % W), (y, (x + 1) % W))
+    return tuple((ny, nx) for ny, nx in ((y - 1, x), (y + 1, x), (y, x - 1), (y, x + 1)) if 1 <= nx < W)
+
+
 def water_components(water):
     """4-connected water components (x wraps). Returns (labels, sizes)."""
     from collections import deque
@@ -162,7 +212,7 @@ def water_components(water):
     sizes = [0]
     for y0 in range(H):
         for x0 in range(W):
-            if water[y0, x0] and lab[y0, x0] == 0:
+            if water[y0, x0] and lab[y0, x0] == 0 and (WRAP or x0 > 0):
                 cid = len(sizes)
                 lab[y0, x0] = cid
                 q = deque([(y0, x0)])
@@ -170,7 +220,7 @@ def water_components(water):
                 while q:
                     y, x = q.popleft()
                     n += 1
-                    for ny, nx in ((y - 1, x), (y + 1, x), (y, (x - 1) % W), (y, (x + 1) % W)):
+                    for ny, nx in nbrs4(y, x):
                         if 0 <= ny < H and water[ny, nx] and lab[ny, nx] == 0:
                             lab[ny, nx] = cid
                             q.append((ny, nx))
@@ -204,7 +254,7 @@ def connect_rivers(land, rivers, max_gap=16):
                 y, x, d = q.popleft()
                 if d >= max_gap:
                     continue
-                for ny, nx in ((y - 1, x), (y + 1, x), (y, (x - 1) % W), (y, (x + 1) % W)):
+                for ny, nx in nbrs4(y, x):
                     if not 0 <= ny < H or (ny, nx) in prev:
                         continue
                     prev[(ny, nx)] = (y, x)
@@ -287,30 +337,34 @@ def elevation_stats(sub=6):
     """Per tile: mean, 90th percentile and min elevation (m) from sub x sub samples."""
     n = 2 ** TERRAIN_Z
     tdir = os.path.join(CACHE, "terrarium%d" % TERRAIN_Z)
-
-    def get(xy):
-        x, y = xy
-        return fetch(TERRAIN_URL.format(z=TERRAIN_Z, x=x, y=y), os.path.join(tdir, "%d_%d.png" % (x, y)))
-
-    jobs = [(x, y) for y in range(n) for x in range(n)]
-    with concurrent.futures.ThreadPoolExecutor(8) as ex:
-        paths = list(ex.map(get, jobs))
-    from PIL import Image
-
-    mosaic = np.zeros((n * 256, n * 256), dtype=np.float32)
-    for (x, y), p in zip(jobs, paths):
-        a = np.asarray(Image.open(p).convert("RGB")).astype(np.float32)
-        mosaic[y * 256 : (y + 1) * 256, x * 256 : (x + 1) * 256] = (
-            a[:, :, 0] * 256 + a[:, :, 1] + a[:, :, 2] / 256 - 32768
-        )
     size = n * 256
     offs = (np.arange(sub) + 0.5) / sub
     lats = LAT_TOP - (np.arange(H)[:, None] + offs[None, :]).reshape(-1) * lat_step
     lons = LON_LEFT + (np.arange(W)[:, None] + offs[None, :]).reshape(-1) * lon_step
     px = np.clip(((lons + 180) / 360 * size).astype(int), 0, size - 1)
-    lr = np.radians(lats)
+    lr = np.radians(np.clip(lats, -85.0, 85.0))
     py = np.clip(((1 - np.log(np.tan(lr) + 1 / np.cos(lr)) / math.pi) / 2 * size).astype(int), 0, size - 1)
-    e = mosaic[py[:, None], px[None, :]].reshape(H, sub, W, sub).transpose(0, 2, 1, 3).reshape(H, W, sub * sub)
+    jobs = sorted({(int(x), int(y)) for y in set((py // 256).tolist()) for x in set((px // 256).tolist())})
+
+    def get(xy):
+        x, y = xy
+        return fetch(TERRAIN_URL.format(z=TERRAIN_Z, x=x, y=y), os.path.join(tdir, "%d_%d.png" % (x, y)))
+
+    with concurrent.futures.ThreadPoolExecutor(8) as ex:
+        paths = list(ex.map(get, jobs))
+    from PIL import Image
+
+    tiles = {}
+    for (x, y), p in zip(jobs, paths):
+        a = np.asarray(Image.open(p).convert("RGB")).astype(np.float32)
+        tiles[(x, y)] = a[:, :, 0] * 256 + a[:, :, 1] + a[:, :, 2] / 256 - 32768
+    e = np.zeros((len(py), len(px)), np.float32)
+    for (tx, ty), t in tiles.items():
+        rs = np.nonzero(py // 256 == ty)[0]
+        cs = np.nonzero(px // 256 == tx)[0]
+        if len(rs) and len(cs):
+            e[np.ix_(rs, cs)] = t[py[rs, None] % 256, px[None, cs] % 256]
+    e = e.reshape(H, sub, W, sub).transpose(0, 2, 1, 3).reshape(H, W, sub * sub)
     # percentiles ignore the sea floor so coastal tiles do not count as rugged
     ec = np.maximum(e, 0)
     return e.mean(-1), np.percentile(ec, 90, axis=-1), e.min(-1), np.percentile(ec, 10, axis=-1)
@@ -374,14 +428,11 @@ def country_grid(land):
     name_idx[""] = 0  # land that belongs to no colony (Antarctica)
     fid_to_c = np.array([name_idx[n] for n in names] + [0], dtype=np.int64)  # -1 -> 0
     cs = fid_to_c[feat]  # H, W, sub*sub country indices
-    grid = np.zeros((H, W), dtype=np.int64)
-    for y in range(H):
-        for x in range(W):
-            v = cs[y, x]
-            v = v[v > 0]
-            if v.size:
-                vals, counts = np.unique(v, return_counts=True)
-                grid[y, x] = vals[np.argmax(counts)]
+    # most common non-zero country among each tile's samples (ties: smallest index)
+    counts = np.stack([((cs == cs[..., k : k + 1]) & (cs > 0)).sum(-1) * (cs[..., k] > 0) for k in range(cs.shape[-1])], -1)
+    best = counts.max(-1, keepdims=True)
+    cand = np.where((counts == best) & (best > 0), cs, np.iinfo(np.int64).max)
+    grid = np.where(best[..., 0] > 0, cand.min(-1), 0).astype(np.int64)
     grid[~land] = 0
     # land tiles with no polygon: nearest country within 5 tiles (ring by ring)
     missing = land & (grid == 0)
@@ -571,6 +622,9 @@ def main():
     land = land_mask()
     rivers = river_mask() & land
     land &= ~rivers
+    if not WRAP:
+        land[:, 0] = False  # column 0 walls off a continent map (Sim makes it void)
+        rivers[:, 0] = False
     land, rivers = connect_rivers(land, rivers)
     runs = runs_of(land)
     log("land tiles:", int(land.sum()), "runs:", len(runs))
@@ -596,19 +650,23 @@ def main():
     # ---- colours
     lc = land_colors(col, emean, land, terrain)
     land_pts = lc[land]
-    k_land = MAX_COLORS - WATER_COLORS - 1  # one palette slot for rivers
+    extra = [RIVER_COLOR] if WRAP else [RIVER_COLOR, VOID_COLOR]  # palette slots for rivers (and the void edge)
+    k_land = MAX_COLORS - WATER_COLORS - len(extra)
     cent, lab = kmeans(land_pts, k_land)
     # water: depth bins on a log scale; coast-adjacent water a touch lighter
     t = np.log1p(np.maximum(depth, 0) / 40.0) / np.log1p(6000 / 40.0)
     t = np.where(neighbours_any(land, 1), np.minimum(t, 0.12), t)
     wbin = np.clip(np.round(t * (WATER_COLORS - 1)), 0, WATER_COLORS - 1).astype(int)
     wcols = water_ramp(np.arange(WATER_COLORS) / (WATER_COLORS - 1))
-    palette = np.vstack([wcols, [RIVER_COLOR], cent])
+    palette = np.vstack([wcols, extra, cent])
     palette = np.clip(np.round(palette), 0, 255).astype(int)
     pidx = np.zeros((H, W), int)
     pidx[water] = wbin[water] + 1
     pidx[rivers] = WATER_COLORS + 1
-    pidx[land] = lab + WATER_COLORS + 2
+    pidx[land] = lab + WATER_COLORS + 1 + len(extra)
+    if not WRAP:
+        pidx[:, 0] = WATER_COLORS + 2
+        terrain[:, 0] = "w"
 
     # ---- write module
     color_rows = ["".join(idx_char(int(i)) for i in row) for row in pidx]
@@ -629,10 +687,12 @@ def main():
         assert '"' not in s and "\\" not in s
         return '"%s"' % s
 
-    out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "shared", "WorldMap.luau")
+    out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "shared", MODULE + ".luau")
     with open(out, "w", encoding="utf-8") as f:
         f.write("-- GENERATED by tools/make_worldmap.py. Do not edit by hand.\n")
-        f.write("-- Real-world map, equirectangular, lat %.0f to %.0f, lon -180 to 180, tile centres.\n" % (LAT_TOP, LAT_BOTTOM))
+        f.write("-- %s map, equirectangular, lat %.2f to %.2f, lon %.1f to %.1f, tile centres.\n" % (MAP_NAME, LAT_TOP, LAT_BOTTOM, LON_LEFT, LON_RIGHT))
+        if not WRAP:
+            f.write("-- Wrap = false: no east-west wrap; Sim turns column 0 into void (not land, not water).\n")
         f.write("-- Sources: global-land-mask (land/water), Natural Earth NE1_50M_SR_W (colours,\n")
         f.write("-- land cover), Natural Earth 10m admin-0 countries, AWS terrain tiles (elevation).\n")
         f.write("-- Runs: run lengths alternating water, land, water, ... starting with water.\n")
@@ -642,7 +702,8 @@ def main():
         f.write("-- TerrainRows letters: w deep ocean, s shallow water/coast/lake, p plains, f forest,\n")
         f.write("--   j jungle, d desert, t tundra, h hills, m mountains, i ice/snow.\n")
         f.write("-- Countries: names, 1-based. CountryRuns: \"idx:count,...\" row-major, 0 = none/water.\n")
-        f.write("return {\n\tWidth = %d,\n\tHeight = %d,\n\tLatTop = %s,\n\tLatBottom = %s,\n" % (W, H, LAT_TOP, LAT_BOTTOM))
+        f.write("return {\n\tName = \"%s\",\n\tWidth = %d,\n\tHeight = %d,\n\tLatTop = %s,\n\tLatBottom = %s,\n" % (MAP_NAME, W, H, LAT_TOP, LAT_BOTTOM))
+        f.write("\tLonLeft = %s,\n\tLonRight = %s,\n\tWrap = %s,\n" % (LON_LEFT, LON_RIGHT, "true" if WRAP else "false"))
         f.write('\tRuns = "%s",\n' % ",".join(map(str, runs)))
         f.write("\tPalette = {\n")
         for c in palette:

@@ -13,6 +13,10 @@
 local WATER = 255
 local NEUTRAL = 0
 local WITHERED = 254
+-- 253 = void: the walled-off edge column of a map that does not wrap
+-- east-west (map.Wrap == false, the continent maps). Not land, not water:
+-- nobody can own, cross, sail or blast it, so the wrap-around is cut.
+local VOID = 253
 
 export type Player = {
 	id: number,
@@ -124,6 +128,7 @@ Sim.__index = Sim
 Sim.WATER = WATER
 Sim.NEUTRAL = NEUTRAL
 Sim.WITHERED = WITHERED
+Sim.VOID = VOID
 
 export type SimState = typeof(setmetatable(
 	{} :: {
@@ -264,6 +269,11 @@ function Sim.new(map: any, config: any, seed: number?): SimState
 	local w, h = map.Width, map.Height
 	local owner = buffer.create(w * h)
 	decodeRuns(map, owner)
+	if map.Wrap == false then
+		for y = 0, h - 1 do
+			buffer.writeu8(owner, y * w, VOID)
+		end
+	end
 	local terrain = buffer.create(w * h)
 	decodeTerrain(map, config, owner, terrain)
 	local country = buffer.create(w * h * 2)
@@ -469,8 +479,8 @@ end
 
 function Sim.setOwner(self: SimState, i: number, newOwner: number)
 	local old = buffer.readu8(self.owner, i)
-	if old == newOwner then
-		return
+	if old == newOwner or old == VOID then
+		return -- void never changes hands
 	end
 	buffer.writeu8(self.owner, i, newOwner)
 	local tilePos = self.tilePos
@@ -1033,7 +1043,7 @@ function Sim.attack(self: SimState, id: number, i: number, share: number): boole
 		return false
 	end
 	local target = self:ownerAt(i)
-	if target == WATER or target == WITHERED or target == id then
+	if target == WATER or target == WITHERED or target == VOID or target == id then
 		return false
 	end
 	if self:isAllied(id, target) then
@@ -2061,7 +2071,7 @@ function Sim.raft(self: SimState, id: number, target: number, share: number, max
 		return false
 	end
 	local o = self:ownerAt(target)
-	if o == WATER or o == WITHERED or o == id or self:isAllied(id, o) then
+	if o == WATER or o == WITHERED or o == VOID or o == id or self:isAllied(id, o) then
 		return false
 	end
 	if o ~= NEUTRAL and self:isShielded(o) then
