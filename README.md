@@ -537,6 +537,15 @@ colony's skin is visible to everyone. Wild colonies always stay plain.
   to test saving in Studio.
 - Test: `luau tests/skins_test.luau` (catalog, every skin over a 200 x 120 patch, picture scaling,
   effects over time, and speed: ~0.2 us per skinned tile).
+
+### Seamless tilings (batch 2)
+
+11 more skins built to interlock and repeat with no seams (each is exactly periodic, checked by
+`tests/skins_test.luau`): ROOT BRICKS, HERRINGBONE, CAP SCALES, BASKET WEAVE, ARGYLE, KEY FRET,
+MOSS TARTAN, QUATREFOIL, CHAIN RINGS, TRI-TILE and JIGSAW. All are tinted by the colony colour.
+Robux ids in `Config.Skins.Items` (0 placeholders). Preview: `sporefall-previews/skins-seamless.png`
+in the project files.
+
 ## Phase 6: sound and UI juice
 
 All client-side, in `src/client/Sound.client.luau`. Pure helpers live in `src/shared/SoundLogic.luau`

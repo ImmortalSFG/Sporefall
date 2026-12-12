@@ -153,4 +153,31 @@ for _, id in { "grin", "skull" } do
 	end
 end
 
+-- Seamless tilings (batch 2): each repeats exactly with its period, so the
+-- motif interlocks across the whole map with no seam.
+do
+	local periods = { bricks = { 12, 12 }, herring = { 16, 6 }, scales = { 10, 10 }, weave = { 16, 16 },
+		argyle = { 16, 16 }, meander = { 10, 10 }, plaid = { 24, 24 }, quatre = { 14, 14 },
+		rings = { 12, 12 }, tri = { 12, 20 }, jigsaw = { 32, 32 } }
+	for id, per in periods do
+		check(Skins.isSkin(id), id .. " is a skin")
+		local ok, letters = true, {}
+		for y = 0, 47 do
+			for x = 0, 63 do
+				local s0 = Skins.slotAt(id, x + 500, y + 300)
+				letters[s0] = true
+				if s0 ~= Skins.slotAt(id, x + 500 + per[1], y + 300) or s0 ~= Skins.slotAt(id, x + 500, y + 300 + per[2]) then
+					ok = false
+				end
+			end
+		end
+		local n = 0
+		for _ in letters do
+			n += 1
+		end
+		check(ok, id .. " tiles seamlessly")
+		check(n >= 2, id .. " has a visible pattern")
+	end
+end
+
 print(string.format("skins_test: %d checks passed", checks))

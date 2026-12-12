@@ -168,6 +168,185 @@ local function zigzag(x: number, y: number): string
 	return if ((y + zig) // 4) % 2 == 0 then "c" else "l"
 end
 
+
+----------------------------------------------------------------------------
+-- Seamless tilings (phase 6, batch 2): each is periodic in x and y, so the
+-- motif interlocks with its neighbours and repeats forever without seams.
+
+local function bricks(x: number, y: number): string
+	-- running bond: 12 x 6 bricks, every other row shifted half a brick
+	local row = y // 6
+	local bx = (x + (if row % 2 == 1 then 6 else 0)) % 12
+	if y % 6 == 0 or bx == 0 then
+		return "k"
+	end
+	return if (y % 6 == 1 or bx == 1) then "l" else "c"
+end
+
+local function herringbone(x: number, y: number): string
+	-- slats that lean one way in even columns and the other way in odd ones,
+	-- meeting in chevrons (period 16 x 6)
+	local col = x // 8
+	local xx = x % 8
+	if xx == 0 then
+		return "k"
+	end
+	local v = (if col % 2 == 0 then xx else 8 - xx) + y
+	local m = v % 6
+	return if m == 0 then "k" elseif m < 3 then "l" else "c"
+end
+
+local function scales(x: number, y: number): string
+	-- overlapping cap scales: round scales on a staggered 10 x 5 grid; each
+	-- row lies over the row above it, so only the top arc of a scale shows
+	local row = y // 5
+	for k = 2, 0, -1 do
+		local r = row + k
+		local cx = (x + (if r % 2 == 1 then 5 else 0)) % 10 - 5
+		local cy = y - r * 5
+		local d = math.sqrt(cx * cx + cy * cy)
+		if d <= 6.5 then
+			if d > 5.5 then
+				return "k"
+			end
+			return if d > 4.5 then "l" elseif d > 2.5 then "c" else "d"
+		end
+	end
+	return "d"
+end
+
+local function weave(x: number, y: number): string
+	-- basket weave: 8 x 8 blocks of three slats, alternating direction
+	local horizontal = ((x // 8) + (y // 8)) % 2 == 0
+	local a = if horizontal then y % 8 else x % 8
+	if a == 0 or a == 7 then
+		return "k"
+	end
+	local b = if horizontal then x % 8 else y % 8
+	if b == 0 then
+		return "d"
+	end
+	return if a % 2 == 1 then "l" else "c"
+end
+
+local function argyle(x: number, y: number): string
+	-- diamonds on a 16 x 16 lattice with thin crossing over-lines
+	local dx = math.abs(x % 16 - 8)
+	local dy = math.abs(y % 16 - 8)
+	if (x + y) % 16 == 0 or (x - y) % 16 == 0 then
+		return "w"
+	end
+	return if dx + dy < 8 then "c" else "d"
+end
+
+local function meander(x: number, y: number): string
+	-- interlocking key fret (a classic border key, repeated as a field)
+	local t = {
+		"kkkkkkkkkk",
+		"k........k",
+		"k.kkkkkk.k",
+		"k.k....k.k",
+		"k.k.kk.k.k",
+		"k.k.k..k.k",
+		"k.k.kkkk.k",
+		"k.k......k",
+		"k.kkkkkkkk",
+		"k.........",
+	}
+	local ch = string.sub(t[y % 10 + 1], x % 10 + 1, x % 10 + 1)
+	return if ch == "k" then "l" else "d"
+end
+
+local function plaid(x: number, y: number): string
+	-- tartan: crossing bands of different widths (period 24)
+	local function band(v: number): number
+		local m = v % 24
+		return if m < 6 then 2 elseif m < 8 then 0 elseif m < 10 then 1 elseif m < 12 then 0 else 0
+	end
+	local a, b = band(x), band(y)
+	local s = a + b
+	if (a == 1 or b == 1) and (x + y) % 2 == 0 then
+		return "y"
+	end
+	return if s >= 4 then "k" elseif s >= 2 then "d" elseif s == 1 then "l" else "c"
+end
+
+local function quatrefoil(x: number, y: number): string
+	-- four-lobed rings that share their edges with the next cell (period 14)
+	local cx, cy = x % 14 - 7, y % 14 - 7
+	local best = math.huge
+	for _, o in { { 0, -3 }, { 0, 3 }, { -3, 0 }, { 3, 0 } } do
+		local ddx, ddy = cx - o[1], cy - o[2]
+		best = math.min(best, math.sqrt(ddx * ddx + ddy * ddy))
+	end
+	if best >= 3 and best < 4.2 then
+		return "l"
+	end
+	return if best < 3 then "c" else "d"
+end
+
+local function rings(x: number, y: number): string
+	-- interlocking chain rings: two offset ring grids (period 12)
+	local function ring(ox: number, oy: number): boolean
+		local dx = (x - ox) % 12 - 6
+		local dy = (y - oy) % 12 - 6
+		local d = math.sqrt(dx * dx + dy * dy)
+		return d >= 4 and d < 5.6
+	end
+	local a, b = ring(0, 0), ring(6, 6)
+	if a and b then
+		return if (x + y) % 2 == 0 then "w" else "l"
+	elseif a then
+		return "l"
+	elseif b then
+		return "y"
+	end
+	return "d"
+end
+
+local function triangles(x: number, y: number): string
+	-- tessellated up / down triangles in rows (period 12 x 10)
+	local row = y // 10
+	local yy = y % 10
+	local xx = (x + (if row % 2 == 1 then 6 else 0)) % 12
+	local half = yy * 6 // 10
+	local up = math.abs(xx - 6) <= half
+	if math.abs(math.abs(xx - 6) - half) == 0 or yy == 9 then
+		return "k"
+	end
+	return if up then "c" else "l"
+end
+
+local function jigsawCell(x: number, y: number): number
+	-- which checker colour (0/1) a tile belongs to, with round tabs poking
+	-- from each cell into its right and lower neighbours
+	local px, py = x // 16, y // 16
+	local function inTab(ax: number, ay: number): boolean
+		local ddx, ddy = x - ax, y - ay
+		return ddx * ddx + ddy * ddy <= 9
+	end
+	-- tab across the left edge comes from the cell on the left; across the top from above
+	if inTab(px * 16, py * 16 + 8) then
+		return (px - 1 + py) % 2
+	elseif inTab(px * 16 + 16, py * 16 + 8) then
+		return (px + py) % 2
+	elseif inTab(px * 16 + 8, py * 16) then
+		return (px + py - 1) % 2
+	elseif inTab(px * 16 + 8, py * 16 + 16) then
+		return (px + py) % 2
+	end
+	return (px + py) % 2
+end
+
+local function jigsaw(x: number, y: number): string
+	-- puzzle pieces: checkered cells whose round tabs lock into their neighbours
+	local c = jigsawCell(x, y)
+	if c ~= jigsawCell(x + 1, y) or c ~= jigsawCell(x, y + 1) then
+		return "k"
+	end
+	return if c == 0 then "c" else "l"
+end
+
 ----------------------------------------------------------------------------
 -- Pixel art (16 x 16, one letter per pixel, "." = plain colony wash).
 
@@ -259,6 +438,17 @@ local SKIN_LIST: { Item } = {
 	{ id = "camo", name = "LICHEN CAMO", kind = "skin", blurb = "Blotchy camouflage", robux = 79, pattern = camo },
 	{ id = "stars", name = "NIGHT BLOOM", kind = "skin", blurb = "Gold stars on a night sky", robux = 79, pattern = stars },
 	{ id = "zigzag", name = "ZIGZAG GILLS", kind = "skin", blurb = "Sharp chevrons", robux = 49, pattern = zigzag },
+	{ id = "bricks", name = "ROOT BRICKS", kind = "skin", blurb = "Running-bond brickwork", robux = 49, pattern = bricks },
+	{ id = "herring", name = "HERRINGBONE", kind = "skin", blurb = "Interlocking zig-zag slats", robux = 79, pattern = herringbone },
+	{ id = "scales", name = "CAP SCALES", kind = "skin", blurb = "Overlapping scales", robux = 79, pattern = scales },
+	{ id = "weave", name = "BASKET WEAVE", kind = "skin", blurb = "Woven hyphae strands", robux = 49, pattern = weave },
+	{ id = "argyle", name = "ARGYLE", kind = "skin", blurb = "Diamonds and over-lines", robux = 79, pattern = argyle },
+	{ id = "meander", name = "KEY FRET", kind = "skin", blurb = "Endless interlocking key", robux = 99, pattern = meander },
+	{ id = "plaid", name = "MOSS TARTAN", kind = "skin", blurb = "Crossing tartan bands", robux = 79, pattern = plaid },
+	{ id = "quatre", name = "QUATREFOIL", kind = "skin", blurb = "Four-lobed lattice", robux = 99, pattern = quatrefoil },
+	{ id = "rings", name = "CHAIN RINGS", kind = "skin", blurb = "Linked rings", robux = 99, pattern = rings },
+	{ id = "tri", name = "TRI-TILE", kind = "skin", blurb = "Tessellated triangles", robux = 49, pattern = triangles },
+	{ id = "jigsaw", name = "JIGSAW", kind = "skin", blurb = "Locking puzzle pieces", robux = 99, pattern = jigsaw },
 	{ id = "grin", name = "GRINNING CAP", kind = "skin", blurb = "A huge grinning mushroom", robux = 149, image = GRIN, scale = 6 },
 	{ id = "skull", name = "SPORE SKULL", kind = "skin", blurb = "Skulls and drifting spores", robux = 149, image = SKULL, scale = 6 },
 	{ id = "heart", name = "BIG HEART", kind = "skin", blurb = "Spread the love", robux = 99, image = HEART, scale = 6 },
