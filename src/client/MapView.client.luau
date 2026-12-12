@@ -1091,6 +1091,7 @@ end
 -- Leaderboard: flag, name, land share, spores, nutrients. The top 8 from the
 -- server, plus your own row when you are not in it. Hidden until data arrives.
 local LEADER_ROWS = 9
+local updateBoard = (function()
 local board = Instance.new("Frame")
 board.Name = "Leaderboard"
 board.Size = UDim2.fromScale(1, 0)
@@ -1105,7 +1106,43 @@ listLayout(board, Enum.FillDirection.Vertical, 2)
 
 local boardTitle = text("Title", board, 14, ACCENT, 20)
 boardTitle.Text = "TOP COLONIES"
-boardTitle.LayoutOrder = 0
+boardTitle.LayoutOrder = -1
+do
+	-- Minimize / expand button on the title row (the board shrinks to its title).
+	local mini = Instance.new("TextButton")
+	mini.Name = "Minimize"
+	mini.AnchorPoint = Vector2.new(1, 0.5)
+	mini.Position = UDim2.new(1, 0, 0.5, 0)
+	mini.Size = UDim2.fromOffset(26, 18)
+	mini.BackgroundColor3 = PANEL
+	mini.BackgroundTransparency = 0.2
+	mini.AutoButtonColor = false
+	mini.FontFace = FONT
+	mini.TextSize = 14
+	mini.TextColor3 = ACCENT
+	mini.Text = "-"
+	mini.Parent = boardTitle
+	addCorner(mini, 4)
+	animateButton(mini, addStroke(mini, ACCENT, 1))
+	mini.Activated:Connect(function()
+		local on = not board:GetAttribute("Minimized")
+		board:SetAttribute("Minimized", on)
+		mini.Text = if on then "+" else "-"
+		boardTitle.Text = if on then "TOP COLONIES  (HIDDEN)" else "TOP COLONIES"
+		for _, c in board:GetChildren() do
+			if c:IsA("GuiObject") and c.Name ~= "Title" then
+				c.Visible = not on
+			end
+		end
+		if not on then
+			-- rows come back on the next update; show the header now
+			local head = board:FindFirstChild("Head") :: GuiObject?
+			if head then
+				head.Visible = true
+			end
+		end
+	end)
+end
 do
 	local head = blank("Head", board)
 	head.Size = UDim2.new(1, 0, 0, 14)
@@ -1228,7 +1265,16 @@ local function updateBoard(colonies: any, mine: any)
 		end
 	end
 	board.Visible = shown > 0
+	if board:GetAttribute("Minimized") then
+		for _, c in board:GetChildren() do
+			if c:IsA("GuiObject") and c.Name ~= "Title" then
+				c.Visible = false
+			end
+		end
+	end
 end
+return updateBoard
+end)()
 
 ----------------------------------------------------------------------------
 -- Bottom dock, bottom-centre: GROW (build buttons, filled in below) | SEND %.
