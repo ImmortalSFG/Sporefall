@@ -977,9 +977,33 @@ do
 	bandLabel.TextSize = 10
 	bandLabel.TextColor3 = GOOD
 	bandLabel.Text = "OPTIMAL"
+	-- Thriving (pool in the green zone): the band glows and says so.
+	local bandStroke = band:FindFirstChildOfClass("UIStroke")
+	local glowT = 0
+	RunService.RenderStepped:Connect(function(dt)
+		local on = colonyPanel:GetAttribute("Thriving") == true
+		if on then
+			glowT += dt
+			local pulse = 0.5 + 0.5 * math.sin(glowT * 5)
+			band.BackgroundTransparency = 0.35 - 0.25 * pulse
+			if bandStroke then
+				bandStroke.Thickness = 1 + 1.5 * pulse
+			end
+			bandLabel.Text = "THRIVING"
+			bandLabel.TextSize = 11
+		else
+			band.BackgroundTransparency = 0.6
+			if bandStroke then
+				bandStroke.Thickness = 1
+			end
+			bandLabel.Text = "OPTIMAL"
+			bandLabel.TextSize = 10
+		end
+	end)
 
-	rateHint = text("SporeHint", colonyPanel, 12, MUTED, 14)
-	rateHint.TextTruncate = Enum.TextTruncate.AtEnd
+	rateHint = text("SporeHint", colonyPanel, 12, MUTED, 0)
+	rateHint.AutomaticSize = Enum.AutomaticSize.Y
+	rateHint.TextWrapped = true
 	rateHint.Text = "Plant your colony to start growing"
 	rateHint.LayoutOrder = 4
 
@@ -1810,11 +1834,20 @@ local function growthAdvice(fill: number): (Color3, string)
 	elseif not alive then
 		return DANGER, "Your colony was wiped out"
 	elseif fill > OPT_HIGH then
-		return (if fill >= 0.97 then DANGER else WARN), "Too full: send spores to grow faster"
+		return (if fill >= 0.97 then DANGER else WARN), "Too full: send spores to get back to the green zone"
 	elseif fill < OPT_LOW then
-		return (if fill < OPT_LOW * 0.5 then DANGER else WARN), "Too few: wait to regrow"
+		return (if fill < OPT_LOW * 0.5 then DANGER else WARN), "Too few: wait to regrow into the green zone"
 	end
-	return GOOD, "Optimal growth"
+	local function pct(v: any): number
+		return math.floor((if type(v) == "number" then v else 0) * 100 + 0.5)
+	end
+	return GOOD,
+		string.format(
+			"THRIVING: +%d%% NUTRIENTS  -%d%% ATTACK COST  +%d%% DEFENCE",
+			pct(CFG.ThriveNutrientBonus),
+			pct(CFG.ThriveAttackDiscount),
+			pct(CFG.ThriveDefenseBonus)
+		)
 end
 
 local startedClock: number? = nil
@@ -1903,6 +1936,7 @@ StatsEvent.OnClientEvent:Connect(
 		rateLabel.TextColor3 = if live then color else MUTED
 		rateHint.Text = advice
 		rateHint.TextColor3 = color
+		colonyPanel:SetAttribute("Thriving", live and color == GOOD)
 
 		local muted = hex(MUTED)
 		tilesValue.Text = string.format('<font color="%s">TILES</font> %s', muted, fmtInt(num(tilesArg)))
@@ -4110,5 +4144,72 @@ end)()
 		-- 3. Start banner: centred above the dock and the toast line.
 		startBanner.AnchorPoint = Vector2.new(0.5, 1)
 		startBanner.Position = UDim2.new(0.5, 0, 0, dockTop - MARGIN - math.floor(44 * uiScale))
+	end)
+end)()
+
+----------------------------------------------------------------------------
+-- Invasion warning: a yellow border flashes around the screen while anyone
+-- is attacking you or a raft is headed for your land (Stats arg 15).
+;(function()
+	local YELLOW = Color3.fromRGB(255, 214, 40)
+	local holder = Instance.new("Frame")
+	holder.Name = "InvasionBorder"
+	holder.BackgroundTransparency = 1
+	holder.Size = UDim2.fromScale(1, 1)
+	holder.Active = false
+	holder.ZIndex = 50
+	holder.Visible = false
+	holder.Parent = gui
+	-- Four edges, each a solid strip fading toward the screen centre.
+	local edges: { Frame } = {}
+	type Spec = { pos: UDim2, size: UDim2, rot: number }
+	local specs: { Spec } = {
+		{ pos = UDim2.fromScale(0, 0), size = UDim2.new(1, 0, 0, 26), rot = 90 }, -- top
+		{ pos = UDim2.new(0, 0, 1, -26), size = UDim2.new(1, 0, 0, 26), rot = 270 }, -- bottom
+		{ pos = UDim2.fromScale(0, 0), size = UDim2.new(0, 26, 1, 0), rot = 0 }, -- left
+		{ pos = UDim2.new(1, -26, 0, 0), size = UDim2.new(0, 26, 1, 0), rot = 180 }, -- right
+	}
+	for _, sp in specs do
+		local f = Instance.new("Frame")
+		f.Position = sp.pos
+		f.Size = sp.size
+		f.BackgroundColor3 = YELLOW
+		f.BorderSizePixel = 0
+		f.Active = false
+		f.ZIndex = 50
+		f.Parent = holder
+		local g = Instance.new("UIGradient")
+		g.Rotation = sp.rot
+		g.Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 0),
+			NumberSequenceKeypoint.new(0.35, 0.45),
+			NumberSequenceKeypoint.new(1, 1),
+		})
+		g.Parent = f
+		table.insert(edges, f)
+	end
+	local incoming = 0
+	local lastSeen = 0
+	StatsEvent.OnClientEvent:Connect(function(...)
+		local n = select(15, ...)
+		incoming = if type(n) == "number" then n else 0
+		if incoming > 0 then
+			lastSeen = os.clock()
+		end
+	end)
+	local t = 0
+	RunService.RenderStepped:Connect(function(dt)
+		-- keep flashing for a moment after the last report, so it doesn't flicker
+		local on = os.clock() - lastSeen < 0.6
+		holder.Visible = on
+		if not on then
+			t = 0
+			return
+		end
+		t += dt
+		local pulse = 0.5 + 0.5 * math.sin(t * 7)
+		for _, f in edges do
+			f.BackgroundTransparency = 0.15 + 0.6 * (1 - pulse)
+		end
 	end)
 end)()
