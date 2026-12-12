@@ -495,7 +495,7 @@ do
 			break
 		end
 	end
-	check("nuked tile is neutral", sim:ownerAt(target) == Sim.NEUTRAL, tostring(sim:ownerAt(target)))
+	check("nuked tile is superflora", sim:ownerAt(target) == Sim.FLORA, tostring(sim:ownerAt(target)))
 	sim.players[2].spores = 5000
 	-- Bob grows back into his scar by normal expansion.
 	local retaken = false

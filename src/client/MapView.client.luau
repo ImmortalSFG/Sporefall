@@ -274,6 +274,10 @@ local function colorForId(id: number): { number }
 	if myId ~= nil and id == myId then
 		return Config.LocalPlayerColor
 	end
+	if id == 252 then -- Superflora of Life (blasted land nobody owns)
+		local c = (Config :: any).SuperfloraColor
+		return if type(c) == "table" then c else { 70, 255, 110 }
+	end
 	local n = #Config.PlayerColors
 	return Config.PlayerColors[((id - 1) % n) + 1]
 end
@@ -460,6 +464,22 @@ local function paint(i: number)
 	local p = i * 4
 	if o == WATER or o == NEUTRAL or o == 253 then -- 253: the void edge of a continent map
 		buffer.writeu32(pixels, p, buffer.readu32(basePx, p))
+		return
+	end
+	if o == 252 then
+		-- Superflora of Life: glowing green over the terrain, a little mottled.
+		local br, bg, bb = buffer.readu8(basePx, p), buffer.readu8(basePx, p + 1), buffer.readu8(basePx, p + 2)
+		local a = (if type(CFG.SuperfloraBlend) == "number" then CFG.SuperfloraBlend else 0.75)
+			+ (((i * 7919) % 13) - 6) * 0.012
+		buffer.writeu32(
+			pixels,
+			p,
+			pack(
+				br + (buffer.readu8(colR, o) - br) * a,
+				bg + (buffer.readu8(colG, o) - bg) * a,
+				bb + (buffer.readu8(colB, o) - bb) * a
+			)
+		)
 		return
 	end
 	if o == WITHERED then
@@ -1157,6 +1177,9 @@ setNames(snapNames)
 local function ownerName(o: number): string
 	if myId ~= nil and o == myId then
 		return "Your colony (" .. localPlayer.Name .. ")"
+	end
+	if o == 252 then
+		return "Superflora of Life (irradiated, nobody's: costs more to take, pays nutrients)"
 	end
 	return nameOf[o] or boardNameOf[o] or ("Colony #" .. o)
 end
@@ -2538,16 +2561,44 @@ local function tooCloseToOwnGrowth(i: number): boolean
 end
 
 -- Returns whether `kind` can be built / upgraded on tile `i`, and the tooltip text.
-local function evalPlacement(i: number, kind: string): (boolean, string)
+-- Returns ok, the tooltip text, and the tile it would build on: coastal
+-- growths (docks) snap to your nearest free coast tile within 4 tiles of the
+-- click (water included), so you don't have to hit the exact shore pixel.
+local function evalPlacement(i: number, kind: string): (boolean, string, number)
 	if not myId then
-		return false, "Spectating"
+		return false, "Spectating", i
 	elseif not spawned then
-		return false, "Plant your colony first"
+		return false, "Plant your colony first", i
 	elseif not alive then
-		return false, "Your colony was wiped out"
+		return false, "Your colony was wiped out", i
+	end
+	do
+		local def = growthDef(kind)
+		local coastal = if def and def.coastal ~= nil then def.coastal == true else kind == "dock"
+		local g0 = growthAt[i]
+		if coastal and not (g0 and g0.kind == kind and g0.owner == myId) and (ownerAt(i) ~= myId or not touchesOwner(i, WATER)) then
+			local cx, cy = i % w, i // w
+			local best, bd = -1, math.huge
+			for dy = -4, 4 do
+				for dx = -4, 4 do
+					local yy = cy + dy
+					local d = dx * dx + dy * dy
+					if yy >= 0 and yy < h and d <= 17 and d < bd then
+						local j = yy * w + (cx + dx) % w
+						local gj = growthAt[j]
+						if ownerAt(j) == myId and touchesOwner(j, WATER) and (gj == nil or gj.kind == kind) and (gj or not tooCloseToOwnGrowth(j)) then
+							best, bd = j, d
+						end
+					end
+				end
+			end
+			if best >= 0 then
+				i = best
+			end
+		end
 	end
 	if ownerAt(i) ~= myId then
-		return false, "Build on your own land"
+		return false, "Build on your own land", i
 	end
 	local name = growthName(kind)
 	local cost = growthCost(kind)
@@ -2555,27 +2606,27 @@ local function evalPlacement(i: number, kind: string): (boolean, string)
 	local g = growthAt[i]
 	if g then
 		if g.kind ~= kind then
-			return false, "Tile has a " .. growthName(g.kind)
+			return false, "Tile has a " .. growthName(g.kind), i
 		end
 		if g.level >= growthMaxLevel(kind) then
-			return false, name .. " is at max level"
+			return false, name .. " is at max level", i
 		end
 		text = string.format("Upgrade to level %d (%s)", g.level + 1, costText(cost))
 	else
 		local def = growthDef(kind)
 		local coastal = if def and def.coastal ~= nil then def.coastal == true else kind == "dock"
 		if coastal and not touchesOwner(i, WATER) then
-			return false, name .. " must touch water"
+			return false, name .. " must touch water", i
 		end
 		if tooCloseToOwnGrowth(i) then
-			return false, "Too close to another growth"
+			return false, "Too close to another growth", i
 		end
 		text = string.format("Build %s (%s)", name, costText(cost))
 	end
 	if cost and nutrients < cost then
-		return false, string.format("%s - need %s nutrients", text, costText(cost))
+		return false, string.format("%s - need %s nutrients", text, costText(cost)), i
 	end
-	return true, text
+	return true, text, i
 end
 
 RunService.RenderStepped:Connect(function()
@@ -2594,7 +2645,12 @@ RunService.RenderStepped:Connect(function()
 	hover.Size = UDim2.fromOffset(box.X, box.Y)
 	hover.Visible = true
 	if placingKind then
-		local ok, text = evalPlacement(i, placingKind)
+		local ok, text, at = evalPlacement(i, placingKind)
+		if at ~= i then
+			-- snapped to the coast: outline the tile it will really use
+			local p2 = offset + Vector2.new((at % w) / w, (at // w) / h) * size + (cell - box) / 2
+			hover.Position = UDim2.fromOffset(p2.X, p2.Y)
+		end
 		local c = if ok then VALID else INVALID
 		hoverStroke.Color = c
 		tipAction.TextColor3 = c
@@ -2629,7 +2685,8 @@ local rightDownAt = Vector2.zero
 local CLICK_SLOP = 6 -- px a right press may move and still count as a click (cancel)
 
 local function placeAt(i: number, kind: string)
-	local ok, text = evalPlacement(i, kind)
+	local ok, text, at = evalPlacement(i, kind)
+	i = at
 	if not ok then
 		showToast(string.upper(text), INVALID)
 		return
@@ -2672,7 +2729,7 @@ local function onClick()
 	local o = ownerAt(i)
 	local allyList = localPlayer:GetAttribute("SporefallAllies")
 	local isAlly = type(allyList) == "string" and string.find("," .. allyList .. ",", "," .. o .. ",", 1, true) ~= nil
-	if o ~= WATER and o ~= NEUTRAL and o ~= WITHERED and (o == me or isAlly or not spawned) then
+	if o ~= WATER and o ~= NEUTRAL and o ~= WITHERED and o ~= 252 and (o == me or isAlly or not spawned) then
 		-- Yourself, an ally, or anyone before you plant: the match UI shows
 		-- the colony's info panel. (Right click opens the action menu.)
 		localPlayer:SetAttribute("SporefallSelected", o)
@@ -2700,8 +2757,16 @@ local function onClick()
 			showToast(string.format("ALL %d RAFTS ARE AT SEA", MAX_RAFTS), DANGER)
 		else
 			-- No dock needed: the raft leaves from your nearest coast on the same water.
+			Action:FireServer("raft", i, share) -- the server says whether it launched
+			showToast("SENDING RAFT...", ACCENT)
+		end
+	elseif o == WATER and not localPlayer:GetAttribute("SporefallShipSelected") then
+		-- Water near a shore: the raft lands on the nearest coast (the server picks it).
+		if myRaftsAtSea() >= MAX_RAFTS then
+			showToast(string.format("ALL %d RAFTS ARE AT SEA", MAX_RAFTS), DANGER)
+		else
 			Action:FireServer("raft", i, share)
-			showToast("RAFT LAUNCHED", ACCENT)
+			showToast("SENDING RAFT...", ACCENT)
 		end
 	end
 end
@@ -3892,8 +3957,8 @@ end)()
 	end)
 	task.defer(refreshWallCover)
 
-	-- 5. Dashed range circles: around each of your Spore Nets, and around the
-	-- spot under the mouse while placing a wall or a net.
+	-- 5. Dashed range circles: around each of your Spore Nets and Hyphal
+	-- Nodes, and around the spot under the mouse while placing a wall, net or node.
 	local DASHES = 36
 	local circles: { { Frame } } = {}
 	local function circle(k: number): { Frame }
@@ -3915,6 +3980,7 @@ end)()
 		return c
 	end
 	local NET_COLOR = Color3.fromRGB(120, 230, 255)
+	local NODE_COLOR = Color3.fromRGB(255, 200, 90)
 	local function drawCircle(k: number, tile: number, radiusTiles: number, color: Color3)
 		local size = imgSize()
 		local pxPerTile = size.X / w
@@ -3984,11 +4050,27 @@ end)()
 		for j = nd + 1, #discs do
 			discs[j].Visible = false
 		end
-		if placingKind == "net" or placingKind == "wall" then
+		-- Hyphal Nodes: their link reach shows while placing a node or while
+		-- the mouse is over your own land.
+		local nodeR = ((CFG.Growths or {}).node or {}).radius or 30
+		if showCover or placingKind == "node" then
+			for _, g in growthList do
+				if g.kind == "node" and myId and g.owner == myId then
+					k += 1
+					drawCircle(k, g.tile, nodeR, NODE_COLOR)
+				end
+			end
+		end
+		if placingKind == "net" or placingKind == "wall" or placingKind == "node" then
 			local i = tileUnderMouse()
 			if i then
 				k += 1
-				drawCircle(k, i, if placingKind == "net" then netR else wallRadius(), ACCENT)
+				drawCircle(
+					k,
+					i,
+					if placingKind == "net" then netR elseif placingKind == "node" then nodeR else wallRadius(),
+					if placingKind == "node" then NODE_COLOR else ACCENT
+				)
 			end
 		end
 		hideFrom(k + 1)

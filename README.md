@@ -251,9 +251,9 @@ on the win screen nothing is.
 
 ## Phase 4: superweapons
 
-- **Blight Pit** (build key R): launch site, one launch slot per level. **Spore Net** (T): fires once at each enemy bomb passing within its radius (50/70/85% by level), then reloads.
+- **Blight Pit** (build key R): launch site, one launch slot per level. **Spore Net** (T): holds one charge per level. Each enemy bomb passing within its radius uses a charge (50/70/85% hit chance by level), with `NetShotGapTicks` between shots; once empty it recharges fully after `NetRechargeTicks` (15 s). Allied bombs are ignored.
 - Weapons (bottom-right panel, keys Z / X / C, nutrients): **Wither Pod** (small blast), **Great Wither** (large blast, destroys growths), **Spore Burst** (splits into 8 scattered blasts). Locked for the first `LaunchGraceSeconds` (90 s) of a match.
-- Blasts turn land into **wilderness** (neutral land): its buildings are destroyed and anyone can spread back into it. (Before batch 5 it became withered land, owner code 254, which nobody could enter for a while.)
+- Blasts turn land into **Superflora of Life** (owner code 252, `Sim.FLORA`): bright mottled green land that belongs to nobody. Its buildings are destroyed; anyone can spread back into it at `FloraCostMul` (1.5x) the neutral cost and earns `FloraNutrients` per tile retaken. (Earlier it was plain wilderness, and before batch 5 withered land, owner code 254.)
 - `Action("launch", tile, weaponIndex)`; remotes `Bombs` (list of `{id, owner, kind, sx, sy, tx, ty, t}`, ≤10/s) and `Blasts` (`{x, y, radius, kind, intercepted}` per blast).
 - Tests: `luau tests/weapons_test.luau`. Bots don't use weapons yet.
 
@@ -364,7 +364,7 @@ on the win screen nothing is.
 - **Controls:**
   - Left click attacks any colony that isn't an ally. Left click on an ally or on yourself opens the info panel.
   - Right click (without dragging) opens a radial menu with INFO, ASK PACT, ACCEPT/DECLINE and BETRAY. BETRAY needs a second click, and betrayal only happens here.
-- **Wilderness:** nuked land (Wither Pod, Great Wither, Spore Burst) becomes neutral and can be retaken.
+- **Superflora of Life:** nuked land (Wither Pod, Great Wither, Spore Burst) becomes bright green unowned land that can be retaken (a bit slower, but it pays nutrients).
 - **HUD rework:**
   - The top-left panel is compact, with SPORES and NUTRIENTS side by side as the two big numbers plus their per-second rates.
   - The SYMBIOSIS and FLAG buttons sit under it. The Symbiosis panel shrinks to fit the screen, and the Studio debug panel moved to the bottom-left.
@@ -430,3 +430,10 @@ The band glows and reads THRIVING, and the hint line lists the perks. This is `S
 
 - **Conquest:** taking a colony's last tile pays you its nutrients plus `ConquestBonusBase` (1000) and `ConquestBonusPerTile` (2) for each tile it held at its biggest. The winner gets a notice with the total, and the loser is told who wiped them out (`Sim.takeConquests`).
 - **Invasion warning:** a yellow border flashes around the screen while any land attack or raft is coming at you. This comes from Stats arg 15, `Sim.incomingSpores`.
+
+### Leniency batch (2026-12-12)
+
+- Coastal buildings (docks) snap to your nearest free coast tile within ~4 tiles; clicking the water next to your coast works too. The placement outline shows where it will go.
+- Rafts aim leniently (`Sim.raftLanding`): a sea click picks the nearest landable shore within 4 tiles, an inland click picks the nearest coast of that owner within `RaftSnapRadius` (40). Unclaimed land can be invaded by sea. A left click on water with no Sporeship selected sends a raft.
+- `Sim.raft` returns `(ok, why)`; the server tells the player "Raft launched" or "Raft not sent: <reason>", and later whether it landed, was lost or came back.
+- Hyphal Nodes show their 30-tile link reach as a dashed circle while placing one and while the mouse is over your land.

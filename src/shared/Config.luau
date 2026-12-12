@@ -111,7 +111,7 @@ local Config = {
 		net = {
 			name = "Spore Net",
 			buildSeconds = 10, -- time to build or upgrade (no level cap)
-			desc = "Shoots down enemy weapons flying within 40 tiles: 50% / 70% / 85% chance by level, then reloads.",
+			desc = "Shoots at enemy weapons flying within 40 tiles (50% / 70% / 85% hit chance by level). Holds one shot per level, then recharges for 15 s.",
 			baseCost = 2500,
 			radius = 40, -- tiles; fires once at each enemy bomb passing within this range
 			interceptChance = { 0.5, 0.7, 0.85 }, -- by level
@@ -153,7 +153,12 @@ local Config = {
 		},
 	},
 	PitReloadTicks = 300, -- a launch slot is busy this long after a launch (30 s at 1x)
-	NetReloadTicks = 60, -- a Spore Net reloads this long after firing
+	FloraCostMul = 1.5, -- Superflora of Life (blasted land) costs this much more than unclaimed land to take ...
+	FloraNutrients = 2, -- ... and pays this many nutrients per tile taken
+	SuperfloraColor = { 70, 255, 110 }, -- glowing green on the map
+	SuperfloraBlend = 0.75,
+	NetShotGapTicks = 3, -- a Spore Net can fire again this soon while it has charges left
+	NetRechargeTicks = 150, -- ... it holds one charge per level, then recharges fully in this long (15 s at 1x)
 	LaunchGraceSeconds = 0, -- no grace: a finished Blight Pit can launch at once
 	WitherTicks = 600, -- withered land recovers to neutral after about 60 s
 	WitherJitterTicks = 150, -- edge tiles recover first, by up to this much

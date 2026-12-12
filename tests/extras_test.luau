@@ -301,6 +301,38 @@ do
 	check("snapshot lists ships", #f4:snapshot(0.5) == 2)
 end
 
+-- 7a. Lenient rafts: a click on the sea next to unclaimed land lands there;
+-- a refused raft says why.
+do
+	local sim = Sim.new(WorldMap, cfg0, 21)
+	sim:addPlayer(1, "Brest")
+	local t1 = coastalNear(sim, 48.4, -4.5)
+	assert(sim:spawn(1, t1))
+	sim.players[1].spores = 4000
+	-- a sea tile just off south-west Ireland (unclaimed)
+	local shore = coastalNear(sim, 51.6, -9.8)
+	local W = sim.width
+	local sea: number? = nil
+	for _, d in { -1, 1, -W, W, -2, 2 } do
+		local j = shore + d
+		if j >= 0 and buffer.readu8(sim.owner, j) == Sim.WATER then
+			sea = j
+			break
+		end
+	end
+	check("found a sea tile off Ireland", sea ~= nil)
+	if sea then
+		local landAt = sim:raftLanding(1, sea)
+		check("water click snaps to unclaimed shore", landAt >= 0 and buffer.readu8(sim.owner, landAt) == Sim.NEUTRAL,
+			tostring(landAt))
+		local ok, why = sim:raft(1, sea, 0.5)
+		check("raft to unclaimed land launches", ok == true, tostring(why))
+	end
+	sim.players[1].spores = 0
+	local ok2, why2 = sim:raft(1, shore, 0.5)
+	check("raft with too few spores says why", ok2 == false and why2 == "few", tostring(why2))
+end
+
 -- 7b. Docks shoot rafts; Sporeships escort your rafts and take the hits.
 do
 	local sim = Sim.new(WorldMap, cfg0, 17)

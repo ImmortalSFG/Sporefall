@@ -278,6 +278,26 @@ function Extras.beforeTick()
 	end
 end
 
+local RAFT_REASONS = {
+	dead = "Plant your colony first",
+	ally = "That's your own or an ally's land",
+	tile = "Rafts can't land there",
+	shield = "That colony is still shielded",
+	few = "Not enough spores to send",
+	max = "All your rafts are at sea",
+	nocoast = "No coast to land on near there",
+	nopath = "None of your coasts reach that water",
+}
+
+-- GameServer tells us how a raft order went, so the player always hears.
+function Extras.raftResult(id: number, ok: boolean, why: string?)
+	if ok then
+		ctx.notify(id, "Raft launched", "good")
+	else
+		ctx.notify(id, "Raft not sent: " .. (RAFT_REASONS[why or ""] or "it can't reach there"), "bad")
+	end
+end
+
 function Extras.afterTick()
 	fleet:tick()
 	hyphae:tick()
@@ -295,6 +315,14 @@ local function alertText(a: any): (string, string)
 			return string.format("%s's Sporeship stole your Drift Pod", who), "bad"
 		end
 		return string.format("%s's Sporeship is shelling your coast", who), "bad"
+	elseif a.kind == "raftlanded" then
+		local where = if a.from == 0 then "open land" else nameOf(a.from) .. "'s coast"
+		return string.format("Raft landed on %s with %d spores", where, tonumber(a.detail) or 0), "good"
+	elseif a.kind == "raftlost" then
+		local where = if a.from == 0 then "the shore" else nameOf(a.from)
+		return string.format("Raft lost: %d spores were too few to take %s", tonumber(a.detail) or 0, where), "bad"
+	elseif a.kind == "raftback" then
+		return "Raft turned back: the shore is shielded, allied or blasted", "info"
 	elseif a.kind == "aid" then
 		local d = a.detail or {}
 		return string.format("%s sent you %d %s", who, tonumber(d.amount) or 0, tostring(d.kind)), "good"

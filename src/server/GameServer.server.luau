@@ -692,7 +692,8 @@ local function step()
 			elseif a.kind == "build" then
 				sim:build(a.id, a.tile, a.growth :: string)
 			elseif a.kind == "raft" then
-				sim:raft(a.id, a.tile, a.share)
+				local ok, why = sim:raft(a.id, a.tile, a.share)
+				Extras.raftResult(a.id, ok, why)
 			else
 				sim:attack(a.id, a.tile, a.share)
 			end

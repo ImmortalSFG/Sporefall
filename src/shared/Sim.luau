@@ -17,6 +17,10 @@ local WITHERED = 254
 -- east-west (map.Wrap == false, the continent maps). Not land, not water:
 -- nobody can own, cross, sail or blast it, so the wrap-around is cut.
 local VOID = 253
+-- Superflora of Life: irradiated, overgrown land left by superweapon blasts.
+-- Nobody owns it; anyone can take it like unclaimed land (it costs
+-- FloraCostMul more spores, and each tile taken yields FloraNutrients).
+local FLORA = 252
 
 export type Player = {
 	id: number,
@@ -43,6 +47,7 @@ export type Growth = {
 	slot: number, -- index in sim.growthList
 	busy: { number }?, -- Blight Pit: the tick each launch slot in use is free again
 	ready: number?, -- Spore Net: the first tick it can fire again
+	charges: number?, -- Spore Net: shots left before it must recharge (nil = full, one per level)
 }
 
 -- A building being built or upgraded: it takes effect at doneAt, as long as
@@ -127,6 +132,7 @@ Sim.WATER = WATER
 Sim.NEUTRAL = NEUTRAL
 Sim.WITHERED = WITHERED
 Sim.VOID = VOID
+Sim.FLORA = FLORA
 
 export type SimState = typeof(setmetatable(
 	{} :: {
@@ -477,6 +483,12 @@ function Sim.setOwner(self: SimState, i: number, newOwner: number)
 		return -- void never changes hands
 	end
 	buffer.writeu8(self.owner, i, newOwner)
+	if old == FLORA then
+		local taker = self.players[newOwner]
+		if taker then
+			taker.nutrients += self.config.FloraNutrients or 0 -- the superflora's bounty
+		end
+	end
 	local tilePos = self.tilePos
 	local oldP = self.players[old]
 	local newP = self.players[newOwner]
@@ -1050,7 +1062,7 @@ function Sim.attack(self: SimState, id: number, i: number, share: number): boole
 		return false -- NaN
 	end
 	share = math.clamp(share, 0, 1)
-	if target ~= NEUTRAL then
+	if target ~= NEUTRAL and target ~= FLORA then
 		self.shieldUntil[id] = nil -- attacking someone ends your own shield
 	end
 
@@ -1229,6 +1241,9 @@ function Sim.defenseAt(self: SimState, i: number): (number, number)
 	if target == NEUTRAL or target == WATER or target == WITHERED then
 		return self.neutralCostMul[b] or 1, 1
 	end
+	if target == FLORA then
+		return (self.neutralCostMul[b] or 1) * (self.config.FloraCostMul or 1), 1
+	end
 	local tm = self.enemyCostMul[b] or 1
 	local d = self.players[target]
 	local lvl = if d then wallLevelAt(self, i, d) else 0
@@ -1273,6 +1288,9 @@ function Sim.tileCostAt(self: SimState, i: number, target: number): number
 	if target == NEUTRAL then
 		return self:tileCost(target) * (self.neutralCostMul[b] or 1)
 	end
+	if target == FLORA then
+		return self:tileCost(NEUTRAL) * (self.neutralCostMul[b] or 1) * (self.config.FloraCostMul or 1)
+	end
 	local mul = self.enemyCostMul[b] or 1
 	local d = self.players[target]
 	if d and buffer.readu8(self.owner, i) == target then
@@ -1290,7 +1308,7 @@ local function stepAttack(self: SimState, atk: Attack): boolean -- returns false
 		return false
 	end
 	local defender = self.players[atk.target]
-	if atk.target ~= NEUTRAL and (not defender or not defender.alive) then
+	if atk.target ~= NEUTRAL and atk.target ~= FLORA and (not defender or not defender.alive) then
 		attacker.spores += atk.spores
 		return false
 	end
@@ -2047,42 +2065,96 @@ end
 -- the same water (sea, lake or river) as the target, the nearest by path of
 -- the few nearest in a straight line. Returns true if a raft launched.
 -- maxSearch (optional) caps the path search (default config.RaftMaxSearch).
-function Sim.raft(self: SimState, id: number, target: number, share: number, maxSearch: number?): boolean
+-- Where a raft aimed at tile `target` really lands (lenient aiming): a click
+-- on water lands on the nearest landable shore within 4 tiles; a click
+-- inland lands on the nearest coast tile of the same owner (or, for
+-- unclaimed land, any unclaimed coast) within RaftSnapRadius. -1 if none.
+function Sim.raftLanding(self: SimState, id: number, target: number): number
+	local w, h = self.width, self.height
+	local o = self:ownerAt(target)
+	local function landable(j: number): boolean
+		local q = buffer.readu8(self.owner, j)
+		return q ~= WATER and q ~= WITHERED and q ~= VOID and q ~= id and not self:isAllied(id, q)
+			and next(compsAround(self, j)) ~= nil
+	end
+	local wantOwner: number? = if o == WATER then nil else o
+	if o ~= WATER and landable(target) then
+		return target
+	end
+	local radius = if o == WATER then 4 else (self.config.RaftSnapRadius or 40)
+	local cx, cy = target % w, target // w
+	for r = 1, radius do
+		local best, bd = -1, math.huge
+		for dy = -r, r do
+			local y = cy + dy
+			if y >= 0 and y < h then
+				-- only the ring at distance r (Chebyshev)
+				local step = if math.abs(dy) == r then 1 else 2 * r
+				for dx = -r, r, step do
+					local j = y * w + (cx + dx) % w
+					local q = buffer.readu8(self.owner, j)
+					if (wantOwner == nil or q == wantOwner) and landable(j) then
+						local d = dx * dx + dy * dy
+						if d < bd or (d == bd and j < best) then
+							best, bd = j, d
+						end
+					end
+				end
+			end
+		end
+		if best >= 0 then
+			return best
+		end
+	end
+	return -1
+end
+
+-- Returns ok, and why not ("dead", "tile", "ally", "shield", "few", "max",
+-- "nocoast", "nopath"). The target snaps to a landable coast (Sim.raftLanding).
+function Sim.raft(self: SimState, id: number, target: number, share: number, maxSearch: number?): (boolean, string?)
 	local p = self.players[id]
 	if not p or not p.alive or not p.spawned then
-		return false
+		return false, "dead"
 	end
 	if type(target) ~= "number" or target % 1 ~= 0 or target < 0 or target >= self.width * self.height then
-		return false
+		return false, "tile"
+	end
+	local o0 = self:ownerAt(target)
+	if o0 ~= WATER and (o0 == id or self:isAllied(id, o0)) then
+		return false, "ally"
+	end
+	target = self:raftLanding(id, target)
+	if target < 0 then
+		return false, "nocoast"
 	end
 	local o = self:ownerAt(target)
 	if o == WATER or o == WITHERED or o == VOID or o == id or self:isAllied(id, o) then
-		return false
+		return false, "tile"
 	end
 	if o ~= NEUTRAL and self:isShielded(o) then
-		return false
+		return false, "shield"
 	end
 	if share ~= share then
-		return false
+		return false, "few"
 	end
 	local send = math.floor(p.spores * math.clamp(share, 0, 1))
 	if send < 1 then
-		return false
+		return false, "few"
 	end
 	if self:raftCount(id) >= (self.config.MaxRaftsPerPlayer or 1) then
-		return false
+		return false, "max"
 	end
 	local goalComps = compsAround(self, target)
 	if next(goalComps) == nil then
-		return false -- the target is not on any water
+		return false, "nocoast" -- the target is not on any water
 	end
 	local coasts = launchCoasts(self, p, target, goalComps, self.config.RaftLaunchCandidates or 1)
 	if #coasts == 0 then
-		return false
+		return false, "nopath" -- none of your coasts are on that water
 	end
 	local path = routeBetween(self, coasts, target, maxSearch or self.config.RaftMaxSearch or 40000)
 	if not path then
-		return false
+		return false, "nopath"
 	end
 	p.spores -= send
 	local r: Raft = {
@@ -2102,7 +2174,7 @@ function Sim.raft(self: SimState, id: number, target: number, share: number, max
 		self.shieldUntil[id] = nil
 		self:pushAlert(o, "raft", target, id, send)
 	end
-	return true
+	return true, nil
 end
 
 -- A raft reached its landing tile: take it (or die trying), then keep
@@ -2123,6 +2195,7 @@ local function landRaft(self: SimState, r: Raft)
 	end
 	if target == WITHERED or self:isAllied(r.owner, target) or (target ~= NEUTRAL and self:isShielded(target)) then
 		p.spores += r.spores -- blasted, allied or shielded land: the raft turns back
+		self:pushAlert(r.owner, "raftback", i, r.owner, math.floor(r.spores))
 		return
 	end
 	local defender = self.players[target]
@@ -2135,6 +2208,7 @@ local function landRaft(self: SimState, r: Raft)
 		if defender then
 			defender.spores = math.max(0, defender.spores - r.spores * self.config.DefenderLossShare)
 		end
+		self:pushAlert(r.owner, "raftlost", i, target, math.floor(r.spores))
 		return -- the landing failed; the raft is lost
 	end
 	r.spores -= cost
@@ -2144,6 +2218,7 @@ local function landRaft(self: SimState, r: Raft)
 		defender.spores = math.max(0, defender.spores - loss)
 	end
 	self:setOwner(i, r.owner)
+	self:pushAlert(r.owner, "raftlanded", i, target, math.floor(r.spores))
 	if r.spores < 1 then
 		return
 	end
@@ -2662,9 +2737,10 @@ local function blastAt(
 					end
 				end
 			end
-			-- The land turns into neutral wilderness that anyone can retake.
-			if o ~= NEUTRAL then
-				self:setOwner(i, NEUTRAL)
+			-- The land turns into Superflora of Life: irradiated, overgrown
+			-- wilderness that no colony owns and anyone can retake.
+			if o ~= FLORA then
+				self:setOwner(i, FLORA)
 				if victim then
 					lost[o] += 1
 				end
@@ -2715,7 +2791,8 @@ local function stepBombs(self: SimState)
 	local netDef = growthDef(self, "net") or {}
 	local nr2 = (netDef.radius or 0) ^ 2
 	local chances = netDef.interceptChance or {}
-	local reload = self.config.NetReloadTicks or 50
+	local gap = self.config.NetShotGapTicks or 3
+	local recharge = self.config.NetRechargeTicks or 150
 	local w = self.width
 	local now = self.tickCount
 	local keep: { Bomb } = {}
@@ -2730,6 +2807,15 @@ local function stepBombs(self: SimState)
 				if g.kind ~= "net" or g.owner == b.owner or b.tried[g] or (g.ready or 0) > now then
 					continue
 				end
+				if self:isAllied(g.owner, b.owner) then
+					continue -- allies' weapons fly over
+				end
+				-- Charges: one shot per level, then a full recharge.
+				local charges = g.charges or g.level
+				if charges <= 0 then
+					g.charges = g.level
+					charges = g.level
+				end
 				local dx = math.abs(g.tile % w + 0.5 - x)
 				if w - dx < dx then
 					dx = w - dx
@@ -2737,7 +2823,9 @@ local function stepBombs(self: SimState)
 				local dy = g.tile // w + 0.5 - y
 				if dx * dx + dy * dy <= nr2 then
 					b.tried[g] = true
-					g.ready = now + reload
+					charges -= 1
+					g.charges = charges
+					g.ready = now + (if charges <= 0 then recharge else gap)
 					-- by level; past the table each level adds 3% (at most 95%)
 					local chance = chances[math.min(g.level, #chances)] or 0
 					if g.level > #chances then

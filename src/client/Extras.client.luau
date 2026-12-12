@@ -328,6 +328,7 @@ local Ships = { views = {} :: { [number]: ShipView }, gen = 0 }
 
 local function selectShip(id: number?)
 	S.selectedShip = id
+	localPlayer:SetAttribute("SporefallShipSelected", id ~= nil) -- MapView: water clicks are ship orders, not rafts
 	for sid, v in Ships.views do
 		v.ring.Color = if sid == id then Color3.new(1, 1, 1) else colonyColor(v.owner)
 		v.ring.Thickness = if sid == id then 3 else 1.5
@@ -416,7 +417,7 @@ hook("Ships", function(list: any)
 			v.root:Destroy()
 			Ships.views[id] = nil
 			if S.selectedShip == id then
-				S.selectedShip = nil
+				selectShip(nil)
 			end
 		end
 	end

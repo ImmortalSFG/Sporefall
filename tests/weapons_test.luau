@@ -114,17 +114,17 @@ local withered, wild = 0, 0
 for i = 0, sim.width * sim.height - 1 do
 	local o = sim:ownerAt(i)
 	if o == Sim.WITHERED then withered += 1 end
-	if bOwned[i] and o == 0 then wild += 1 end
+	if bOwned[i] and o == Sim.FLORA then wild += 1 end
 end
 check("blast event", #blasts == 1 and blasts[1].intercepted == false)
 check("no withered tiles", withered == 0, tostring(withered))
-check("blasted land turned neutral", wild > 50, tostring(wild))
-check("target tile neutral", sim:ownerAt(target) == 0)
+check("blasted land turned into superflora", wild > 50, tostring(wild))
+check("target tile is superflora", sim:ownerAt(target) == Sim.FLORA)
 local delta = sim:takeChanges()
 local deltaHasTarget = false
 if delta then
 	for o = 0, buffer.len(delta) - 5, 5 do
-		if buffer.readu32(delta, o) == target and buffer.readu8(delta, o + 4) == 0 then deltaHasTarget = true end
+		if buffer.readu32(delta, o) == target and buffer.readu8(delta, o + 4) == Sim.FLORA then deltaHasTarget = true end
 	end
 end
 check("blast emits deltas", deltaHasTarget)
@@ -138,7 +138,7 @@ check("tile counts match grid", count[1] == a.tiles and count[2] == b.tiles)
 -- Wilderness can be retaken by normal expansion
 local wt = -1
 for i = 0, sim.width * sim.height - 1 do
-	if bOwned[i] and sim:ownerAt(i) == 0 then
+	if bOwned[i] and sim:ownerAt(i) == Sim.FLORA then
 		local l, r, u, d = sim:neighbors(i)
 		for _, n in { l, r, u, d } do
 			if n >= 0 and sim:ownerAt(n) == 2 then wt = i; break end
@@ -148,9 +148,12 @@ for i = 0, sim.width * sim.height - 1 do
 end
 check("found wilderness next to the victim", wt >= 0)
 b.spores = math.max(b.spores, 5000)
-check("victim can attack wilderness", sim:attack(2, wt, 0.5))
+check("victim can attack superflora", sim:attack(2, wt, 0.5))
+check("superflora costs more than unclaimed land", sim:tileCostAt(wt, Sim.FLORA) > sim:tileCostAt(wt, 0))
+local nut0 = b.nutrients
 for _ = 1, 100 do sim:tick() end
-check("wilderness retaken", sim:ownerAt(wt) == 2, tostring(sim:ownerAt(wt)))
+check("superflora retaken", sim:ownerAt(wt) == 2, tostring(sim:ownerAt(wt)))
+check("taking superflora pays nutrients", b.nutrients - nut0 > sim:income(b) * 100 + 1, string.format("%.1f", b.nutrients - nut0))
 
 -- Interception with a certain net
 local isim = setup(cfgWith({ LaunchGraceSeconds = 0 }))
@@ -171,6 +174,46 @@ for _ = 1, 400 do
 	if #isim:bombsSnapshot() == 0 then break end
 end
 check("net intercepts", #ib >= 1 and ib[1].intercepted == true and isim:ownerAt(netTile) == 2, #ib .. " events, net tile owner " .. isim:ownerAt(netTile))
+
+-- Net charges: a level-2 net stops 2 missiles in a salvo, the 3rd gets
+-- through; after NetRechargeTicks it is ready again.
+do
+	local nsim = setup(cfgWith({ LaunchGraceSeconds = 0 }))
+	nsim.config = table.clone(nsim.config)
+	nsim.config.Growths = table.clone(nsim.config.Growths)
+	nsim.config.Growths.net = table.clone(nsim.config.Growths.net)
+	nsim.config.Growths.net.interceptChance = { 1, 1, 1 }
+	nsim.config.Growths.pit = table.clone(nsim.config.Growths.pit)
+	nsim.players[1].nutrients = 1e7
+	nsim.players[2].nutrients = 1e7
+	local pit = ownTile(nsim, 1)
+	for _ = 1, 3 do nsim:build(1, pit, "pit") end -- 3 launch slots
+	local nt = ownTile(nsim, 2)
+	nsim:build(2, nt, "net")
+	nsim:build(2, nt, "net") -- level 2: 2 charges
+	local function salvo(n: number): (number, number)
+		for _ = 1, n do assert(nsim:launch(1, nt, "wither"), "launch") end
+		local stopped, hit = 0, 0
+		for _ = 1, 600 do
+			nsim:tick()
+			for _, e in nsim:takeBlasts() do
+				if e.intercepted then stopped += 1 else hit += 1 end
+			end
+			if #nsim:bombsSnapshot() == 0 then break end
+		end
+		return stopped, hit
+	end
+	local s1, h1 = salvo(3)
+	check("level-2 net stops 2 of 3 missiles, then must recharge", s1 == 2 and h1 == 1, s1 .. " stopped, " .. h1 .. " hit")
+	nsim:setOwner(nt, 2) -- keep the net's tile (the blast may have withered it)
+	if not nsim:growthAt(nt) then
+		nsim:build(2, nt, "net"); nsim:build(2, nt, "net")
+	end
+	for _ = 1, nsim.config.NetRechargeTicks + nsim:pitReloadTicks(3) do nsim:tick() end
+	nsim:takeBlasts()
+	local s2 = salvo(1)
+	check("recharged net stops missiles again", s2 == 1, tostring(s2))
+end
 
 -- Great Wither destroys growths; Spore Burst makes several blasts
 local gsim2 = setup(cfgWith({ LaunchGraceSeconds = 0 }))

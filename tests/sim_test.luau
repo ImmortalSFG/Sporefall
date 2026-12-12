@@ -856,7 +856,10 @@ do
 	p1.spores = 5000
 	check("raft refused onto water", not e:raft(1, tileAt(e, 30, -40), 0.5))
 	check("raft refused onto own land", not e:raft(1, brest, 0.5))
-	check("raft refused onto an inland tile", not e:raft(1, tileAt(e, 55, 60), 0.5))
+	-- Lenient aiming: an inland click lands on the nearest coast of the same owner (or -1).
+	local inland = tileAt(e, 55, 60)
+	local snapped = e:raftLanding(1, inland)
+	check("inland raft target snaps to a coast", snapped == -1 or (e:isCoastal(snapped) and e:ownerAt(snapped) == e:ownerAt(inland)))
 	local before = p1.spores
 	local t0 = os.clock()
 	check("raft launches without a dock", e:raft(1, ny, 0.5))
